@@ -481,6 +481,18 @@ async fn test_dialog_state_display() -> crate::Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_dialog_id_from_replaces() {
+    let replaces =
+        crate::sip::typed::Replaces::parse("425928@bobster.example.org;to-tag=7743;from-tag=6472")
+            .unwrap();
+    let dialog_id = DialogId::from(&replaces);
+
+    assert_eq!(dialog_id.call_id, "425928@bobster.example.org");
+    assert_eq!(dialog_id.local_tag, "7743");
+    assert_eq!(dialog_id.remote_tag, "6472");
+}
+
 #[tokio::test]
 async fn test_dialog_id_creation() -> crate::Result<()> {
     // Test from Request
