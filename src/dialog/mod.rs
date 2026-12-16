@@ -1,5 +1,5 @@
 use crate::prelude::*;
-use crate::sip::{prelude::HeadersExt, Request, Response};
+use crate::sip::{prelude::HeadersExt, typed::Replaces, Request, Response};
 use crate::{
     transaction::{key::TransactionRole, transaction::Transaction},
     Error, Result,
@@ -125,6 +125,20 @@ impl TryFrom<&Transaction> for DialogId {
 
     fn try_from(value: &Transaction) -> core::result::Result<Self, Self::Error> {
         DialogId::try_from((&value.original, value.role()))
+    }
+}
+
+/// Convert a received `Replaces` header into the dialog identity it targets.
+///
+/// Per RFC 3891 §3, the receiving UAS compares `to-tag` against its local tag
+/// and `from-tag` against its remote tag.
+impl From<&Replaces> for DialogId {
+    fn from(replaces: &Replaces) -> Self {
+        DialogId {
+            call_id: replaces.call_id.clone(),
+            local_tag: replaces.to_tag.value().to_string(),
+            remote_tag: replaces.from_tag.value().to_string(),
+        }
     }
 }
 

@@ -822,6 +822,21 @@ impl core::convert::From<typed::Diversion> for Diversion {
     }
 }
 
+impl<'a> ToTypedHeader<'a> for Replaces {
+    type Typed = typed::Replaces;
+}
+impl core::convert::TryInto<typed::Replaces> for Replaces {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::Replaces, Error> {
+        typed::Replaces::parse(&self.0)
+    }
+}
+impl core::convert::From<typed::Replaces> for Replaces {
+    fn from(r: typed::Replaces) -> Self {
+        Self(r.to_string())
+    }
+}
+
 #[cfg(test)]
 mod session_id_tests {
     use super::*;
