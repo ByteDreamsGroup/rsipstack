@@ -822,6 +822,21 @@ impl core::convert::From<typed::Diversion> for Diversion {
     }
 }
 
+impl<'a> ToTypedHeader<'a> for ReferTo {
+    type Typed = typed::ReferTo;
+}
+impl core::convert::TryInto<typed::ReferTo> for ReferTo {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::ReferTo, Error> {
+        typed::ReferTo::parse(&self.0)
+    }
+}
+impl core::convert::From<typed::ReferTo> for ReferTo {
+    fn from(r: typed::ReferTo) -> Self {
+        Self(r.to_string())
+    }
+}
+
 impl<'a> ToTypedHeader<'a> for Replaces {
     type Typed = typed::Replaces;
 }

@@ -249,6 +249,20 @@ mod tests {
     }
 
     #[test]
+    fn quoted_pair_does_not_end_a_quoted_string() {
+        let h = Diversion::parse(
+            r#""a\"b, c" <sip:first@example.com>;reason=unconditional,<sip:second@example.com>"#,
+        )
+        .unwrap();
+        assert_eq!(h.entries.len(), 2);
+        assert_eq!(
+            h.entries[0].reason.as_ref(),
+            Some(&DiversionReason::Unconditional)
+        );
+        assert_eq!(h.entries[1].uri.to_string(), "sip:second@example.com");
+    }
+
+    #[test]
     fn legacy_busy_canonicalized() {
         let h = Diversion::parse("<sip:a@example.com>;reason=busy").unwrap();
         assert_eq!(

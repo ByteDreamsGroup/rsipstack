@@ -6,14 +6,25 @@ use crate::sip::{
 use memchr::memchr;
 
 /// Split a combined header value into comma-joined entries, honouring
-/// quoted strings and angle-bracket delimited name-addr forms (`<...>`).
+/// quoted strings (and the quoted-pairs inside them) and angle-bracket
+/// delimited name-addr forms (`<...>`).
 pub fn split_comma_entries(s: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut current = String::new();
     let mut angle_depth = 0usize;
     let mut in_quotes = false;
+    let mut escaped = false;
     for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            current.push(ch);
+            continue;
+        }
         match ch {
+            '\\' if in_quotes => {
+                escaped = true;
+                current.push(ch);
+            }
             '"' => {
                 in_quotes = !in_quotes;
                 current.push(ch);
@@ -354,6 +365,23 @@ mod tests {
             parse_display_uri_params_str("sip:bob@example.com;tag=1;expires=60;lr").unwrap();
         assert_eq!(result.1.auth.as_ref().unwrap().user, "bob");
         assert_eq!(result.2.len(), 3);
+    }
+
+    #[test]
+    fn split_comma_entries_honours_quoted_pairs() {
+        // An escaped quote stays inside the quoted string.
+        assert_eq!(
+            split_comma_entries(r#""a\"b, c" <sip:x@y>, <sip:z@w>"#),
+            vec![r#""a\"b, c" <sip:x@y>"#, "<sip:z@w>"]
+        );
+        // An escaped backslash ends the escape, so the next quote closes
+        // the string.
+        assert_eq!(
+            split_comma_entries(r#""a\\" <sip:x@y>, <sip:z@w>"#),
+            vec![r#""a\\" <sip:x@y>"#, "<sip:z@w>"]
+        );
+        // A backslash outside a quoted string is an ordinary character.
+        assert_eq!(split_comma_entries(r"a\,b"), vec![r"a\", "b"]);
     }
 
     // ── issue #258: quoted-pairs in display names round-trip ──────────────────────
