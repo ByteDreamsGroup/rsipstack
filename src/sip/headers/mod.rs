@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod subscription_state;
 pub mod typed;
 pub mod untyped;
 use crate::prelude::*;
