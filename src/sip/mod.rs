@@ -34,7 +34,7 @@ pub mod typed {
     pub use super::headers::typed::{
         Allow, Authorization, CSeq, Contact, Diversion, DiversionEntry, DiversionReason, From,
         HistoryInfo, HistoryInfoEntry, Identity, ProxyAuthenticate, ProxyAuthorization,
-        RecordRoute, Replaces, Route, ServiceRoute, To, Tokenize, TypedHeader, Via,
+        RecordRoute, ReferTo, Replaces, Route, ServiceRoute, To, Tokenize, TypedHeader, Via,
         WwwAuthenticate,
     };
     pub mod tokenizers {
