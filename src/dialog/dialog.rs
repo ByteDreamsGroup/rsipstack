@@ -2616,3 +2616,23 @@ pub(crate) fn build_session_id_header(local: &str, remote: Option<&str>) -> Opti
     .ok()?;
     Some(Header::SessionId(header))
 }
+
+/// Build the headers and `message/sipfrag` body for a REFER progress NOTIFY
+/// (RFC 3515 §2.4.4–§2.4.7).
+pub(super) fn build_refer_notify(
+    refer_cseq: Option<u32>,
+    status: StatusCode,
+    sub_state: crate::sip::SubscriptionState,
+) -> (Vec<Header>, Vec<u8>) {
+    let event = match refer_cseq {
+        Some(id) => format!("refer;id={id}"),
+        None => "refer".to_string(),
+    };
+    let headers = vec![
+        Header::Event(event.into()),
+        Header::SubscriptionState(sub_state),
+        Header::ContentType("message/sipfrag".into()),
+    ];
+    let body = format!("SIP/2.0 {status}\r\n").into_bytes();
+    (headers, body)
+}

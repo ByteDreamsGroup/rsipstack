@@ -1,4 +1,4 @@
-use super::dialog::{Dialog, DialogInnerRef, DialogState, TerminatedReason};
+use super::dialog::{build_refer_notify, Dialog, DialogInnerRef, DialogState, TerminatedReason};
 use super::invite_dialog::InviteDialog;
 use super::subscription::ServerSubscriptionDialog;
 use super::DialogId;
@@ -561,14 +561,7 @@ impl ServerInviteDialog {
         status: crate::sip::StatusCode,
         sub_state: &str,
     ) -> Result<Option<crate::sip::Response>> {
-        let headers = vec![
-            crate::sip::Header::Event("refer".into()),
-            crate::sip::Header::SubscriptionState(sub_state.into()),
-            crate::sip::Header::ContentType("message/sipfrag".into()),
-        ];
-
-        let body = format!("SIP/2.0 {} {:?}", u16::from(status.clone()), status).into_bytes();
-
+        let (headers, body) = build_refer_notify(None, status, sub_state.into());
         self.notify(Some(headers), Some(body)).await
     }
 

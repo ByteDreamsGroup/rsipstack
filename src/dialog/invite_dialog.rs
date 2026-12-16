@@ -13,11 +13,14 @@
 
 use super::dialog::DialogInner;
 use super::dialog::InviteAck;
-use super::dialog::{Dialog, DialogInnerRef, DialogState, TerminatedReason, TransactionHandle};
+use super::dialog::{
+    build_refer_notify, Dialog, DialogInnerRef, DialogState, TerminatedReason, TransactionHandle,
+};
 use super::subscription::{ClientSubscriptionDialog, ServerSubscriptionDialog};
 use super::DialogId;
 use crate::platform::CancellationToken;
 use crate::prelude::*;
+use crate::sip::headers::subscription_state::ReferSubscriptionState;
 use crate::sip::prelude::{HasHeaders, HeadersExt};
 use crate::sip::{Header, Method, Request, Response, SipMessage, StatusCode, StatusCodeKind};
 use crate::transaction::key::TransactionRole;
@@ -852,14 +855,27 @@ impl InviteDialog {
         status: StatusCode,
         sub_state: &str,
     ) -> Result<Option<Response>> {
-        let headers = vec![
-            Header::Event("refer".into()),
-            Header::SubscriptionState(sub_state.into()),
-            Header::ContentType("message/sipfrag".into()),
-        ];
+        let (headers, body) = build_refer_notify(None, status, sub_state.into());
+        self.notify(Some(headers), Some(body)).await
+    }
 
-        let body = format!("SIP/2.0 {} {:?}", u16::from(status.clone()), status).into_bytes();
-
+    /// Send a REFER progress notification that names its REFER (RFC 3515).
+    ///
+    /// Unlike [`notify_refer`](Self::notify_refer), the `Event` header
+    /// carries the CSeq number of the REFER this NOTIFY reports on
+    /// (`Event: refer;id=<refer_cseq>`, RFC 3515 §2.4.6) and the
+    /// subscription state is typed. The NOTIFY that reports the final
+    /// status ends the subscription with
+    /// `ReferSubscriptionState::Terminated(SubscriptionTerminationReason::NoResource)`
+    /// (RFC 3515 §2.4.7).
+    pub async fn notify_refer_with_id(
+        &self,
+        refer_cseq: u32,
+        status: StatusCode,
+        sub_state: ReferSubscriptionState,
+    ) -> Result<Option<Response>> {
+        let (headers, body) =
+            build_refer_notify(Some(refer_cseq), status, sub_state.to_string().into());
         self.notify(Some(headers), Some(body)).await
     }
 
