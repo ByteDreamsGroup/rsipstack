@@ -765,7 +765,7 @@ pub(crate) fn granted_expiration(
     }
     let header_or_requested = || {
         resp.expires_header()
-            .and_then(|h| h.value().trim().parse::<u32>().ok())
+            .and_then(|h| h.seconds().ok())
             .or(requested)
             .unwrap_or(3600)
     };
