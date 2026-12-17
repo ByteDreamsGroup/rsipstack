@@ -357,7 +357,7 @@ async fn handle_register(state: AppState, mut tx: Transaction) -> Result<()> {
         params: vec![rsip::Param::Expires("60".into())],
     };
     match tx.original.expires_header() {
-        Some(expires) => match expires.value().parse::<u32>() {
+        Some(expires) => match expires.seconds() {
             Ok(v) => {
                 if v == 0 {
                     // remove user

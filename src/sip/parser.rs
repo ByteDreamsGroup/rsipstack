@@ -257,10 +257,7 @@ fn validate_message_headers(message: &SipMessage) -> Result<(), Error> {
                     .map_err(|_| Error::ParseError("Max-Forwards: invalid value".into()))?;
             }
             Header::Expires(e) => {
-                e.value()
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| Error::ParseError("Expires: invalid value".into()))?;
+                e.seconds()?;
             }
             Header::RetryAfter(r) => {
                 let delta = r.value().split([';', '(']).next().unwrap_or("").trim();
