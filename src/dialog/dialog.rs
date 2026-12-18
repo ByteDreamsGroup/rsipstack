@@ -131,7 +131,7 @@ impl TransactionHandle {
 /// * `Early` - Dialog is in early state (1xx response received, except 100)
 /// * `WaitAck` - Server dialog waiting for ACK after sending 2xx response
 /// * `Confirmed` - UAC received 2xx (ACK may still be sending); UAS received ACK
-/// * `Updated` - Dialog received an UPDATE request
+/// * `Updated` - Dialog received an UPDATE, re-INVITE or SUBSCRIBE request
 /// * `Notify` - Dialog received a NOTIFY request
 /// * `Info` - Dialog received an INFO request
 /// * `Options` - Dialog received an OPTIONS request

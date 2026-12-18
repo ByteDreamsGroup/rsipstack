@@ -36,7 +36,7 @@ fn key(r: &Request) -> TransactionKey {
 fn req() -> Request {
     Request::try_from(wire(false, "Content-Length: 0\r\n", b"").as_slice()).unwrap()
 }
-async fn channel() -> (SipConnection, UnboundedReceiver<TransportEvent>) {
+pub(super) async fn channel() -> (SipConnection, UnboundedReceiver<TransportEvent>) {
     let (_, incoming) = unbounded_channel();
     let (outgoing, rx) = unbounded_channel();
     let addr: SipAddr = "127.0.0.1:5060"
