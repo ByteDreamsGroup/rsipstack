@@ -1221,6 +1221,19 @@ impl DialogInner {
         Some(addr)
     }
 
+    pub(super) async fn reply_method_not_allowed(&self, tx: &mut Transaction) -> Result<()> {
+        let headers = self
+            .endpoint_inner
+            .allows
+            .lock()
+            .as_ref()
+            .filter(|methods| !methods.is_empty())
+            .map(|methods| vec![crate::sip::typed::Allow::from(methods.clone()).into()])
+            .unwrap_or_default();
+        tx.reply_with(StatusCode::MethodNotAllowed, headers, None)
+            .await
+    }
+
     pub(super) fn make_response(
         &self,
         request: &Request,
