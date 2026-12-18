@@ -30,19 +30,6 @@ use core::sync::atomic::Ordering;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tracing::{debug, info, trace, warn};
 
-/// RFC 3261 section 14.1 gives the Call-ID owner and its peer disjoint
-/// retry windows, in 10 ms units. The dialog role identifies that owner,
-/// regardless of which party is sending this particular re-INVITE.
-fn glare_backoff_ms(role: TransactionRole) -> u64 {
-    let mut bytes = [0u8; 8];
-    crate::transaction::fill_random_bytes(&mut bytes);
-    let random = u64::from_le_bytes(bytes);
-    match role {
-        TransactionRole::Client => (210 + random % 191) * 10,
-        TransactionRole::Server => (random % 201) * 10,
-    }
-}
-
 /// Unified INVITE dialog that can act as either a UAS (Server) or UAC (Client).
 ///
 /// Role-specific methods (e.g. `ringing`/`accept`/`reject` for UAS, or
@@ -750,9 +737,22 @@ impl InviteDialog {
         self.inner.send_request(Method::Invite, headers, body).await
     }
 
-    /// re-INVITE with glare handling (RFC 3261 §14.1): on 491 retry after a
-    /// jittered backoff, up to `max_attempts` total. The original caller
-    /// (Call-ID owner) waits 2.1–4.0 s; the original callee waits 0–2.0 s.
+    /// Return a random delay before retrying a re-INVITE after a
+    /// `491 Request Pending` (RFC 3261 §14.1). The original caller (Call-ID
+    /// owner) waits 2.1–4.0 s and the original callee 0–2.0 s, in 10 ms units.
+    pub fn glare_backoff(&self) -> Duration {
+        let mut bytes = [0u8; 8];
+        crate::transaction::fill_random_bytes(&mut bytes);
+        let random = u64::from_le_bytes(bytes);
+        let units = match self.role() {
+            TransactionRole::Client => 210 + random % 191,
+            TransactionRole::Server => random % 201,
+        };
+        Duration::from_millis(units * 10)
+    }
+
+    /// re-INVITE with glare handling (RFC 3261 §14.1): on 491 retry after
+    /// [`Self::glare_backoff`], up to `max_attempts` total.
     pub async fn reinvite_with_glare_retry(
         &self,
         headers: Option<Vec<Header>>,
@@ -773,14 +773,14 @@ impl InviteDialog {
                     "re-INVITE glare: exhausted {max_attempts} retries (491)"
                 )));
             }
-            let backoff_ms = glare_backoff_ms(self.role());
+            let backoff = self.glare_backoff();
             warn!(
                 id = %self.id(),
                 attempt,
-                backoff_ms,
+                backoff_ms = backoff.as_millis() as u64,
                 "re-INVITE glare (491), retrying"
             );
-            crate::platform::sleep(core::time::Duration::from_millis(backoff_ms)).await;
+            crate::platform::sleep(backoff).await;
         }
         Err(crate::Error::Error(alloc::string::String::from(
             "re-INVITE glare: no attempts made",
@@ -1312,24 +1312,5 @@ impl TryFrom<InviteDialog> for crate::dialog::client_dialog::ClientInviteDialog 
             ));
         }
         Ok(Self { inner: d.inner })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn glare_backoff_uses_call_id_owner_window_and_ten_ms_units() {
-        for role in [TransactionRole::Client, TransactionRole::Server] {
-            for _ in 0..256 {
-                let delay = glare_backoff_ms(role);
-                match role {
-                    TransactionRole::Client => assert!((2100..=4000).contains(&delay)),
-                    TransactionRole::Server => assert!((0..=2000).contains(&delay)),
-                }
-                assert_eq!(delay % 10, 0, "RFC 3261 section 14.1 uses 10 ms units");
-            }
-        }
     }
 }

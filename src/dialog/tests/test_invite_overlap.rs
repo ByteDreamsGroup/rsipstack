@@ -173,6 +173,21 @@ fn request(method: Method, cseq: u32) -> Request {
 }
 
 #[tokio::test]
+async fn glare_backoff_uses_call_id_owner_window_and_ten_ms_units() {
+    for role in [TransactionRole::Client, TransactionRole::Server] {
+        let f = Fixture::new(role).await;
+        for _ in 0..256 {
+            let delay = f.dialog.glare_backoff().as_millis();
+            match role {
+                TransactionRole::Client => assert!((2100..=4000).contains(&delay)),
+                TransactionRole::Server => assert!((0..=2000).contains(&delay)),
+            }
+            assert_eq!(delay % 10, 0, "RFC 3261 section 14.1 uses 10 ms units");
+        }
+    }
+}
+
+#[tokio::test]
 async fn second_incoming_invite_is_rejected_before_application_dispatch() {
     for role in [TransactionRole::Client, TransactionRole::Server] {
         let mut f = Fixture::new(role).await;
