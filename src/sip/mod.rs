@@ -32,8 +32,8 @@ pub mod param {
 
 pub mod typed {
     pub use super::headers::typed::{
-        Allow, Authorization, CSeq, Contact, Diversion, DiversionEntry, DiversionReason, From,
-        HistoryInfo, HistoryInfoEntry, Identity, MaxForwards, ProxyAuthenticate,
+        Allow, Authorization, CSeq, Contact, Diversion, DiversionEntry, DiversionReason, Expires,
+        From, HistoryInfo, HistoryInfoEntry, Identity, MaxForwards, ProxyAuthenticate,
         ProxyAuthorization, RecordRoute, ReferTo, Replaces, Route, ServiceRoute, To, Tokenize,
         TypedHeader, Via, WwwAuthenticate,
     };

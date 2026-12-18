@@ -3,7 +3,7 @@ use super::{
     DialogId,
 };
 use crate::prelude::*;
-use crate::sip::prelude::HeadersExt;
+use crate::sip::prelude::{HeadersExt, ToTypedHeader};
 use crate::sip::{Header, Param, Response, SipMessage, StatusCode};
 use crate::{
     transaction::{
@@ -765,7 +765,8 @@ pub(crate) fn granted_expiration(
     }
     let header_or_requested = || {
         resp.expires_header()
-            .and_then(|h| h.seconds().ok())
+            .and_then(|h| h.typed().ok())
+            .map(|expires| expires.seconds)
             .or(requested)
             .unwrap_or(3600)
     };

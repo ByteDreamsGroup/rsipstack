@@ -254,7 +254,7 @@ fn validate_message_headers(message: &SipMessage) -> Result<(), Error> {
                 crate::sip::headers::typed::MaxForwards::parse(m.value())?;
             }
             Header::Expires(e) => {
-                e.seconds()?;
+                crate::sip::headers::typed::Expires::parse(e.value())?;
             }
             Header::RetryAfter(r) => {
                 let delta = r.value().split([';', '(']).next().unwrap_or("").trim();
