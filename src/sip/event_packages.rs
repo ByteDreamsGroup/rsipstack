@@ -69,7 +69,8 @@ pub fn parse_refer_to(value: &str) -> ReferToTarget {
     };
     let replaces = query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
-        k.eq_ignore_ascii_case("replaces")
+        percent_decode(k)
+            .eq_ignore_ascii_case("replaces")
             .then(|| percent_decode(v.trim()))
     });
     ReferToTarget {
@@ -286,6 +287,19 @@ mod tests {
         assert_eq!(percent_decode("a%2Fb%3bc"), "a/b;c");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn refer_to_with_escaped_replaces_name() {
+        let t =
+            parse_refer_to("<sip:1003@pbx?%52eplaces=call-id%40pbx%3Bto-tag%3Dx%3Bfrom-tag%3Dy>");
+        assert_eq!(
+            t.replaces.as_deref(),
+            Some("call-id@pbx;to-tag=x;from-tag=y")
+        );
+
+        let twice = parse_refer_to("<sip:1003@pbx?%2552eplaces=call-id>");
+        assert_eq!(twice.replaces, None);
     }
 
     #[test]

@@ -40,14 +40,14 @@ impl ReferTo {
 
     /// Return the parsed `Replaces` header from `self.uri.headers`, if present.
     ///
-    /// Header names compare ASCII case-insensitively. The raw header value in
-    /// `self.uri.headers` is percent-decoded once and parsed with
+    /// Header names are percent-decoded once before ASCII case-insensitive
+    /// comparison. The matching value is percent-decoded once and parsed with
     /// [`Replaces::parse`]. Returns `Ok(None)` if the URI carries no `Replaces`
     /// header, and `Err` if it is empty, repeated, or malformed.
     pub fn replaces(&self) -> Result<Option<Replaces>, Error> {
         let mut found: Option<&str> = None;
         for (name, value) in &self.uri.headers {
-            if name.eq_ignore_ascii_case("replaces") {
+            if percent_decode(name).eq_ignore_ascii_case("replaces") {
                 if found.is_some() {
                     return Err(Error::ParseError(
                         "repeated Replaces header in Refer-To URI".into(),
@@ -289,6 +289,42 @@ mod tests {
         assert_eq!(none.replaces().unwrap(), None);
         let plain = ReferTo::parse("sip:dave@denver.example.org").unwrap();
         assert_eq!(plain.replaces().unwrap(), None);
+    }
+
+    #[test]
+    fn replaces_decodes_escaped_name_once() {
+        let rt = ReferTo::parse("<sip:a@b?%52eplaces=id%40h%3Bto-tag%3D1%3Bfrom-tag%3D2>").unwrap();
+        assert_eq!(rt.replaces().unwrap().unwrap().call_id, "id@h");
+
+        let twice = ReferTo::parse("<sip:a@b?%2552eplaces=hi>").unwrap();
+        assert_eq!(twice.replaces().unwrap(), None);
+    }
+
+    #[test]
+    fn replaces_matches_escaped_name_case_insensitively() {
+        let rt = ReferTo::parse("<sip:a@b?%72EPLACES=id%40h%3Bto-tag%3D1%3Bfrom-tag%3D2>").unwrap();
+        assert_eq!(rt.replaces().unwrap().unwrap().call_id, "id@h");
+    }
+
+    #[test]
+    fn replaces_rejects_plain_and_escaped_names_together() {
+        let repeated = ReferTo::parse(
+            "<sip:a@b?Replaces=a%40h%3Bto-tag%3D1%3Bfrom-tag%3D2&%52eplaces=b%40h%3Bto-tag%3D3%3Bfrom-tag%3D4>",
+        )
+        .unwrap();
+        assert!(repeated.replaces().is_err());
+    }
+
+    #[test]
+    fn replaces_ignores_other_escaped_name() {
+        let rt = ReferTo::parse("<sip:a@b?%53ubject=hi>").unwrap();
+        assert_eq!(rt.replaces().unwrap(), None);
+    }
+
+    #[test]
+    fn replaces_ignores_incomplete_escape_in_name() {
+        let rt = ReferTo::parse("<sip:a@b?Replaces%5=hi>").unwrap();
+        assert_eq!(rt.replaces().unwrap(), None);
     }
 
     #[test]
