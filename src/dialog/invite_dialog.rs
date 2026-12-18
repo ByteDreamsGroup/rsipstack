@@ -978,6 +978,15 @@ impl InviteDialog {
             return Ok(());
         }
 
+        if tx.original.method == Method::Subscribe
+            && matches!(
+                self.state(),
+                DialogState::Early(..) | DialogState::WaitAck(..)
+            )
+        {
+            return self.handle_subscribe(tx).await;
+        }
+
         // RFC 3311: UPDATE is valid before the initial INVITE is accepted.
         // Dispatch it without changing the INVITE lifecycle state.
         if tx.original.method == Method::Update
@@ -1041,6 +1050,7 @@ impl InviteDialog {
                 Method::Info => return self.handle_info(tx).await,
                 Method::Options => return self.handle_options(tx).await,
                 Method::Update => return self.handle_update(tx).await,
+                Method::Subscribe => return self.handle_subscribe(tx).await,
                 Method::Refer => return self.handle_refer(tx).await,
                 Method::Message => return self.handle_message(tx).await,
                 Method::Notify => return self.handle_notify(tx).await,
@@ -1189,6 +1199,14 @@ impl InviteDialog {
         // Updated is an application event, not a lifecycle transition. In
         // particular, an UPDATE response must not confirm an early dialog or
         // overwrite a concurrent INVITE response/termination.
+        self.inner.process_transaction_handle(tx, rx).await
+    }
+
+    async fn handle_subscribe(&mut self, tx: &mut Transaction) -> Result<()> {
+        debug!(id = %self.id(), uri = %tx.original.uri, "received subscribe");
+        let (handle, rx) = TransactionHandle::new();
+        self.inner
+            .transition(DialogState::Updated(self.id(), tx.original.clone(), handle));
         self.inner.process_transaction_handle(tx, rx).await
     }
 
