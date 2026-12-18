@@ -208,11 +208,7 @@ impl InviteDialog {
             }
             self.inner.record_local_termination();
         }
-        let reason = headers.iter().flatten().find_map(|header| match header {
-            Header::Reason(reason) => Some(reason.value()),
-            _ => None,
-        });
-        debug!(id = %self.id(), ?code, ?reason, "rejecting dialog");
+        debug!(id = %self.id(), ?code, "rejecting dialog");
         let resp = self.inner.make_response(
             &self.initial_request(),
             code.unwrap_or(StatusCode::Decline),
