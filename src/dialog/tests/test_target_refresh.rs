@@ -115,7 +115,9 @@ async fn inbound_contact(
     let successful = status == StatusCode::OK;
     let answer = async {
         let handle = match states.recv().await.unwrap() {
-            DialogState::Updated(_, _, h) | DialogState::Info(_, _, h) => h,
+            DialogState::Updated(_, _, h)
+            | DialogState::Info(_, _, h)
+            | DialogState::Refer(_, _, h) => h,
             x => panic!("unexpected event: {x}"),
         };
         handle.reply(status).await.unwrap();
@@ -140,8 +142,12 @@ async fn inbound_contact(
     .await
     .unwrap();
     result.unwrap();
-    let expected = if successful && has_contact && matches!(method, Method::Invite | Method::Update)
-    {
+    let expected = if successful
+        && has_contact
+        && matches!(
+            method,
+            Method::Invite | Method::Update | Method::Refer | Method::Subscribe
+        ) {
         NEW
     } else {
         OLD
@@ -337,10 +343,21 @@ async fn fixture() -> (
     SipConnection,
     UnboundedReceiver<TransportEvent>,
 ) {
+    let (ep, inner, conn, out, _) = fixture_with_events().await;
+    (ep, inner, conn, out)
+}
+
+async fn fixture_with_events() -> (
+    Endpoint,
+    Arc<DialogInner>,
+    SipConnection,
+    UnboundedReceiver<TransportEvent>,
+    UnboundedReceiver<DialogState>,
+) {
     let ep = EndpointBuilder::new().build();
     let (conn, out) = channel().await;
     ep.inner.transport_layer.add_transport(conn.clone());
-    let (states, _) = unbounded_channel();
+    let (states, events) = unbounded_channel();
     let (tu, _) = unbounded_channel();
     let id = DialogId {
         call_id: "audit".into(),
@@ -364,7 +381,7 @@ async fn fixture() -> (
     inner.set_server_connection(Some(conn.clone()));
     inner.route_set.lock().push(ROUTE.into());
     *inner.state.lock() = DialogState::Confirmed(id, Default::default());
-    (ep, inner, conn, out)
+    (ep, inner, conn, out, events)
 }
 
 fn refresh_request(method: Method, cseq: u32, contact: &str) -> Request {
@@ -431,13 +448,20 @@ async fn incoming_reliable_provisional_commits_before_final_error() {
 
 #[tokio::test]
 async fn failed_response_send_does_not_accept_contact() {
-    let (ep, inner, conn, out) = fixture().await;
-    drop(out);
-    let request = refresh_request(Method::Update, 2, &format!("<{NEW}>"));
-    assert!(apply_response(&inner, &ep, &conn, request, StatusCode::OK)
-        .await
-        .is_err());
-    assert_eq!(inner.remote_uri.lock().to_string(), OLD);
+    for method in [
+        Method::Refer,
+        Method::Subscribe,
+        Method::Notify,
+        Method::Update,
+    ] {
+        let (ep, inner, conn, out) = fixture().await;
+        drop(out);
+        let request = refresh_request(method, 2, &format!("<{NEW}>"));
+        assert!(apply_response(&inner, &ep, &conn, request, StatusCode::OK)
+            .await
+            .is_err());
+        assert_eq!(inner.remote_uri.lock().to_string(), OLD);
+    }
 }
 
 #[tokio::test]
@@ -606,6 +630,7 @@ async fn invalid_response_contact_preserves_both_target_fields() {
 #[tokio::test]
 async fn response_without_contact_or_without_acceptance_keeps_target() {
     for (method, status, contact, foreign_tag) in [
+        (Method::Notify, StatusCode::OK, false, false),
         (Method::Update, StatusCode::OK, false, false),
         (Method::Update, StatusCode::NotAcceptableHere, true, false),
         (Method::Info, StatusCode::OK, true, false),
@@ -670,4 +695,247 @@ async fn reliable_refresh_does_not_depend_on_confirmed_state_variant() {
             .to_string(),
         NEW
     );
+}
+
+#[tokio::test]
+async fn rejected_refer_keeps_old_target() {
+    inbound_contact(
+        Method::Refer,
+        TransactionRole::Server,
+        StatusCode::Forbidden,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn refer_without_contact_keeps_old_target() {
+    inbound_contact(
+        Method::Refer,
+        TransactionRole::Server,
+        StatusCode::OK,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn accepted_subscribe_refreshes_target() {
+    inbound_contact(
+        Method::Subscribe,
+        TransactionRole::Server,
+        StatusCode::OK,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn refer_respond_and_wait_refreshes_target_before_notify() {
+    const FIRST: &str = "sip:bob@192.0.2.30:5062";
+    const LAST: &str = "sip:bob@192.0.2.40:5064";
+    let (ep, inner, conn, mut out, mut events) = fixture_with_events().await;
+    let dlg = InviteDialog::from_inner(inner);
+    let request = refresh_request(Method::Refer, 2, &format!("<{NEW}>"));
+    let mut tx =
+        Transaction::new_server(key(&request), request, ep.inner.clone(), Some(conn.clone()));
+    let mut server = dlg.clone();
+    let server_task = tokio::spawn(async move { server.handle(&mut tx).await.unwrap() });
+    let Some(DialogState::Refer(_, _, handle)) =
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected REFER")
+    };
+    handle
+        .respond_and_wait(StatusCode::Accepted, None, None)
+        .await
+        .unwrap();
+    let TransportEvent::Incoming(SipMessage::Response(response), _, _) = out.try_recv().unwrap()
+    else {
+        panic!("missing REFER response")
+    };
+    assert_eq!(response.status_code, StatusCode::Accepted);
+
+    for (expected, contact, status, state) in [
+        (NEW, FIRST, StatusCode::Trying, "active"),
+        (FIRST, LAST, StatusCode::OK, "terminated;reason=noresource"),
+    ] {
+        let peer = async {
+            let TransportEvent::Incoming(SipMessage::Request(request), _, _) =
+                out.recv().await.unwrap()
+            else {
+                panic!("missing NOTIFY")
+            };
+            assert_eq!(request.method, Method::Notify);
+            assert_eq!(request.uri.to_string(), expected);
+            assert_eq!(request.route_header().unwrap().value(), ROUTE);
+            let mut response = ep.inner.make_response(&request, StatusCode::OK, None);
+            response
+                .headers
+                .unique_push(Header::Contact(format!("<{contact}>").into()));
+            ep.inner
+                .on_received_message(response.into(), conn.clone(), conn.get_addr())
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(dlg.notify_refer(status, state), peer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap().unwrap().status_code, StatusCode::OK);
+    }
+    assert_eq!(next_bye_uri(&dlg, &ep, conn, &mut out).await, LAST);
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn subscribe_respond_and_wait_refreshes_target_before_bye() {
+    let (ep, inner, conn, mut out, mut events) = fixture_with_events().await;
+    let dlg = InviteDialog::from_inner(inner);
+    let request = refresh_request(Method::Subscribe, 2, &format!("<{NEW}>"));
+    let mut tx =
+        Transaction::new_server(key(&request), request, ep.inner.clone(), Some(conn.clone()));
+    let mut server = dlg.clone();
+    let server_task = tokio::spawn(async move { server.handle(&mut tx).await.unwrap() });
+    let Some(DialogState::Updated(_, request, handle)) =
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected SUBSCRIBE")
+    };
+    assert_eq!(request.method, Method::Subscribe);
+    handle
+        .respond_and_wait(StatusCode::OK, None, None)
+        .await
+        .unwrap();
+    let TransportEvent::Incoming(SipMessage::Response(response), _, _) = out.try_recv().unwrap()
+    else {
+        panic!("missing SUBSCRIBE response")
+    };
+    assert_eq!(response.status_code, StatusCode::OK);
+    assert_eq!(next_bye_uri(&dlg, &ep, conn, &mut out).await, NEW);
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn first_subscribe_accepts_tagged_response_and_challenge() {
+    use crate::dialog::{authenticate::Credential, dialog_layer::DialogLayer};
+    for challenge in [false, true] {
+        let ep = EndpointBuilder::new().build();
+        let (conn, mut out) = channel().await;
+        ep.inner.transport_layer.add_transport(conn.clone());
+        let layer = DialogLayer::new(ep.inner.clone());
+        let (states, _) = unbounded_channel();
+        let mut initial = req();
+        initial.method = Method::Subscribe;
+        initial
+            .headers
+            .unique_push(Header::CSeq("1 SUBSCRIBE".into()));
+        initial
+            .headers
+            .unique_push(Header::To("<sip:bob@example.com>".into()));
+        let credential = Credential {
+            username: "alice".into(),
+            password: "secret".into(),
+            ..Default::default()
+        };
+        let dlg = layer
+            .get_or_create_client_subscription(
+                "audit".into(),
+                "alice".into(),
+                String::new(),
+                initial,
+                states,
+                Some(credential),
+                Some("sip:local@127.0.0.1:5060".try_into().unwrap()),
+            )
+            .unwrap();
+        dlg.inner.set_server_connection(Some(conn.clone()));
+        let peer = async {
+            for retry in 0..=usize::from(challenge) {
+                let TransportEvent::Incoming(SipMessage::Request(request), _, _) =
+                    out.recv().await.unwrap()
+                else {
+                    panic!("missing SUBSCRIBE")
+                };
+                assert_eq!(request.method, Method::Subscribe);
+                assert!(request.to_header().unwrap().tag().unwrap().is_none());
+                assert_eq!(
+                    request
+                        .headers
+                        .iter()
+                        .any(|h| matches!(h, Header::Authorization(_))),
+                    retry == 1
+                );
+                let mut response = if challenge && retry == 0 {
+                    let mut response =
+                        ep.inner
+                            .make_response(&request, StatusCode::Unauthorized, None);
+                    response.headers.push(Header::WwwAuthenticate(
+                        r#"Digest realm="example.com", nonce="nonce", algorithm=MD5"#.into(),
+                    ));
+                    response
+                } else {
+                    let mut response = ep.inner.make_response(&request, StatusCode::OK, None);
+                    response
+                        .headers
+                        .unique_push(Header::Contact(format!("<{NEW}>").into()));
+                    response
+                };
+                response
+                    .headers
+                    .unique_push(Header::To("<sip:bob@example.com>;tag=bob".into()));
+                ep.inner
+                    .on_received_message(response.into(), conn.clone(), conn.get_addr())
+                    .await
+                    .unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(dlg.subscribe(None, None), peer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result
+                .unwrap()
+                .expect("missing tagged SUBSCRIBE response")
+                .status_code,
+            StatusCode::OK
+        );
+        assert_eq!(dlg.inner.remote_uri.lock().to_string(), NEW);
+
+        dlg.inner.update_remote_tag("bob").unwrap();
+        let peer = async {
+            let TransportEvent::Incoming(SipMessage::Request(request), _, _) =
+                out.recv().await.unwrap()
+            else {
+                panic!("missing refresh")
+            };
+            assert_eq!(request.uri.to_string(), NEW);
+            let mut response = ep.inner.make_response(&request, StatusCode::OK, None);
+            response
+                .headers
+                .unique_push(Header::To("<sip:bob@example.com>;tag=foreign".into()));
+            response
+                .headers
+                .unique_push(Header::Contact(format!("<{OLD}>").into()));
+            ep.inner
+                .on_received_message(response.into(), conn.clone(), conn.get_addr())
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(dlg.subscribe(None, None), peer)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap().is_none());
+        assert_eq!(dlg.id().remote_tag, "bob");
+        assert_eq!(dlg.inner.remote_uri.lock().to_string(), NEW);
+    }
 }

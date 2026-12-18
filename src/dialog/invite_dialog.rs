@@ -1004,8 +1004,8 @@ impl InviteDialog {
 
         if self.inner.is_confirmed() {
             // Validate before the application can change its media state or
-            // accept the request. Receiving a Contact alone does not commit it.
-            if DialogInner::is_target_refresh(&tx.original.method)
+            // accept the request. Subscription requests validate at dispatch.
+            if matches!(tx.original.method, Method::Invite | Method::Update)
                 && DialogInner::parse_target_refresh_contact(&tx.original).is_err()
             {
                 tx.reply(StatusCode::BadRequest).await?;
@@ -1204,19 +1204,16 @@ impl InviteDialog {
 
     async fn handle_subscribe(&mut self, tx: &mut Transaction) -> Result<()> {
         debug!(id = %self.id(), uri = %tx.original.uri, "received subscribe");
-        let (handle, rx) = TransactionHandle::new();
         self.inner
-            .transition(DialogState::Updated(self.id(), tx.original.clone(), handle));
-        self.inner.process_transaction_handle(tx, rx).await
+            .handle_subscription_request(tx, DialogState::Updated)
+            .await
     }
 
     async fn handle_refer(&mut self, tx: &mut Transaction) -> Result<()> {
         debug!(id = %self.id(), uri = %tx.original.uri, "received refer");
-        let (handle, rx) = TransactionHandle::new();
         self.inner
-            .transition(DialogState::Refer(self.id(), tx.original.clone(), handle));
-
-        self.inner.process_transaction_handle(tx, rx).await
+            .handle_subscription_request(tx, DialogState::Refer)
+            .await
     }
 
     async fn handle_message(&mut self, tx: &mut Transaction) -> Result<()> {
@@ -1230,11 +1227,9 @@ impl InviteDialog {
 
     async fn handle_notify(&mut self, tx: &mut Transaction) -> Result<()> {
         debug!(id = %self.id(), uri = %tx.original.uri, "received notify");
-        let (handle, rx) = TransactionHandle::new();
         self.inner
-            .transition(DialogState::Notify(self.id(), tx.original.clone(), handle));
-
-        self.inner.process_transaction_handle(tx, rx).await
+            .handle_subscription_request(tx, DialogState::Notify)
+            .await
     }
 
     async fn handle_reinvite(&mut self, tx: &mut Transaction) -> Result<()> {

@@ -126,3 +126,55 @@ async fn unhandled_method_in_confirmed_dialog_gets_405() {
     assert!(events.try_recv().is_err());
     assert_eq!(response(&mut out).status_code, StatusCode::MethodNotAllowed);
 }
+
+#[tokio::test]
+async fn refer_with_two_contacts_before_ack_gets_400_without_event() {
+    let (mut dlg, mut tx, mut events, mut out) =
+        incoming(TransactionRole::Server, DialogState::WaitAck, Method::Refer).await;
+    tx.original
+        .headers
+        .push(Header::Contact("<sip:other@example.com>".into()));
+    dlg.handle(&mut tx).await.unwrap();
+    assert_eq!(response(&mut out).status_code, StatusCode::BadRequest);
+    assert!(events.try_recv().is_err());
+    assert!(dlg.state().waiting_ack());
+}
+
+#[tokio::test]
+async fn invalid_contact_is_rejected_before_subscription_events() {
+    for (role, method) in [
+        (TransactionRole::Client, Method::Notify),
+        (TransactionRole::Client, Method::Refer),
+        (TransactionRole::Server, Method::Subscribe),
+        (TransactionRole::Server, Method::Refer),
+    ] {
+        let (dlg, mut tx, mut events, mut out) =
+            incoming(role, DialogState::Confirmed, method).await;
+        tx.original.headers.unique_push(Header::Contact("*".into()));
+        dlg.as_subscription().handle(&mut tx).await.unwrap();
+        assert_eq!(response(&mut out).status_code, StatusCode::BadRequest);
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn invalid_contact_is_rejected_before_invite_dialog_events() {
+    for (role, method, early) in [
+        (TransactionRole::Client, Method::Subscribe, true),
+        (TransactionRole::Server, Method::Subscribe, true),
+        (TransactionRole::Server, Method::Notify, true),
+        (TransactionRole::Server, Method::Notify, false),
+        (TransactionRole::Server, Method::Subscribe, false),
+    ] {
+        let state = if early {
+            DialogState::Early
+        } else {
+            DialogState::Confirmed
+        };
+        let (mut dlg, mut tx, mut events, mut out) = incoming(role, state, method).await;
+        tx.original.headers.unique_push(Header::Contact("*".into()));
+        dlg.handle(&mut tx).await.unwrap();
+        assert_eq!(response(&mut out).status_code, StatusCode::BadRequest);
+        assert!(events.try_recv().is_err());
+    }
+}
