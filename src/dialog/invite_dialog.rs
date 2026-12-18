@@ -1056,7 +1056,7 @@ impl InviteDialog {
                 Method::Notify => return self.handle_notify(tx).await,
                 _ => {
                     debug!(id = %self.id(), method = ?tx.original.method, "invalid request method");
-                    tx.reply(StatusCode::MethodNotAllowed).await?;
+                    self.inner.reply_method_not_allowed(tx).await?;
                     return Err(crate::Error::DialogError(
                         "invalid request".to_string(),
                         self.id(),

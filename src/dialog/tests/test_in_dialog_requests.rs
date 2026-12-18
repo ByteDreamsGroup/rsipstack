@@ -4,7 +4,7 @@ use crate::dialog::{
     invite_dialog::InviteDialog,
     DialogId,
 };
-use crate::sip::{Header, Method, Response, SipMessage, StatusCode};
+use crate::sip::{Header, HeadersExt, Method, Response, SipMessage, StatusCode};
 use crate::transaction::{
     key::{TransactionKey, TransactionRole},
     transaction::Transaction,
@@ -25,6 +25,20 @@ async fn incoming(
     UnboundedReceiver<TransportEvent>,
 ) {
     let ep = EndpointBuilder::new().build();
+    incoming_with_endpoint(ep, role, state, method).await
+}
+
+async fn incoming_with_endpoint(
+    ep: crate::transaction::endpoint::Endpoint,
+    role: TransactionRole,
+    state: fn(DialogId, Response) -> DialogState,
+    method: Method,
+) -> (
+    InviteDialog,
+    Transaction,
+    UnboundedReceiver<DialogState>,
+    UnboundedReceiver<TransportEvent>,
+) {
     let (conn, out) = channel().await;
     let (states, events) = unbounded_channel();
     let (tu, _) = unbounded_channel();
@@ -124,7 +138,36 @@ async fn unhandled_method_in_confirmed_dialog_gets_405() {
     .await;
     assert!(dlg.handle(&mut tx).await.is_err());
     assert!(events.try_recv().is_err());
-    assert_eq!(response(&mut out).status_code, StatusCode::MethodNotAllowed);
+    let reply = response(&mut out);
+    assert_eq!(reply.status_code, StatusCode::MethodNotAllowed);
+    assert_eq!(reply.header_value("Allow"), None);
+    assert_eq!(reply.header_value("Allow-Events"), None);
+}
+
+#[tokio::test]
+async fn method_not_allowed_lists_endpoint_methods() {
+    for role in [TransactionRole::Server, TransactionRole::Client] {
+        let ep = EndpointBuilder::new()
+            .with_allows(vec![Method::Invite, Method::Bye, Method::Subscribe])
+            .build();
+        let (mut dlg, mut tx, mut events, mut out) =
+            incoming_with_endpoint(ep, role, DialogState::Confirmed, Method::Publish).await;
+        if role == TransactionRole::Client {
+            let mut client =
+                crate::dialog::client_dialog::ClientInviteDialog::try_from(dlg).unwrap();
+            assert!(client.handle(&mut tx).await.is_err());
+        } else {
+            assert!(dlg.handle(&mut tx).await.is_err());
+        }
+        assert!(events.try_recv().is_err());
+        let reply = response(&mut out);
+        assert_eq!(reply.status_code, StatusCode::MethodNotAllowed);
+        assert_eq!(
+            reply.header_value("Allow").as_deref(),
+            Some("INVITE, BYE, SUBSCRIBE")
+        );
+        assert_eq!(reply.header_value("Allow-Events"), None);
+    }
 }
 
 #[tokio::test]
