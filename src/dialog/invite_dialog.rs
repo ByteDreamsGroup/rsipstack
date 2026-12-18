@@ -184,6 +184,17 @@ impl InviteDialog {
     /// Reject the incoming INVITE (default `603 Decline`).
     /// No-op for UAC dialogs.
     pub fn reject(&self, code: Option<StatusCode>, reason: Option<String>) -> Result<()> {
+        let headers = reason.map(|reason| vec![Header::Reason(reason.into())]);
+        self.reject_with_headers(code, headers)
+    }
+
+    /// Reject the incoming INVITE with additional headers (default `603 Decline`).
+    /// No-op for UAC dialogs and for confirmed or terminated dialogs.
+    pub fn reject_with_headers(
+        &self,
+        code: Option<StatusCode>,
+        headers: Option<Vec<Header>>,
+    ) -> Result<()> {
         if self.role() != TransactionRole::Server {
             return Ok(());
         }
@@ -197,8 +208,11 @@ impl InviteDialog {
             }
             self.inner.record_local_termination();
         }
+        let reason = headers.iter().flatten().find_map(|header| match header {
+            Header::Reason(reason) => Some(reason.value()),
+            _ => None,
+        });
         debug!(id = %self.id(), ?code, ?reason, "rejecting dialog");
-        let headers = reason.map(|reason| vec![Header::Reason(reason.into())]);
         let resp = self.inner.make_response(
             &self.initial_request(),
             code.unwrap_or(StatusCode::Decline),
