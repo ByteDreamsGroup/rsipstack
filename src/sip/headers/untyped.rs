@@ -725,6 +725,16 @@ impl core::convert::From<u32> for MaxForwards {
     }
 }
 
+impl<'a> ToTypedHeader<'a> for MaxForwards {
+    type Typed = typed::MaxForwards;
+}
+impl core::convert::TryInto<typed::MaxForwards> for MaxForwards {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::MaxForwards, Error> {
+        typed::MaxForwards::parse(self.0.trim())
+    }
+}
+
 impl<'a> ToTypedHeader<'a> for WwwAuthenticate {
     type Typed = typed::WwwAuthenticate;
 }
@@ -779,6 +789,11 @@ impl core::convert::TryInto<typed::Contact> for Contact {
 impl core::convert::From<typed::CSeq> for CSeq {
     fn from(c: typed::CSeq) -> Self {
         Self(c.to_string())
+    }
+}
+impl core::convert::From<typed::MaxForwards> for MaxForwards {
+    fn from(m: typed::MaxForwards) -> Self {
+        Self(m.to_string())
     }
 }
 impl core::convert::From<typed::WwwAuthenticate> for WwwAuthenticate {
