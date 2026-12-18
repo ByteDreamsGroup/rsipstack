@@ -78,17 +78,14 @@ impl ClientSubscriptionDialog {
     pub async fn handle(&mut self, tx: &mut Transaction) -> Result<()> {
         match tx.original.method {
             Method::Notify => {
-                let (handle, rx) = TransactionHandle::new();
                 self.inner
-                    .transition(DialogState::Notify(self.id(), tx.original.clone(), handle));
-                self.inner.process_transaction_handle(tx, rx).await
+                    .handle_subscription_request(tx, DialogState::Notify)
+                    .await
             }
             Method::Refer => {
-                let (handle, rx) = TransactionHandle::new();
                 self.inner
-                    .transition(DialogState::Refer(self.id(), tx.original.clone(), handle));
-
-                self.inner.process_transaction_handle(tx, rx).await
+                    .handle_subscription_request(tx, DialogState::Refer)
+                    .await
             }
             Method::Message => {
                 let (handle, rx) = TransactionHandle::new();
@@ -198,16 +195,14 @@ impl ServerSubscriptionDialog {
     pub async fn handle(&mut self, tx: &mut Transaction) -> Result<()> {
         match tx.original.method {
             Method::Subscribe => {
-                let (handle, rx) = TransactionHandle::new();
                 self.inner
-                    .transition(DialogState::Updated(self.id(), tx.original.clone(), handle));
-                self.inner.process_transaction_handle(tx, rx).await
+                    .handle_subscription_request(tx, DialogState::Updated)
+                    .await
             }
             Method::Refer => {
-                let (handle, rx) = TransactionHandle::new();
                 self.inner
-                    .transition(DialogState::Refer(self.id(), tx.original.clone(), handle));
-                self.inner.process_transaction_handle(tx, rx).await
+                    .handle_subscription_request(tx, DialogState::Refer)
+                    .await
             }
             Method::Message => {
                 let (handle, rx) = TransactionHandle::new();
