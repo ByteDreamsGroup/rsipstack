@@ -40,6 +40,7 @@ pub use route::Route;
 pub use service_route::ServiceRoute;
 pub use to::To;
 pub use via::Via;
+pub use warning::Warning;
 pub use www_authenticate::WwwAuthenticate;
 
 pub mod allow;
@@ -61,4 +62,5 @@ pub mod route;
 pub mod service_route;
 pub mod to;
 pub mod via;
+pub mod warning;
 pub mod www_authenticate;

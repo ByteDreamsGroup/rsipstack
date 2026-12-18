@@ -735,6 +735,16 @@ impl core::convert::TryInto<typed::MaxForwards> for MaxForwards {
     }
 }
 
+impl<'a> ToTypedHeader<'a> for Warning {
+    type Typed = typed::Warning;
+}
+impl core::convert::TryInto<typed::Warning> for Warning {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::Warning, Error> {
+        typed::Warning::parse(self.0.trim())
+    }
+}
+
 impl<'a> ToTypedHeader<'a> for WwwAuthenticate {
     type Typed = typed::WwwAuthenticate;
 }
@@ -799,6 +809,11 @@ impl core::convert::From<typed::Expires> for Expires {
 impl core::convert::From<typed::MaxForwards> for MaxForwards {
     fn from(m: typed::MaxForwards) -> Self {
         Self(m.to_string())
+    }
+}
+impl core::convert::From<typed::Warning> for Warning {
+    fn from(w: typed::Warning) -> Self {
+        Self(w.to_string())
     }
 }
 impl core::convert::From<typed::WwwAuthenticate> for WwwAuthenticate {

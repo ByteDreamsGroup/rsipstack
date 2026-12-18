@@ -35,7 +35,7 @@ pub mod typed {
         Allow, Authorization, CSeq, Contact, Diversion, DiversionEntry, DiversionReason, Expires,
         From, HistoryInfo, HistoryInfoEntry, Identity, MaxForwards, ProxyAuthenticate,
         ProxyAuthorization, RecordRoute, ReferTo, Replaces, Route, ServiceRoute, To, Tokenize,
-        TypedHeader, Via, WwwAuthenticate,
+        TypedHeader, Via, Warning, WwwAuthenticate,
     };
     pub mod tokenizers {
         pub use crate::sip::headers::typed::tokenizers::{AuthTokenizer, CseqTokenizer};
