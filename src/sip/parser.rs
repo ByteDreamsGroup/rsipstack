@@ -251,10 +251,7 @@ fn validate_message_headers(message: &SipMessage) -> Result<(), Error> {
                 }
             }
             Header::MaxForwards(m) => {
-                m.value()
-                    .trim()
-                    .parse::<u8>()
-                    .map_err(|_| Error::ParseError("Max-Forwards: invalid value".into()))?;
+                crate::sip::headers::typed::MaxForwards::parse(m.value())?;
             }
             Header::Expires(e) => {
                 e.seconds()?;
