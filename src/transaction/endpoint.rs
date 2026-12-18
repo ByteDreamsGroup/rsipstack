@@ -58,6 +58,10 @@ pub struct EndpointOption {
     /// proxies (section 16) must not ACK a 2xx and must see retransmitted 2xx.
     /// `true` keeps the UA behavior the dialog layer relies on.
     pub auto_ack_2xx: bool,
+    /// The Max-Forwards value of each request this endpoint originates
+    /// (default 70, the value RFC 3261 section 8.1.1.6 recommends).
+    /// An application header that replaces Max-Forwards still wins.
+    pub max_forwards: u8,
 }
 
 impl Default for EndpointOption {
@@ -72,6 +76,7 @@ impl Default for EndpointOption {
             callid_format: CallIdFormat::default(),
             history_info_enabled: false,
             auto_ack_2xx: true,
+            max_forwards: 70,
         }
     }
 }

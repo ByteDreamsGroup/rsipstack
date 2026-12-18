@@ -180,6 +180,42 @@ mod tests {
     }
 
     #[test]
+    fn test_make_request_max_forwards() -> Result<()> {
+        for (option, expected) in [
+            (EndpointOption::default(), "70"),
+            (
+                EndpointOption {
+                    max_forwards: 20,
+                    ..Default::default()
+                },
+                "20",
+            ),
+        ] {
+            let endpoint = build_endpoint(option);
+            let via = endpoint.inner.get_via(Some(udp_sip_addr()?), None)?;
+            let req = endpoint.inner.make_request(
+                Method::Options,
+                "sip:example.com".try_into()?,
+                via,
+                From {
+                    display_name: None,
+                    uri: "sip:alice@example.com".try_into()?,
+                    params: vec![Param::Tag(make_tag())],
+                },
+                To {
+                    display_name: None,
+                    uri: "sip:bob@example.com".try_into()?,
+                    params: vec![],
+                },
+                1,
+                None,
+            );
+            assert_eq!(req.max_forwards_header()?.value(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_registration_callid_format() -> Result<()> {
         let endpoint = build_endpoint(EndpointOption::default());
         let reg = Registration::new(endpoint.inner.clone(), None);

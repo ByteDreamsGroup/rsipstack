@@ -118,7 +118,7 @@ impl EndpointInner {
                 }
                 .into(),
             ),
-            Header::MaxForwards(70.into()),
+            crate::sip::typed::MaxForwards::from(self.option.max_forwards).into(),
             Header::UserAgent(self.user_agent.clone().into()),
         ];
         Request {
@@ -383,7 +383,7 @@ impl EndpointInner {
             }
             _ => {}
         }
-        headers.push(Header::MaxForwards(70.into()));
+        headers.push(crate::sip::typed::MaxForwards::from(self.option.max_forwards).into());
         headers.iter_mut().for_each(|h| {
             if let Header::CSeq(cseq) = h {
                 cseq.mut_method(crate::sip::Method::Ack).ok();

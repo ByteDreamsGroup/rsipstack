@@ -1120,7 +1120,9 @@ impl DialogInner {
             crate::sip::routing::encode(self.remote_uri.lock().clone(), &self.route_set.lock())?;
         out.extend(routes.into_iter().map(Header::Route));
 
-        out.push(Header::MaxForwards(70.into()));
+        out.push(
+            crate::sip::typed::MaxForwards::from(self.endpoint_inner.option.max_forwards).into(),
+        );
 
         // RFC 7989: participating dialogs carry `Session-ID: <local>;remote=<peer>`
         // on every in-dialog request. Skipped when the caller supplies their own.
@@ -1919,7 +1921,9 @@ impl DialogInner {
             headers.push(Contact::from(uri.clone()).into());
         }
         headers.extend(routes.into_iter().map(Header::Route));
-        headers.push(Header::MaxForwards(70.into()));
+        headers.push(
+            crate::sip::typed::MaxForwards::from(self.endpoint_inner.option.max_forwards).into(),
+        );
 
         debug!(id = %id, uri = %contact_uri, "sending BYE to a forked dialog");
         self.do_request(crate::sip::Request {
