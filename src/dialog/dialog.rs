@@ -2425,10 +2425,6 @@ impl DialogInner {
                         let accepts_refresh =
                             Self::accepts_target_refresh(&tx.original.method, &response);
                         let send_res = tx.respond(response).await;
-                        if let Some(flushed_tx) = flushed {
-                            let _ = flushed_tx.try_send(());
-                        }
-                        send_res?;
 
                         // Commit only once the accepting response was sent.
                         // An error (including a later 488 after reliable 183)
@@ -2436,10 +2432,14 @@ impl DialogInner {
                         // Non-INVITE respond() can terminate the transaction
                         // and move last_response into the finished cache.
                         if let Some(target) = &target {
-                            if accepts_refresh {
+                            if accepts_refresh && send_res.is_ok() {
                                 self.accept_target_refresh(cseq, target);
                             }
                         }
+                        if let Some(flushed_tx) = flushed {
+                            let _ = flushed_tx.try_send(());
+                        }
+                        send_res?;
 
                         if is_final {
                             return Ok(());
