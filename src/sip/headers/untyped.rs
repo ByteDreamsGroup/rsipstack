@@ -709,13 +709,13 @@ impl core::convert::From<u32> for Expires {
     }
 }
 
-impl Expires {
-    /// The delta-seconds value (RFC 3261 §20.19).
-    pub fn seconds(&self) -> Result<u32, Error> {
-        self.0
-            .trim()
-            .parse()
-            .map_err(|_| Error::ParseError("Expires: invalid value".into()))
+impl<'a> ToTypedHeader<'a> for Expires {
+    type Typed = typed::Expires;
+}
+impl core::convert::TryInto<typed::Expires> for Expires {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::Expires, Error> {
+        typed::Expires::parse(self.0.trim())
     }
 }
 
@@ -732,6 +732,16 @@ impl core::convert::TryInto<typed::MaxForwards> for MaxForwards {
     type Error = Error;
     fn try_into(self) -> Result<typed::MaxForwards, Error> {
         typed::MaxForwards::parse(self.0.trim())
+    }
+}
+
+impl<'a> ToTypedHeader<'a> for Warning {
+    type Typed = typed::Warning;
+}
+impl core::convert::TryInto<typed::Warning> for Warning {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::Warning, Error> {
+        typed::Warning::parse(self.0.trim())
     }
 }
 
@@ -791,9 +801,19 @@ impl core::convert::From<typed::CSeq> for CSeq {
         Self(c.to_string())
     }
 }
+impl core::convert::From<typed::Expires> for Expires {
+    fn from(e: typed::Expires) -> Self {
+        Self(e.to_string())
+    }
+}
 impl core::convert::From<typed::MaxForwards> for MaxForwards {
     fn from(m: typed::MaxForwards) -> Self {
         Self(m.to_string())
+    }
+}
+impl core::convert::From<typed::Warning> for Warning {
+    fn from(w: typed::Warning) -> Self {
+        Self(w.to_string())
     }
 }
 impl core::convert::From<typed::WwwAuthenticate> for WwwAuthenticate {
@@ -874,25 +894,6 @@ impl core::convert::TryInto<typed::Replaces> for Replaces {
 impl core::convert::From<typed::Replaces> for Replaces {
     fn from(r: typed::Replaces) -> Self {
         Self(r.to_string())
-    }
-}
-
-#[cfg(test)]
-mod expires_tests {
-    use super::*;
-
-    #[test]
-    fn seconds_reads_delta_seconds() {
-        assert_eq!(Expires::new("7200").seconds().unwrap(), 7200);
-        assert_eq!(Expires::new(" 0 ").seconds().unwrap(), 0);
-        assert_eq!(Expires::from(u32::MAX).seconds().unwrap(), u32::MAX);
-    }
-
-    #[test]
-    fn seconds_rejects_a_value_outside_delta_seconds() {
-        for value in ["", "abc", "-1", "4294967296", "60;x=1"] {
-            assert!(Expires::new(value).seconds().is_err(), "{value}");
-        }
     }
 }
 
