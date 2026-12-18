@@ -98,7 +98,9 @@ impl TransactionHandle {
     }
 
     /// Send a response with optional headers/body and wait until the server
-    /// transaction has flushed it onto the transport.
+    /// transaction has flushed it onto the transport. When this returns, any
+    /// target refresh accepted by the response is already in effect for the
+    /// next in-dialog request.
     pub async fn respond_and_wait(
         &self,
         status: StatusCode,
@@ -131,7 +133,7 @@ impl TransactionHandle {
 /// * `Early` - Dialog is in early state (1xx response received, except 100)
 /// * `WaitAck` - Server dialog waiting for ACK after sending 2xx response
 /// * `Confirmed` - UAC received 2xx (ACK may still be sending); UAS received ACK
-/// * `Updated` - Dialog received an UPDATE request
+/// * `Updated` - Dialog received an UPDATE, re-INVITE or SUBSCRIBE request
 /// * `Notify` - Dialog received a NOTIFY request
 /// * `Info` - Dialog received an INFO request
 /// * `Options` - Dialog received an OPTIONS request
@@ -980,7 +982,10 @@ impl DialogInner {
     }
 
     pub(super) fn is_target_refresh(method: &Method) -> bool {
-        matches!(method, Method::Invite | Method::Update)
+        matches!(
+            method,
+            Method::Invite | Method::Update | Method::Refer | Method::Subscribe | Method::Notify
+        )
     }
 
     /// Parse without changing any dialog state. A refresh never learns a new
@@ -1216,6 +1221,19 @@ impl DialogInner {
         let mut addr = listens.first().cloned()?;
         addr.r#type = Some(transport);
         Some(addr)
+    }
+
+    pub(super) async fn reply_method_not_allowed(&self, tx: &mut Transaction) -> Result<()> {
+        let headers = self
+            .endpoint_inner
+            .allows
+            .lock()
+            .as_ref()
+            .filter(|methods| !methods.is_empty())
+            .map(|methods| vec![crate::sip::typed::Allow::from(methods.clone()).into()])
+            .unwrap_or_default();
+        tx.reply_with(StatusCode::MethodNotAllowed, headers, None)
+            .await
     }
 
     pub(super) fn make_response(
@@ -1572,7 +1590,11 @@ impl DialogInner {
                     // In-dialog responses cannot establish a different dialog.
                     // Do not let a mismatched tag rewrite either the target or
                     // the tag used for the next PRACK/request.
+                    // A first SUBSCRIBE and its authentication challenge
+                    // can supply a To tag before the dialog has one.
                     if Self::is_target_refresh(&method)
+                        && (matches!(method, Method::Invite | Method::Update)
+                            || !self.id.lock().remote_tag.is_empty())
                         && !DialogId::try_from((&resp, TransactionRole::Client))
                             .is_ok_and(|id| id == *self.id.lock())
                     {
@@ -2350,11 +2372,26 @@ impl DialogInner {
         self.state_sender.send(state).ok();
     }
 
-    #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
+    pub(super) async fn handle_subscription_request(
+        &self,
+        tx: &mut Transaction,
+        event: impl FnOnce(DialogId, Request, TransactionHandle) -> DialogState,
+    ) -> Result<()> {
+        // Validate before publishing the request, including in early dialogs.
+        let target = match Self::parse_target_refresh_contact(&tx.original) {
+            Ok(target) => target,
+            Err(_) => return tx.reply(StatusCode::BadRequest).await,
+        };
+        let (handle, rx) = TransactionHandle::new();
+        let id = self.id.lock().clone();
+        self.transition(event(id, tx.original.clone(), handle));
+        self.process_transaction_commands(tx, rx, target).await
+    }
+
     pub async fn process_transaction_handle(
         &self,
         tx: &mut Transaction,
-        mut rx: TransactionCommandReceiver,
+        rx: TransactionCommandReceiver,
     ) -> Result<()> {
         let target = if Self::is_target_refresh(&tx.original.method) {
             match Self::parse_target_refresh_contact(&tx.original) {
@@ -2364,6 +2401,16 @@ impl DialogInner {
         } else {
             None
         };
+        self.process_transaction_commands(tx, rx, target).await
+    }
+
+    #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
+    async fn process_transaction_commands(
+        &self,
+        tx: &mut Transaction,
+        mut rx: TransactionCommandReceiver,
+        target: Option<RemoteTarget>,
+    ) -> Result<()> {
         let cseq = tx.original.cseq_header()?.seq()?;
         let timeout_duration = self.endpoint_inner.option.t1x64;
         let result = crate::platform::timeout_opt(timeout_duration, async {
@@ -2380,10 +2427,6 @@ impl DialogInner {
                         let accepts_refresh =
                             Self::accepts_target_refresh(&tx.original.method, &response);
                         let send_res = tx.respond(response).await;
-                        if let Some(flushed_tx) = flushed {
-                            let _ = flushed_tx.try_send(());
-                        }
-                        send_res?;
 
                         // Commit only once the accepting response was sent.
                         // An error (including a later 488 after reliable 183)
@@ -2391,10 +2434,14 @@ impl DialogInner {
                         // Non-INVITE respond() can terminate the transaction
                         // and move last_response into the finished cache.
                         if let Some(target) = &target {
-                            if accepts_refresh {
+                            if accepts_refresh && send_res.is_ok() {
                                 self.accept_target_refresh(cseq, target);
                             }
                         }
+                        if let Some(flushed_tx) = flushed {
+                            let _ = flushed_tx.try_send(());
+                        }
+                        send_res?;
 
                         if is_final {
                             return Ok(());

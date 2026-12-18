@@ -573,7 +573,7 @@ impl ClientInviteDialog {
                 crate::sip::Method::Notify => return self.handle_notify(tx).await,
                 _ => {
                     debug!(id = %self.id(), method = ?tx.original.method, "invalid request method");
-                    tx.reply(crate::sip::StatusCode::MethodNotAllowed).await?;
+                    self.inner.reply_method_not_allowed(tx).await?;
                     return Err(crate::Error::DialogError(
                         "invalid request".to_string(),
                         self.id(),
@@ -643,14 +643,14 @@ impl ClientInviteDialog {
 
     async fn handle_refer(&mut self, tx: &mut Transaction) -> Result<()> {
         debug!(id = %self.id(), uri = %tx.original.uri, "received refer");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Refer(self.id(), tx.original.clone(), handle));
+        let result = self
+            .inner
+            .handle_subscription_request(tx, DialogState::Refer)
+            .await;
 
         // RFC 3515: the REFER was answered (usually 202) and the dialog must
         // go back to Confirmed — the implicit subscription's NOTIFYs are
         // in-dialog requests that need the confirmed dialog.
-        let result = self.inner.process_transaction_handle(tx, rx).await;
         self.return_to_confirmed(tx);
         result
     }
@@ -668,10 +668,10 @@ impl ClientInviteDialog {
 
     async fn handle_notify(&mut self, tx: &mut Transaction) -> Result<()> {
         debug!(id = %self.id(), uri = %tx.original.uri, "received notify");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Notify(self.id(), tx.original.clone(), handle));
-        let result = self.inner.process_transaction_handle(tx, rx).await;
+        let result = self
+            .inner
+            .handle_subscription_request(tx, DialogState::Notify)
+            .await;
         self.return_to_confirmed(tx);
         result
     }

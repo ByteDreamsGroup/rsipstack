@@ -978,6 +978,15 @@ impl InviteDialog {
             return Ok(());
         }
 
+        if tx.original.method == Method::Subscribe
+            && matches!(
+                self.state(),
+                DialogState::Early(..) | DialogState::WaitAck(..)
+            )
+        {
+            return self.handle_subscribe(tx).await;
+        }
+
         // RFC 3311: UPDATE is valid before the initial INVITE is accepted.
         // Dispatch it without changing the INVITE lifecycle state.
         if tx.original.method == Method::Update
@@ -1041,12 +1050,13 @@ impl InviteDialog {
                 Method::Info => return self.handle_info(tx).await,
                 Method::Options => return self.handle_options(tx).await,
                 Method::Update => return self.handle_update(tx).await,
+                Method::Subscribe => return self.handle_subscribe(tx).await,
                 Method::Refer => return self.handle_refer(tx).await,
                 Method::Message => return self.handle_message(tx).await,
                 Method::Notify => return self.handle_notify(tx).await,
                 _ => {
                     debug!(id = %self.id(), method = ?tx.original.method, "invalid request method");
-                    tx.reply(StatusCode::MethodNotAllowed).await?;
+                    self.inner.reply_method_not_allowed(tx).await?;
                     return Err(crate::Error::DialogError(
                         "invalid request".to_string(),
                         self.id(),
@@ -1192,13 +1202,18 @@ impl InviteDialog {
         self.inner.process_transaction_handle(tx, rx).await
     }
 
+    async fn handle_subscribe(&mut self, tx: &mut Transaction) -> Result<()> {
+        debug!(id = %self.id(), uri = %tx.original.uri, "received subscribe");
+        self.inner
+            .handle_subscription_request(tx, DialogState::Updated)
+            .await
+    }
+
     async fn handle_refer(&mut self, tx: &mut Transaction) -> Result<()> {
         debug!(id = %self.id(), uri = %tx.original.uri, "received refer");
-        let (handle, rx) = TransactionHandle::new();
         self.inner
-            .transition(DialogState::Refer(self.id(), tx.original.clone(), handle));
-
-        self.inner.process_transaction_handle(tx, rx).await
+            .handle_subscription_request(tx, DialogState::Refer)
+            .await
     }
 
     async fn handle_message(&mut self, tx: &mut Transaction) -> Result<()> {
@@ -1212,11 +1227,9 @@ impl InviteDialog {
 
     async fn handle_notify(&mut self, tx: &mut Transaction) -> Result<()> {
         debug!(id = %self.id(), uri = %tx.original.uri, "received notify");
-        let (handle, rx) = TransactionHandle::new();
         self.inner
-            .transition(DialogState::Notify(self.id(), tx.original.clone(), handle));
-
-        self.inner.process_transaction_handle(tx, rx).await
+            .handle_subscription_request(tx, DialogState::Notify)
+            .await
     }
 
     async fn handle_reinvite(&mut self, tx: &mut Transaction) -> Result<()> {
