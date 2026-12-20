@@ -11,6 +11,7 @@ pub enum Header {
     AcceptLanguage(AcceptLanguage),
     AlertInfo(AlertInfo),
     Allow(Allow),
+    AllowEvents(AllowEvents),
     AuthenticationInfo(AuthenticationInfo),
     Authorization(Authorization),
     CSeq(CSeq),
@@ -81,6 +82,7 @@ impl core::fmt::Display for Header {
             Self::AcceptLanguage(inner) => write!(f, "{}", inner),
             Self::AlertInfo(inner) => write!(f, "{}", inner),
             Self::Allow(inner) => write!(f, "{}", inner),
+            Self::AllowEvents(inner) => write!(f, "{}", inner),
             Self::AuthenticationInfo(inner) => write!(f, "{}", inner),
             Self::Authorization(inner) => write!(f, "{}", inner),
             Self::CSeq(inner) => write!(f, "{}", inner),
@@ -153,6 +155,7 @@ impl Header {
             Self::AcceptLanguage(_) => "Accept-Language",
             Self::AlertInfo(_) => "Alert-Info",
             Self::Allow(_) => "Allow",
+            Self::AllowEvents(_) => "Allow-Events",
             Self::AuthenticationInfo(_) => "Authentication-Info",
             Self::Authorization(_) => "Authorization",
             Self::CSeq(_) => "CSeq",
@@ -223,6 +226,7 @@ impl Header {
             Self::AcceptLanguage(h) => h.value(),
             Self::AlertInfo(h) => h.value(),
             Self::Allow(h) => h.value(),
+            Self::AllowEvents(h) => h.value(),
             Self::AuthenticationInfo(h) => h.value(),
             Self::Authorization(h) => h.value(),
             Self::CSeq(h) => h.value(),
@@ -409,6 +413,9 @@ pub fn make_header(name: &str, value: String) -> Header {
         }
         n if n.eq_ignore_ascii_case("Alert-Info") => Header::AlertInfo(AlertInfo::new(value)),
         n if n.eq_ignore_ascii_case("Allow") => Header::Allow(Allow::new(value)),
+        n if n.eq_ignore_ascii_case("Allow-Events") || n.eq_ignore_ascii_case("u") => {
+            Header::AllowEvents(AllowEvents::new(value))
+        }
         n if n.eq_ignore_ascii_case("Authentication-Info") => {
             Header::AuthenticationInfo(AuthenticationInfo::new(value))
         }

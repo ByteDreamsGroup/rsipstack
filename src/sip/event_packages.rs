@@ -174,6 +174,22 @@ pub struct MessageSummary {
     pub account: Option<String>,
 }
 
+/// Write an `application/simple-message-summary` body (RFC 3842 §5.2).
+impl core::fmt::Display for MessageSummary {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let waiting = if self.messages_waiting { "yes" } else { "no" };
+        write!(f, "Messages-Waiting: {waiting}\r\n")?;
+        if let Some(account) = &self.account {
+            write!(f, "Message-Account: {account}\r\n")?;
+        }
+        write!(
+            f,
+            "Voice-Message: {}/{}\r\n",
+            self.new_messages, self.old_messages
+        )
+    }
+}
+
 /// Lenient RFC 3842 `simple-message-summary` parse.
 pub fn parse_message_summary(body: &[u8]) -> Option<MessageSummary> {
     let s = core::str::from_utf8(body).ok()?;
@@ -366,6 +382,35 @@ mod tests {
         let m = parse_message_summary(b"Voice-Message: 3/4 (5/6)\r\n").unwrap();
         assert_eq!((m.new_messages, m.old_messages), (3, 4));
         assert!(parse_message_summary(b"nothing: here\r\n").is_none());
+    }
+
+    #[test]
+    fn message_summary_with_account() {
+        let m = MessageSummary {
+            messages_waiting: true,
+            new_messages: 2,
+            old_messages: 1,
+            account: Some("sip:1001@pbx".into()),
+        };
+        let body = m.to_string();
+        assert_eq!(
+            body,
+            "Messages-Waiting: yes\r\nMessage-Account: sip:1001@pbx\r\nVoice-Message: 2/1\r\n"
+        );
+        assert_eq!(parse_message_summary(body.as_bytes()).unwrap(), m);
+    }
+
+    #[test]
+    fn message_summary_without_account() {
+        let m = MessageSummary {
+            messages_waiting: false,
+            new_messages: 0,
+            old_messages: 3,
+            account: None,
+        };
+        let body = m.to_string();
+        assert_eq!(body, "Messages-Waiting: no\r\nVoice-Message: 0/3\r\n");
+        assert_eq!(parse_message_summary(body.as_bytes()).unwrap(), m);
     }
 
     #[test]

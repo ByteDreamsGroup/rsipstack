@@ -22,10 +22,12 @@ pub trait Tokenize<'a> {
 }
 
 pub use allow::Allow;
+pub use allow_events::AllowEvents;
 pub use authorization::Authorization;
 pub use contact::Contact;
 pub use cseq::CSeq;
 pub use diversion::{Diversion, DiversionEntry, DiversionReason};
+pub use event::{Event, EventType};
 pub use expires::Expires;
 pub use from::From;
 pub use history_info::{HistoryInfo, HistoryInfoEntry};
@@ -44,10 +46,12 @@ pub use warning::Warning;
 pub use www_authenticate::WwwAuthenticate;
 
 pub mod allow;
+pub mod allow_events;
 pub mod authorization;
 pub mod contact;
 pub mod cseq;
 pub mod diversion;
+pub mod event;
 pub mod expires;
 pub mod from;
 pub mod history_info;
