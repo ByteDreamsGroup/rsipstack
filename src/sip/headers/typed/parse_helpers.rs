@@ -91,7 +91,7 @@ pub(crate) fn find_unquoted_lt(s: &str) -> Result<Option<usize>, Error> {
     Ok(lt_pos)
 }
 
-fn is_token(s: &str) -> bool {
+pub(super) fn is_token(s: &str) -> bool {
     !s.is_empty()
         && s.bytes().all(|b| {
             b.is_ascii_alphanumeric()

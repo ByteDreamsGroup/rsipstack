@@ -697,6 +697,16 @@ impl CSeq {
     }
 }
 
+impl<'a> ToTypedHeader<'a> for Event {
+    type Typed = typed::Event;
+}
+impl core::convert::TryInto<typed::Event> for Event {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::Event, Error> {
+        typed::Event::parse(self.0.trim())
+    }
+}
+
 impl core::convert::From<u32> for ContentLength {
     fn from(n: u32) -> Self {
         Self(n.to_string())
@@ -799,6 +809,11 @@ impl core::convert::TryInto<typed::Contact> for Contact {
 impl core::convert::From<typed::CSeq> for CSeq {
     fn from(c: typed::CSeq) -> Self {
         Self(c.to_string())
+    }
+}
+impl core::convert::From<typed::Event> for Event {
+    fn from(e: typed::Event) -> Self {
+        Self(e.to_string())
     }
 }
 impl core::convert::From<typed::Expires> for Expires {
