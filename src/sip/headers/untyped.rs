@@ -96,6 +96,7 @@ untyped_header!(AcceptEncoding, "Accept-Encoding", Header::AcceptEncoding);
 untyped_header!(AcceptLanguage, "Accept-Language", Header::AcceptLanguage);
 untyped_header!(AlertInfo, "Alert-Info", Header::AlertInfo);
 untyped_header!(Allow, "Allow", Header::Allow);
+untyped_header!(AllowEvents, "Allow-Events", Header::AllowEvents);
 untyped_header!(
     AuthenticationInfo,
     "Authentication-Info",
@@ -660,6 +661,16 @@ impl core::convert::TryInto<typed::Via> for Via {
     }
 }
 
+impl<'a> ToTypedHeader<'a> for AllowEvents {
+    type Typed = typed::AllowEvents;
+}
+impl core::convert::TryInto<typed::AllowEvents> for AllowEvents {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::AllowEvents, Error> {
+        typed::AllowEvents::parse(self.0.trim())
+    }
+}
+
 impl<'a> ToTypedHeader<'a> for CSeq {
     type Typed = typed::CSeq;
 }
@@ -806,6 +817,11 @@ impl core::convert::TryInto<typed::Contact> for Contact {
 }
 
 // Typed -> Untyped conversions required by ToTypedHeader::Typed: Into<Self> bound
+impl core::convert::From<typed::AllowEvents> for AllowEvents {
+    fn from(a: typed::AllowEvents) -> Self {
+        Self(a.to_string())
+    }
+}
 impl core::convert::From<typed::CSeq> for CSeq {
     fn from(c: typed::CSeq) -> Self {
         Self(c.to_string())

@@ -22,6 +22,7 @@ pub trait Tokenize<'a> {
 }
 
 pub use allow::Allow;
+pub use allow_events::AllowEvents;
 pub use authorization::Authorization;
 pub use contact::Contact;
 pub use cseq::CSeq;
@@ -45,6 +46,7 @@ pub use warning::Warning;
 pub use www_authenticate::WwwAuthenticate;
 
 pub mod allow;
+pub mod allow_events;
 pub mod authorization;
 pub mod contact;
 pub mod cseq;

@@ -32,10 +32,10 @@ pub mod param {
 
 pub mod typed {
     pub use super::headers::typed::{
-        Allow, Authorization, CSeq, Contact, Diversion, DiversionEntry, DiversionReason, Event,
-        EventType, Expires, From, HistoryInfo, HistoryInfoEntry, Identity, MaxForwards,
-        ProxyAuthenticate, ProxyAuthorization, RecordRoute, ReferTo, Replaces, Route, ServiceRoute,
-        To, Tokenize, TypedHeader, Via, Warning, WwwAuthenticate,
+        Allow, AllowEvents, Authorization, CSeq, Contact, Diversion, DiversionEntry,
+        DiversionReason, Event, EventType, Expires, From, HistoryInfo, HistoryInfoEntry, Identity,
+        MaxForwards, ProxyAuthenticate, ProxyAuthorization, RecordRoute, ReferTo, Replaces, Route,
+        ServiceRoute, To, Tokenize, TypedHeader, Via, Warning, WwwAuthenticate,
     };
     pub mod tokenizers {
         pub use crate::sip::headers::typed::tokenizers::{AuthTokenizer, CseqTokenizer};
@@ -43,10 +43,10 @@ pub mod typed {
 }
 
 pub use headers::untyped::{
-    Accept, AcceptEncoding, AcceptLanguage, AlertInfo, Allow, AuthenticationInfo, Authorization,
-    CSeq, CallId, CallInfo, Contact, ContentDisposition, ContentEncoding, ContentLanguage,
-    ContentLength, ContentType, Date, Diversion, ErrorInfo, Event, Expires, From, HistoryInfo,
-    Identity, InReplyTo, MaxForwards, MimeVersion, MinExpires, MinSE, Organization,
+    Accept, AcceptEncoding, AcceptLanguage, AlertInfo, Allow, AllowEvents, AuthenticationInfo,
+    Authorization, CSeq, CallId, CallInfo, Contact, ContentDisposition, ContentEncoding,
+    ContentLanguage, ContentLength, ContentType, Date, Diversion, ErrorInfo, Event, Expires, From,
+    HistoryInfo, Identity, InReplyTo, MaxForwards, MimeVersion, MinExpires, MinSE, Organization,
     PAssertedIdentity, PPreferredIdentity, Path, Priority, Privacy, ProxyAuthenticate,
     ProxyAuthorization, ProxyRequire, RAck, RSeq, Reason, RecordRoute, ReferTo, ReferredBy,
     Replaces, ReplyTo, Require, RetryAfter, Route, Server, SessionExpires, SessionId, Subject,
