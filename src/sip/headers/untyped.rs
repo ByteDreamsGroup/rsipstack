@@ -756,6 +756,26 @@ impl core::convert::TryInto<typed::MaxForwards> for MaxForwards {
     }
 }
 
+impl<'a> ToTypedHeader<'a> for Require {
+    type Typed = typed::Require;
+}
+impl core::convert::TryInto<typed::Require> for Require {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::Require, Error> {
+        typed::Require::parse(self.0.trim())
+    }
+}
+
+impl<'a> ToTypedHeader<'a> for Unsupported {
+    type Typed = typed::Unsupported;
+}
+impl core::convert::TryInto<typed::Unsupported> for Unsupported {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::Unsupported, Error> {
+        typed::Unsupported::parse(self.0.trim())
+    }
+}
+
 impl<'a> ToTypedHeader<'a> for Warning {
     type Typed = typed::Warning;
 }
@@ -840,6 +860,16 @@ impl core::convert::From<typed::Expires> for Expires {
 impl core::convert::From<typed::MaxForwards> for MaxForwards {
     fn from(m: typed::MaxForwards) -> Self {
         Self(m.to_string())
+    }
+}
+impl core::convert::From<typed::Require> for Require {
+    fn from(r: typed::Require) -> Self {
+        Self(r.to_string())
+    }
+}
+impl core::convert::From<typed::Unsupported> for Unsupported {
+    fn from(u: typed::Unsupported) -> Self {
+        Self(u.to_string())
     }
 }
 impl core::convert::From<typed::Warning> for Warning {

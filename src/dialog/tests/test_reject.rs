@@ -4,7 +4,7 @@ use crate::dialog::{
     invite_dialog::InviteDialog,
     DialogId,
 };
-use crate::sip::{prelude::HeadersExt, Header, Response, StatusCode};
+use crate::sip::{prelude::HeadersExt, typed, Header, Response, StatusCode, ToTypedHeader};
 use crate::transaction::{
     key::TransactionRole,
     transaction::{TransactionEvent, TransactionEventReceiver},
@@ -58,6 +58,41 @@ async fn test_reject_with_headers() -> crate::Result<()> {
         dialog.state(),
         DialogState::Terminated(_, TerminatedReason::UasDecline)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_reject_with_one_unsupported_for_multiple_require_fields() -> crate::Result<()> {
+    let (dialog, mut events) = invite_dialog(TransactionRole::Server).await?;
+    dialog.inner.initial_request.lock().headers.extend(vec![
+        Header::Require("100rel, timer".into()),
+        Header::Require("replaces".into()),
+    ]);
+    let mut option_tags = Vec::new();
+    for header in dialog.initial_request().headers.iter() {
+        if let Header::Require(require) = header {
+            option_tags.extend(require.typed()?.option_tags);
+        }
+    }
+    let unsupported = typed::Unsupported::from(option_tags);
+    dialog.reject_with_headers(
+        Some(StatusCode::BadExtension),
+        Some(vec![unsupported.into()]),
+    )?;
+
+    let TransactionEvent::Respond(response) = events.try_recv().unwrap() else {
+        panic!("expected rejection");
+    };
+    assert_eq!(response.status_code, StatusCode::BadExtension);
+    let fields: Vec<_> = response
+        .headers
+        .iter()
+        .filter(|h| matches!(h, Header::Unsupported(_)))
+        .collect();
+    assert_eq!(
+        fields,
+        vec![&Header::Unsupported("100rel, timer, replaces".into())]
+    );
     Ok(())
 }
 
