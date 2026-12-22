@@ -155,7 +155,7 @@ async fn cancelled_reinvite_waits_for_provisional_and_preserves_session() -> cra
     );
     reply(&peer, address, &request, 100, "Trying").await;
     let (cancel, _) = recv_request(&peer, Method::Cancel).await;
-    assert_cancels(&cancel, &request);
+    assert_cancels(&cancel, &request, None);
     reply(&peer, address, &cancel, 200, "OK").await;
     reply(&peer, address, &request, 487, "Request Terminated").await;
     recv_request(&peer, Method::Ack).await;
@@ -190,7 +190,7 @@ async fn reinvite_cancel_keeps_only_the_top_via_and_cancel_headers() -> crate::R
     reply(&peer, address, &request, 100, "Trying").await;
     cancellation.cancel();
     let (cancel, _) = recv_request(&peer, Method::Cancel).await;
-    assert_cancels(&cancel, &request);
+    assert_cancels(&cancel, &request, None);
     reply(&peer, address, &cancel, 200, "OK").await;
     reply(&peer, address, &request, 487, "Request Terminated").await;
     recv_request(&peer, Method::Ack).await;

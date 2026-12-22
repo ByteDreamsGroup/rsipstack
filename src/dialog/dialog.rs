@@ -411,6 +411,7 @@ pub struct DialogInner {
     pub(super) cancel_requested: AtomicBool,
     /// That CANCEL waits for a provisional response (RFC 3261 §9.1).
     pub(super) cancel_deferred: AtomicBool,
+    pub(super) cancel_headers: Mutex<Option<Vec<Header>>>,
     pub(super) initial_ack: Mutex<Option<Arc<InviteAck>>>,
     pub(super) reinvite_ack: Mutex<Option<Arc<InviteAck>>>,
 }
@@ -609,6 +610,7 @@ impl DialogInner {
             invite_destination: Mutex::new(None),
             cancel_requested: AtomicBool::new(false),
             cancel_deferred: AtomicBool::new(false),
+            cancel_headers: Mutex::new(None),
             initial_ack: Mutex::new(None),
             reinvite_ack: Mutex::new(None),
         })
@@ -2097,6 +2099,7 @@ impl DialogInner {
             invite_destination: Mutex::new(None),
             cancel_requested: AtomicBool::new(false),
             cancel_deferred: AtomicBool::new(false),
+            cancel_headers: Mutex::new(None),
             initial_ack: Mutex::new(None),
             reinvite_ack: Mutex::new(None),
         }))
@@ -2677,7 +2680,7 @@ impl Dialog {
     }
 }
 
-fn is_system_header(h: &crate::sip::Header) -> bool {
+pub(super) fn is_system_header(h: &crate::sip::Header) -> bool {
     use crate::sip::Header::*;
     matches!(
         h,
