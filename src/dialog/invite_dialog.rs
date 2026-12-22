@@ -14,7 +14,8 @@
 use super::dialog::DialogInner;
 use super::dialog::InviteAck;
 use super::dialog::{
-    build_refer_notify, Dialog, DialogInnerRef, DialogState, TerminatedReason, TransactionHandle,
+    build_refer_notify, is_system_header, Dialog, DialogInnerRef, DialogState, TerminatedReason,
+    TransactionHandle,
 };
 use super::subscription::{ClientSubscriptionDialog, ServerSubscriptionDialog};
 use super::DialogId;
@@ -244,6 +245,20 @@ impl InviteDialog {
     }
 
     /// Send a CANCEL request to abort an unanswered INVITE.
+    /// Convenience alias for [`cancel_with_headers`](Self::cancel_with_headers).
+    pub async fn cancel(&self) -> Result<()> {
+        self.cancel_with_headers(None).await
+    }
+
+    /// Send a CANCEL request with additional headers, such as `Reason`
+    /// (RFC 3326 §2).
+    ///
+    /// The headers also go on a CANCEL that waits for the first provisional
+    /// response (RFC 3261 §9.1); a later call with `None` keeps them.
+    /// System headers are ignored, as on a BYE. `Require` and
+    /// `Proxy-Require` are ignored too (RFC 3261 §9.1), and so are
+    /// `Session-ID` (RFC 7989 §6) and `User-Agent`, which stay those of the
+    /// INVITE.
     ///
     /// * `Calling` (no response yet): returns `Ok(())` at once. The CANCEL
     ///   is sent when the first provisional response arrives (RFC 3261
@@ -256,7 +271,7 @@ impl InviteDialog {
     /// registered in the dialog layer. A challenge (401/407) is final.
     /// Once a final response arrived there is nothing to cancel: `Ok(())`.
     /// A UAS cannot send CANCEL: an error; end the INVITE with `reject()`.
-    pub async fn cancel(&self) -> Result<()> {
+    pub async fn cancel_with_headers(&self, headers: Option<Vec<Header>>) -> Result<()> {
         if self.role() != TransactionRole::Client {
             return Err(crate::Error::DialogError(
                 "cancel is a UAC operation; use reject()".to_string(),
@@ -271,12 +286,18 @@ impl InviteDialog {
             match *state {
                 DialogState::Calling(_) => {
                     self.inner.record_local_termination();
+                    if headers.is_some() {
+                        *self.inner.cancel_headers.lock() = headers;
+                    }
                     self.inner.cancel_requested.store(true, Ordering::SeqCst);
                     self.inner.cancel_deferred.store(true, Ordering::SeqCst);
                     return Ok(());
                 }
                 DialogState::Trying(_) | DialogState::Early(_, _) => {
                     self.inner.record_local_termination();
+                    if headers.is_some() {
+                        *self.inner.cancel_headers.lock() = headers;
+                    }
                     self.inner.cancel_requested.store(true, Ordering::SeqCst);
                 }
                 _ => return Ok(()),
@@ -316,10 +337,25 @@ impl InviteDialog {
     /// Send the CANCEL for the initial INVITE, whatever the dialog state.
     pub(super) async fn send_cancel(&self) -> Result<()> {
         debug!(id = %self.id(), "sending cancel request");
-        let cancel_request = self
+        let mut cancel_request = self
             .inner
             .endpoint_inner
             .make_cancel(&self.inner.initial_request.lock())?;
+        if let Some(extra) = self.inner.cancel_headers.lock().as_ref() {
+            for h in extra {
+                if !is_system_header(h)
+                    && !matches!(
+                        h,
+                        Header::Require(_)
+                            | Header::ProxyRequire(_)
+                            | Header::SessionId(_)
+                            | Header::UserAgent(_)
+                    )
+                {
+                    cancel_request.headers.push(h.clone());
+                }
+            }
+        }
         let Some(response) = self.inner.do_request(cancel_request).await? else {
             return Ok(());
         };

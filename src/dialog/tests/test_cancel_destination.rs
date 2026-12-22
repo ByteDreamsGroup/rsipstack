@@ -15,6 +15,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
 const PEER_TAG: &str = "peer-tag";
+const REASON: &str = r#"SIP;cause=200;text="Call completed elsewhere""#;
 
 /// Receive the next request with `method` on the raw peer socket within
 /// `wait`, skipping anything else.
@@ -157,7 +158,7 @@ async fn ringing(
     Ok((dialog_layer, peer, inv, invite))
 }
 
-pub(super) fn assert_cancels(cancel: &Request, invite: &Request) {
+pub(super) fn assert_cancels(cancel: &Request, invite: &Request, expected_extra: Option<&Header>) {
     assert_eq!(cancel.method, Method::Cancel);
     assert_eq!(cancel.uri, invite.uri);
     assert_eq!(
@@ -173,6 +174,14 @@ pub(super) fn assert_cancels(cancel: &Request, invite: &Request) {
     );
     assert_eq!(cseq.method().unwrap(), Method::Cancel);
     assert_eq!(
+        cancel
+            .headers
+            .iter()
+            .filter(|h| matches!(h, Header::CSeq(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
         cancel.via_header().unwrap(),
         &invite.top_via_header().unwrap()
     );
@@ -183,7 +192,23 @@ pub(super) fn assert_cancels(cancel: &Request, invite: &Request) {
         invite.max_forwards_header().unwrap()
     );
     assert_eq!(cancel.user_agent_header(), invite.user_agent_header());
+    assert_eq!(
+        cancel
+            .headers
+            .iter()
+            .filter(|h| matches!(h, Header::UserAgent(_)))
+            .count(),
+        usize::from(invite.user_agent_header().is_some())
+    );
     assert_eq!(cancel.session_id_header(), invite.session_id_header());
+    assert_eq!(
+        cancel
+            .headers
+            .iter()
+            .filter(|h| matches!(h, Header::SessionId(_)))
+            .count(),
+        usize::from(invite.session_id_header().is_some())
+    );
     for preference in ["Accept-Contact", "j", "Request-Disposition"] {
         assert_eq!(other(cancel, preference), other(invite, preference));
     }
@@ -192,6 +217,7 @@ pub(super) fn assert_cancels(cancel: &Request, invite: &Request) {
         crate::sip::parser::content_length(&cancel.headers).unwrap(),
         Some(0)
     );
+    let mut extra = Vec::new();
     for header in cancel.headers.iter() {
         let expected = match header {
             Header::Via(_)
@@ -209,8 +235,11 @@ pub(super) fn assert_cancels(cancel: &Request, invite: &Request) {
             }
             _ => false,
         };
-        assert!(expected, "unexpected header on CANCEL: {}", header.name());
+        if !expected {
+            extra.push(header);
+        }
     }
+    assert_eq!(extra, expected_extra.as_slice());
 }
 
 fn other<'a>(request: &'a Request, name: &str) -> Vec<&'a str> {
@@ -234,9 +263,67 @@ async fn test_explicit_cancel_goes_to_the_invite_destination() -> crate::Result<
     let dialog = dialogs[0].clone();
     let cancelling = tokio::spawn(async move { dialog.cancel().await });
     let (cancel, uac) = recv_request(&peer, Method::Cancel, Duration::from_secs(2)).await;
-    assert_cancels(&cancel, &inv);
+    assert_cancels(&cancel, &inv, None);
     reply(&peer, uac, &cancel, 200, "OK").await;
     cancelling.await.expect("cancel task")?;
+    invite.abort();
+    token.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cancel_with_headers_after_180() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let (dialog_layer, peer, inv, invite) = ringing(&token, false).await?;
+    let dialog = dialog_layer
+        .get_client_dialog_by_call_id(inv.call_id_header()?.value())
+        .pop()
+        .expect("early client dialog");
+    let headers = vec![
+        crate::sip::typed::Reason::parse(REASON)?.into(),
+        Header::Via("SIP/2.0/UDP example.com;branch=z9hG4bK-extra".into()),
+        Header::CSeq("42 CANCEL".into()),
+        Header::Require("100rel".into()),
+        Header::ProxyRequire("timer".into()),
+        Header::SessionId("11111111111111111111111111111111".into()),
+        Header::UserAgent("other/1.0".into()),
+    ];
+    let cancelling = tokio::spawn(async move { dialog.cancel_with_headers(Some(headers)).await });
+    let (cancel, uac) = recv_request(&peer, Method::Cancel, Duration::from_secs(2)).await;
+    assert_cancels(&cancel, &inv, Some(&Header::Reason(REASON.into())));
+    reply(&peer, uac, &cancel, 200, "OK").await;
+    cancelling.await.expect("cancel task")?;
+    invite.abort();
+    token.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cancel_with_headers_before_first_response() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let (layer, option, peer) = setup(&token).await?;
+    let (state_sender, _) = unbounded_channel();
+    let (dialog, invite) = layer.do_invite_async(option, state_sender)?;
+    let wait = Duration::from_secs(2);
+    let (inv, uac) = recv_request(&peer, Method::Invite, wait).await;
+    let client = crate::dialog::client_dialog::ClientInviteDialog::from_inner(dialog.inner);
+    let reason = Header::Reason(REASON.into());
+    client
+        .cancel_with_headers(Some(vec![reason.clone()]))
+        .await?;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            recv_request(&peer, Method::Cancel, wait)
+        )
+        .await
+        .is_err(),
+        "no CANCEL before a provisional"
+    );
+    reply(&peer, uac, &inv, 180, "Ringing").await;
+    let (cancel, uac) = recv_request(&peer, Method::Cancel, wait).await;
+    assert_cancels(&cancel, &inv, Some(&reason));
+    reply(&peer, uac, &cancel, 200, "OK").await;
     invite.abort();
     token.cancel();
     Ok(())
@@ -322,7 +409,7 @@ async fn test_cancel_crossing_2xx_uses_the_invite_destination() -> crate::Result
         packet = recv_request(&invite_peer, Method::Cancel, wait) => packet,
         _ = recv_request(&contact_peer, Method::Cancel, wait) => panic!("CANCEL followed the 2xx ACK"),
     };
-    assert_cancels(&cancel, &invite);
+    assert_cancels(&cancel, &invite, None);
     reply(&invite_peer, cancel_from, &cancel, 200, "OK").await;
     timeout(wait, hangup_result)
         .await
@@ -339,7 +426,29 @@ async fn test_dropped_invite_cancel_goes_to_the_invite_destination() -> crate::R
     invite.abort();
     let _ = invite.await;
     let (cancel, _) = recv_request(&peer, Method::Cancel, Duration::from_secs(2)).await;
-    assert_cancels(&cancel, &inv);
+    assert_cancels(&cancel, &inv, None);
+    token.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dropped_invite_cancel_keeps_the_headers() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let (layer, option, peer) = setup(&token).await?;
+    let (state_sender, _) = unbounded_channel();
+    let (dialog, invite) = layer.do_invite_async(option, state_sender)?;
+    let wait = Duration::from_secs(2);
+    let (inv, uac) = recv_request(&peer, Method::Invite, wait).await;
+    let reason = Header::Reason(REASON.into());
+    dialog
+        .cancel_with_headers(Some(vec![reason.clone()]))
+        .await?;
+    dialog.cancel().await?;
+    invite.abort();
+    let _ = invite.await;
+    reply(&peer, uac, &inv, 180, "Ringing").await;
+    let (cancel, _) = recv_request(&peer, Method::Cancel, wait).await;
+    assert_cancels(&cancel, &inv, Some(&reason));
     token.cancel();
     Ok(())
 }
@@ -354,7 +463,7 @@ async fn test_cancel_goes_to_the_preloaded_route() -> crate::Result<()> {
         .expect("early client dialog");
     let cancelling = tokio::spawn(async move { dialog.cancel().await });
     let (cancel, uac) = recv_request(&peer, Method::Cancel, Duration::from_secs(2)).await;
-    assert_cancels(&cancel, &inv);
+    assert_cancels(&cancel, &inv, None);
     reply(&peer, uac, &cancel, 200, "OK").await;
     cancelling.await.expect("cancel task")?;
     invite.abort();
@@ -483,7 +592,7 @@ async fn run_domain_cancel_reuses_resolved_ip(
         invite.abort();
         let _ = invite.await;
         let (cancel, _) = recv_request(&peer_a, Method::Cancel, wait).await;
-        assert_cancels(&cancel, &inv);
+        assert_cancels(&cancel, &inv, None);
     } else {
         let dialog = dialog_layer
             .get_client_dialog_by_call_id(inv.call_id_header()?.value())
@@ -491,7 +600,7 @@ async fn run_domain_cancel_reuses_resolved_ip(
             .expect("early client dialog");
         let cancelling = tokio::spawn(async move { dialog.cancel().await });
         let (cancel, uac) = recv_request(&peer_a, Method::Cancel, wait).await;
-        assert_cancels(&cancel, &inv);
+        assert_cancels(&cancel, &inv, None);
         reply(&peer_a, uac, &cancel, 200, "OK").await;
         cancelling.await.expect("cancel task")?;
         invite.abort();
@@ -606,7 +715,7 @@ async fn test_udp_cancel_pins_invite_peer_without_bypassing_locator_for_indialog
     invite.abort();
     let _ = invite.await;
     let (cancel, _) = recv_request(&peer_a, Method::Cancel, wait).await;
-    assert_cancels(&cancel, &inv);
+    assert_cancels(&cancel, &inv, None);
     assert_eq!(
         seen_uris.lock().unwrap().as_slice(),
         &[

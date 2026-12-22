@@ -265,6 +265,18 @@ impl ClientInviteDialog {
             .await
     }
 
+    /// Send a CANCEL request with additional headers, such as `Reason`.
+    ///
+    /// See [`InviteDialog::cancel_with_headers`](super::invite_dialog::InviteDialog::cancel_with_headers).
+    pub async fn cancel_with_headers(
+        &self,
+        headers: Option<Vec<crate::sip::Header>>,
+    ) -> Result<()> {
+        super::invite_dialog::InviteDialog::from_inner(self.inner.clone())
+            .cancel_with_headers(headers)
+            .await
+    }
+
     /// Send a re-INVITE request to modify the session
     ///
     /// Sends a re-INVITE request within an established dialog to modify
