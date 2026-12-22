@@ -4,7 +4,7 @@
 //! Request-URI resolves. Here the Request-URI host does not resolve at all,
 //! so a CANCEL that follows it never arrives.
 use crate::dialog::{dialog::DialogState, dialog_layer::DialogLayer, invitation::InviteOption};
-use crate::sip::{prelude::HeadersExt, typed::Route, Method, Request, SipMessage, Uri};
+use crate::sip::{prelude::HeadersExt, typed::Route, Header, Method, Request, SipMessage, Uri};
 use crate::transport::{udp::UdpConnection, SipAddr, TransportLayer};
 use crate::EndpointBuilder;
 use std::net::SocketAddr;
@@ -116,10 +116,24 @@ async fn ringing(
     tokio::task::JoinHandle<()>,
 )> {
     let (dialog_layer, mut option, peer) = setup(token).await?;
+    option.session_id = Some("ab30317f1a784dc48ff824d0d3715d86".into());
+    option.headers = Some(vec![
+        Header::Allow("INVITE, ACK, CANCEL, BYE".into()),
+        Header::AllowEvents("refer, presence".into()),
+        Header::Supported("timer".into()),
+        Header::MaxForwards("42".into()),
+        Header::Other("Accept-Contact".into(), r#"*;mobility="fixed""#.into()),
+        Header::Other("j".into(), r#"*;actor="msg-taker""#.into()),
+        Header::Other("Request-Disposition".into(), "no-fork".into()),
+        Header::Other("X-Invite-Only".into(), "test".into()),
+    ]);
     if preloaded_route {
         option.destination = None;
         let route = Route::parse(&format!("<sip:{};lr>", peer.local_addr()?))?;
         option.route_set.push(route);
+        option
+            .route_set
+            .push(Route::parse("<sip:next.example.com;lr>")?);
     }
     let wait = Duration::from_secs(2);
     let (state_sender, mut states) = unbounded_channel();
@@ -143,17 +157,71 @@ async fn ringing(
     Ok((dialog_layer, peer, inv, invite))
 }
 
-fn assert_cancels(cancel: &Request, invite: &Request) {
+pub(super) fn assert_cancels(cancel: &Request, invite: &Request) {
+    assert_eq!(cancel.method, Method::Cancel);
     assert_eq!(cancel.uri, invite.uri);
-    assert_eq!(cancel.route_header(), invite.route_header());
     assert_eq!(
-        cancel.call_id_header().unwrap().value(),
-        invite.call_id_header().unwrap().value()
+        cancel.call_id_header().unwrap(),
+        invite.call_id_header().unwrap()
     );
+    assert_eq!(cancel.from_header().unwrap(), invite.from_header().unwrap());
+    assert_eq!(cancel.to_header().unwrap(), invite.to_header().unwrap());
+    let cseq = cancel.cseq_header().unwrap();
     assert_eq!(
-        cancel.via_header().unwrap().value(),
-        invite.via_header().unwrap().value()
+        cseq.seq().unwrap(),
+        invite.cseq_header().unwrap().seq().unwrap()
     );
+    assert_eq!(cseq.method().unwrap(), Method::Cancel);
+    assert_eq!(
+        cancel.via_header().unwrap(),
+        &invite.top_via_header().unwrap()
+    );
+    assert!(!cancel.has_multiple_vias());
+    assert_eq!(cancel.route_headers(), invite.route_headers());
+    assert_eq!(
+        cancel.max_forwards_header().unwrap(),
+        invite.max_forwards_header().unwrap()
+    );
+    assert_eq!(cancel.user_agent_header(), invite.user_agent_header());
+    assert_eq!(cancel.session_id_header(), invite.session_id_header());
+    for preference in ["Accept-Contact", "j", "Request-Disposition"] {
+        assert_eq!(other(cancel, preference), other(invite, preference));
+    }
+    assert!(cancel.body.is_empty());
+    assert_eq!(
+        crate::sip::parser::content_length(&cancel.headers).unwrap(),
+        Some(0)
+    );
+    for header in cancel.headers.iter() {
+        let expected = match header {
+            Header::Via(_)
+            | Header::CallId(_)
+            | Header::From(_)
+            | Header::To(_)
+            | Header::CSeq(_)
+            | Header::Route(_)
+            | Header::MaxForwards(_)
+            | Header::UserAgent(_)
+            | Header::SessionId(_)
+            | Header::ContentLength(_) => true,
+            Header::Other(name, _) => {
+                ["Accept-Contact", "j", "Request-Disposition"].contains(&name.as_str())
+            }
+            _ => false,
+        };
+        assert!(expected, "unexpected header on CANCEL: {}", header.name());
+    }
+}
+
+fn other<'a>(request: &'a Request, name: &str) -> Vec<&'a str> {
+    request
+        .headers
+        .iter()
+        .filter_map(|header| match header {
+            Header::Other(key, value) if key == name => Some(value.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
