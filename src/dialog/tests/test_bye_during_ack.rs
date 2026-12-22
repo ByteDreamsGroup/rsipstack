@@ -5,7 +5,7 @@ use crate::dialog::{
     invitation::InviteOption,
     invite_dialog::InviteDialog,
 };
-use crate::sip::{prelude::HeadersExt, Method, Request, SipMessage, StatusCode, Uri};
+use crate::sip::{prelude::HeadersExt, Header, Method, Request, SipMessage, StatusCode, Uri};
 use crate::transaction::endpoint::TargetLocator;
 use crate::transport::{udp::UdpConnection, SipAddr, TransportLayer};
 use crate::EndpointBuilder;
@@ -316,6 +316,52 @@ async fn test_local_bye_waits_for_initial_ack() -> crate::Result<()> {
         call.dialog.state(),
         DialogState::Terminated(_, TerminatedReason::UacBye)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hangup_with_headers_sends_typed_reason_on_bye() -> crate::Result<()> {
+    use crate::sip::typed::{Reason, ReasonProtocol};
+
+    let call = start(true, false).await?;
+    call.release.cancel();
+    request(&call.peer, Method::Ack).await;
+    let reason = Reason {
+        protocol: ReasonProtocol::Q850,
+        cause: Some(44),
+        text: Some("No circuit available".into()),
+        ext: vec![],
+    };
+    let hangup = call.dialog.hangup_with_headers(Some(vec![reason.into()]));
+    let peer = async {
+        let mut buf = [0; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), call.peer.recv_from(&mut buf))
+            .await
+            .expect("BYE timed out")?;
+        let SipMessage::Request(req) = SipMessage::try_from(&buf[..len])? else {
+            panic!("expected BYE");
+        };
+        assert_eq!(req.method, Method::Bye);
+        let reasons: Vec<_> = req
+            .headers
+            .iter()
+            .filter(|h| matches!(h, Header::Reason(_)))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![&Header::Reason(
+                r#"Q.850;cause=44;text="No circuit available""#.into()
+            )]
+        );
+        let ok = response(
+            &req,
+            req.to_header()?.value(),
+            &format!("sip:bob@{}", call.peer.local_addr()?),
+        );
+        call.peer.send_to(ok.as_bytes(), call.uac).await?;
+        crate::Result::Ok(())
+    };
+    tokio::try_join!(hangup, peer)?;
     Ok(())
 }
 

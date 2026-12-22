@@ -776,6 +776,16 @@ impl core::convert::TryInto<typed::Unsupported> for Unsupported {
     }
 }
 
+impl<'a> ToTypedHeader<'a> for Reason {
+    type Typed = typed::Reason;
+}
+impl core::convert::TryInto<typed::Reason> for Reason {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::Reason, Error> {
+        typed::Reason::parse(self.0.trim())
+    }
+}
+
 impl<'a> ToTypedHeader<'a> for Warning {
     type Typed = typed::Warning;
 }
@@ -870,6 +880,11 @@ impl core::convert::From<typed::Require> for Require {
 impl core::convert::From<typed::Unsupported> for Unsupported {
     fn from(u: typed::Unsupported) -> Self {
         Self(u.to_string())
+    }
+}
+impl core::convert::From<typed::Reason> for Reason {
+    fn from(r: typed::Reason) -> Self {
+        Self(r.to_string())
     }
 }
 impl core::convert::From<typed::Warning> for Warning {

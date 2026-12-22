@@ -73,7 +73,7 @@ pub fn parse_auth_params(s: &str) -> Result<Vec<(String, String)>, Error> {
 }
 
 /// Find the closing `"` of a quoted string, honouring `\X` quoted-pairs.
-fn scan_quoted(s: &str) -> Result<(&str, &str), Error> {
+pub(super) fn scan_quoted(s: &str) -> Result<(&str, &str), Error> {
     let mut escaped = false;
     for (i, c) in s.char_indices() {
         if escaped {
