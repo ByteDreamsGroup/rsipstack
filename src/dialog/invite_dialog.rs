@@ -21,7 +21,7 @@ use super::DialogId;
 use crate::platform::CancellationToken;
 use crate::prelude::*;
 use crate::sip::headers::subscription_state::ReferSubscriptionState;
-use crate::sip::prelude::{HasHeaders, HeadersExt};
+use crate::sip::prelude::HeadersExt;
 use crate::sip::{Header, Method, Request, Response, SipMessage, StatusCode, StatusCodeKind};
 use crate::transaction::key::TransactionRole;
 use crate::transaction::transaction::{Transaction, TransactionEvent};
@@ -316,18 +316,10 @@ impl InviteDialog {
     /// Send the CANCEL for the initial INVITE, whatever the dialog state.
     pub(super) async fn send_cancel(&self) -> Result<()> {
         debug!(id = %self.id(), "sending cancel request");
-        let mut cancel_request = self.inner.initial_request.lock().clone();
-        let invite_seq = cancel_request.cseq_header()?.seq()?;
-        cancel_request
-            .headers_mut()
-            .retain(|h| !matches!(h, Header::ContentLength(_) | Header::ContentType(_)));
-
-        cancel_request.method = Method::Cancel;
-        cancel_request
-            .cseq_header_mut()?
-            .mut_seq(invite_seq)?
-            .mut_method(Method::Cancel)?;
-        cancel_request.body = vec![];
+        let cancel_request = self
+            .inner
+            .endpoint_inner
+            .make_cancel(&self.inner.initial_request.lock())?;
         let Some(response) = self.inner.do_request(cancel_request).await? else {
             return Ok(());
         };

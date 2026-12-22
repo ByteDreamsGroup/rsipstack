@@ -1,4 +1,5 @@
 //! Wire regressions for application-controlled re-INVITEs on confirmed dialogs.
+use super::test_cancel_destination::assert_cancels;
 use super::test_in_dialog_provisional::{
     establish, establish_with_credential, establish_with_options, recv_request, reply, response,
 };
@@ -154,13 +155,46 @@ async fn cancelled_reinvite_waits_for_provisional_and_preserves_session() -> cra
     );
     reply(&peer, address, &request, 100, "Trying").await;
     let (cancel, _) = recv_request(&peer, Method::Cancel).await;
-    assert_eq!(cancel.via_header()?, request.via_header()?);
-    assert_eq!(cancel.cseq_header()?.seq()?, request.cseq_header()?.seq()?);
+    assert_cancels(&cancel, &request);
     reply(&peer, address, &cancel, 200, "OK").await;
     reply(&peer, address, &request, 487, "Request Terminated").await;
     recv_request(&peer, Method::Ack).await;
     assert_eq!(pending.await.unwrap()?.unwrap().status_code.code(), 487);
     assert!(matches!(dialog.state(), DialogState::Confirmed(..)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reinvite_cancel_keeps_only_the_top_via_and_cancel_headers() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (dialog, _states, peer) = establish(&token).await?;
+    let mut request = dialog.prepare_reinvite(
+        Some(vec![
+            Header::ContentType("application/sdp".into()),
+            Header::SessionExpires("1800".into()),
+            Header::ProxyAuthorization(r#"Digest username="alice""#.into()),
+        ]),
+        Some(OFFER.into()),
+    )?;
+    let via = request.via_header_mut()?;
+    *via = format!(
+        "{}, SIP/2.0/UDP next.example.com;branch=z9hG4bKnext",
+        via.value()
+    )
+    .into();
+    let options = ReinviteOptions::default();
+    let cancellation = options.cancellation.clone();
+    let pending = tokio::spawn(async move { dialog.send_reinvite(request, options).await });
+    let (request, address) = recv_request(&peer, Method::Invite).await;
+    reply(&peer, address, &request, 100, "Trying").await;
+    cancellation.cancel();
+    let (cancel, _) = recv_request(&peer, Method::Cancel).await;
+    assert_cancels(&cancel, &request);
+    reply(&peer, address, &cancel, 200, "OK").await;
+    reply(&peer, address, &request, 487, "Request Terminated").await;
+    recv_request(&peer, Method::Ack).await;
+    assert_eq!(pending.await.unwrap()?.unwrap().status_code.code(), 487);
     Ok(())
 }
 

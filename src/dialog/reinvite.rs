@@ -246,7 +246,7 @@ impl RequestCancellation {
         };
         if let Some(cancel) = cancellation {
             let endpoint = tx.endpoint_inner.clone();
-            let mut request = tx.original.clone();
+            let invite = tx.original.clone();
             let destination = tx.destination.clone();
             let connection = tx.connection.clone();
             let ready = watch.provisional.clone();
@@ -277,13 +277,7 @@ impl RequestCancellation {
                     return;
                 }
                 let result = async {
-                    request.method = Method::Cancel;
-                    request.cseq_header_mut()?.mut_method(Method::Cancel)?;
-                    request.body.clear();
-                    request.headers.retain(|h| {
-                        !matches!(h, Header::ContentType(_) | Header::ContentLength(_))
-                    });
-                    request.headers.push(Header::ContentLength(0.into()));
+                    let request = endpoint.make_cancel(&invite)?;
                     let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
                     let mut cancel = Transaction::new_client(key, request, endpoint, connection);
                     cancel.destination = destination;

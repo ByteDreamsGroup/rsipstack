@@ -8,6 +8,16 @@ use crate::sip::{CallId, Method};
 use crate::sip_header;
 use crate::{transaction::make_via_branch, Result};
 
+/// Accept-Contact, Reject-Contact and Request-Disposition with their compact forms (RFC 3841 §10).
+const CALLER_PREFERENCES: [&str; 6] = [
+    "Accept-Contact",
+    "a",
+    "Reject-Contact",
+    "j",
+    "Request-Disposition",
+    "d",
+];
+
 impl EndpointInner {
     /// Create a SIP request message
     ///
@@ -255,6 +265,38 @@ impl EndpointInner {
             headers,
             body: body.unwrap_or_default(),
         }
+    }
+
+    /// Build a CANCEL from the INVITE, including only its top Via (RFC 3261 §9.1).
+    /// Session-ID must match the INVITE even if the peer UUID is now known (RFC 7989 §6).
+    /// Caller preferences must equal those of the INVITE (RFC 3841 §5).
+    pub(crate) fn make_cancel(&self, invite: &Request) -> Result<Request> {
+        let mut headers = invite.headers.clone();
+        headers.retain(|h| match h {
+            Header::CallId(_)
+            | Header::From(_)
+            | Header::To(_)
+            | Header::CSeq(_)
+            | Header::Route(_)
+            | Header::MaxForwards(_)
+            | Header::UserAgent(_)
+            | Header::SessionId(_) => true,
+            Header::Other(name, _) => CALLER_PREFERENCES
+                .iter()
+                .any(|preference| name.eq_ignore_ascii_case(preference)),
+            _ => false,
+        });
+        headers.push_front(Header::Via(invite.top_via_header()?));
+        headers.push(Header::ContentLength(0.into()));
+        let mut cancel = Request {
+            method: Method::Cancel,
+            uri: invite.uri.clone(),
+            headers,
+            body: vec![],
+            version: invite.version,
+        };
+        cancel.cseq_header_mut()?.mut_method(Method::Cancel)?;
+        Ok(cancel)
     }
 
     /// A response to a CANCEL, with the To header (and tag) of the INVITE's
