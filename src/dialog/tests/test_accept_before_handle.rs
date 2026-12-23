@@ -4,12 +4,13 @@
 //! `WaitAck` back to `Calling`.
 #![allow(deprecated)]
 use crate::dialog::{
-    dialog::{Dialog, DialogState, DialogStateReceiver},
+    dialog::{Dialog, DialogState, DialogStateReceiver, TerminatedReason},
     dialog_layer::DialogLayer,
     invite_dialog::InviteDialog,
     server_dialog::ServerInviteDialog,
 };
 use crate::sip::{prelude::HeadersExt, Method, SipMessage};
+use crate::transaction::endpoint::EndpointOption;
 use crate::transaction::transaction::Transaction;
 use crate::transport::{udp::UdpConnection, TransportLayer};
 use crate::EndpointBuilder;
@@ -27,12 +28,13 @@ const CALL_ID: &str = "accept-before-handle-test";
 pub(super) async fn incoming_invite(
     token: &CancellationToken,
 ) -> crate::Result<(InviteDialog, Transaction, DialogStateReceiver, UdpSocket)> {
-    incoming_with_socket(token, None).await
+    incoming_with_socket(token, None, EndpointOption::default()).await
 }
 
 async fn incoming_with_socket(
     token: &CancellationToken,
     socket: Option<Arc<dyn crate::platform::net::UdpSocket>>,
+    option: EndpointOption,
 ) -> crate::Result<(InviteDialog, Transaction, DialogStateReceiver, UdpSocket)> {
     let transport_layer = TransportLayer::new(token.child_token());
     let udp = if let Some(socket) = socket {
@@ -51,6 +53,7 @@ async fn incoming_with_socket(
         .with_user_agent("rsipstack-test")
         .with_transport_layer(transport_layer)
         .with_cancel_token(token.child_token())
+        .with_option(option)
         .build();
     let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
     let mut incoming = endpoint.incoming_transactions()?;
@@ -284,7 +287,8 @@ async fn lifecycle_uas_send_completion_after_bye_still_reports_answer() -> crate
         sent: CancellationToken::new(),
         release: CancellationToken::new(),
     });
-    let (dialog, mut tx, _states, peer) = incoming_with_socket(&stop, Some(socket.clone())).await?;
+    let (dialog, mut tx, _states, peer) =
+        incoming_with_socket(&stop, Some(socket.clone()), EndpointOption::default()).await?;
     let connection = tx.connection.clone();
     let (sender, mut events) = dialog_lifecycle_channel();
     dialog.inner.lifecycle.lock().sender = Some(sender);
@@ -438,5 +442,216 @@ async fn waitack_fast_ack_at_200_enqueue_keeps_sdp() -> crate::Result<()> {
     assert!(states.try_recv().is_err());
     assert_eq!(dialog.last_remote_ack().unwrap().body, ANSWER);
     token.cancel();
+    Ok(())
+}
+
+/// Fails the first `failures` sends of the 200 to the INVITE.
+struct FailingInviteOk {
+    socket: UdpSocket,
+    failures: std::sync::atomic::AtomicUsize,
+    failed: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl crate::platform::net::UdpSocket for FailingInviteOk {
+    async fn recv_from(&self, buf: &mut [u8]) -> crate::Result<(usize, SocketAddr)> {
+        Ok(self.socket.recv_from(buf).await?)
+    }
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> crate::Result<usize> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if matches!(SipMessage::try_from(buf), Ok(SipMessage::Response(r))
+            if r.status_code == crate::sip::StatusCode::OK && r.cseq_header()?.method()? == Method::Invite)
+            && self
+                .failures
+                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            self.failed.cancel();
+            return Err(crate::Error::Error("send failed".into()));
+        }
+        Ok(self.socket.send_to(buf, addr).await?)
+    }
+    fn local_addr(&self) -> crate::Result<SocketAddr> {
+        Ok(self.socket.local_addr()?)
+    }
+}
+
+/// When the peer of [`accept_with_failing_200`] sends a CANCEL.
+#[derive(Clone, Copy, Debug)]
+enum Cancel {
+    Never,
+    /// Once the first send of the 200 has failed.
+    AfterFailure,
+}
+
+/// Accepts a ringing INVITE while the first `failures` sends of the 200 fail,
+/// until `handle()` returns. The peer ACKs a 200 and answers a BYE. Returns
+/// what the peer received, the states notified and how often the lifecycle
+/// reported the answer.
+async fn accept_with_failing_200(
+    failures: usize,
+    cancel: Cancel,
+) -> crate::Result<(Vec<String>, Vec<DialogState>, usize)> {
+    use crate::dialog::lifecycle::{dialog_lifecycle_channel, DialogLifecycleKind};
+    use crate::transaction::transaction::TransactionEvent;
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let failed = CancellationToken::new();
+    let socket = FailingInviteOk {
+        socket: UdpSocket::bind("127.0.0.1:0").await?,
+        failures: failures.into(),
+        failed: failed.clone(),
+    };
+    let uas = socket.socket.local_addr()?;
+    let option = EndpointOption {
+        t1: Duration::from_millis(20),
+        t1x64: Duration::from_millis(64 * 20),
+        ..Default::default()
+    };
+    let (dialog, mut tx, mut states, peer) =
+        incoming_with_socket(&token, Some(Arc::new(socket)), option).await?;
+    let (sender, mut facts) = dialog_lifecycle_channel();
+    dialog.inner.lifecycle.lock().sender = Some(sender);
+    let addr = peer.local_addr()?;
+    let request = |method: Method, branch: &str, to_tag: &str| {
+        format!(
+            "{method} sip:bob@{uas} SIP/2.0\r\n\
+             Via: SIP/2.0/UDP {addr};branch=z9hG4bK-{branch}\r\n\
+             Max-Forwards: 70\r\n\
+             From: <sip:alice@{addr}>;tag=uac-tag\r\n\
+             To: <sip:bob@{uas}>{to_tag}\r\n\
+             Call-ID: {CALL_ID}\r\n\
+             CSeq: 1 {method}\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+    };
+
+    dialog.ringing(None, None)?;
+    let TransactionEvent::Respond(ringing) = tx.tu_receiver.try_recv().unwrap() else {
+        panic!("expected 180");
+    };
+    tx.respond(ringing).await?;
+    dialog.accept(None, None)?;
+    let mut handler = dialog.clone();
+    let mut handling = tokio::spawn(async move { handler.handle(&mut tx).await });
+    if matches!(cancel, Cancel::AfterFailure) {
+        tokio::time::timeout(Duration::from_secs(1), failed.cancelled())
+            .await
+            .expect("the 200 must be tried");
+        let cancel = request(Method::Cancel, "invite", "");
+        peer.send_to(cancel.as_bytes(), uas).await?;
+    }
+
+    let mut wire = Vec::new();
+    let mut buf = [0; 4096];
+    let mut handled = false;
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let len = tokio::select! {
+            result = &mut handling, if !handled => {
+                result.unwrap()?;
+                handled = true;
+                // What is still on its way to the peer.
+                deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+                continue;
+            }
+            received = peer.recv_from(&mut buf) => received?.0,
+            _ = tokio::time::sleep_until(deadline) => break,
+        };
+        match SipMessage::try_from(&buf[..len])? {
+            SipMessage::Response(resp) => {
+                let cseq = resp.cseq_header()?;
+                wire.push(format!("{} {}", resp.status_code.code(), cseq.value()));
+                if wire.last().unwrap() == "200 1 INVITE" {
+                    let to_tag = format!(";tag={}", dialog.id().local_tag);
+                    let ack = request(Method::Ack, "ack", &to_tag);
+                    peer.send_to(ack.as_bytes(), uas).await?;
+                }
+            }
+            SipMessage::Request(req) => {
+                wire.push(req.method.to_string());
+                let ok = dialog.inner.endpoint_inner.make_response(
+                    &req,
+                    crate::sip::StatusCode::OK,
+                    None,
+                );
+                peer.send_to(ok.to_string().as_bytes(), uas).await?;
+            }
+        }
+    }
+    assert!(handled, "{cancel:?}: handle() must return: {wire:?}");
+    let mut answers = 0;
+    while let Ok(fact) = facts.try_recv() {
+        if matches!(fact.kind, DialogLifecycleKind::InviteAccepted { .. }) {
+            answers += 1;
+        }
+    }
+    Ok((wire, drain(&mut states), answers))
+}
+
+/// The messages in `wire` that end with `suffix`.
+fn only<'a>(wire: &'a [String], suffix: &str) -> Vec<&'a str> {
+    let matching = wire.iter().map(String::as_str);
+    matching.filter(|m| m.ends_with(suffix)).collect()
+}
+
+/// A 200 whose send fails leaves the INVITE accepted (RFC 6026 §7.1): it is
+/// sent again, and a CANCEL has no effect on it.
+#[tokio::test]
+async fn failed_200_is_sent_again_and_confirms() -> crate::Result<()> {
+    for (failures, cancel, cancel_answers) in [
+        (1, Cancel::Never, &[][..]),
+        (2, Cancel::Never, &[][..]),
+        (1, Cancel::AfterFailure, &["200 1 CANCEL"][..]),
+    ] {
+        let (wire, states, answers) = accept_with_failing_200(failures, cancel).await?;
+        let row = format!("{failures} {cancel:?}: {wire:?} {states:?}");
+        let invites = only(&wire, " INVITE");
+        assert!(invites.len() > 1, "{row}");
+        assert_eq!(invites[0], "180 1 INVITE", "{row}");
+        assert!(invites[1..].iter().all(|r| *r == "200 1 INVITE"), "{row}");
+        assert_eq!(only(&wire, " CANCEL"), cancel_answers, "{row}");
+        assert!(
+            matches!(
+                states.as_slice(),
+                [
+                    DialogState::Early(..),
+                    DialogState::WaitAck(..),
+                    DialogState::Confirmed(..)
+                ]
+            ),
+            "{row}"
+        );
+        assert_eq!(answers, 1, "{row}");
+    }
+    Ok(())
+}
+
+/// A 200 that can never be sent gets no ACK: the dialog ends after 64*T1 with
+/// a BYE, like any 2xx without an ACK (RFC 3261 §13.3.1.4).
+#[tokio::test]
+async fn unsendable_200_ends_the_dialog() -> crate::Result<()> {
+    for (cancel, cancel_answers) in [
+        (Cancel::Never, &[][..]),
+        (Cancel::AfterFailure, &["200 1 CANCEL"][..]),
+    ] {
+        let (wire, states, answers) = accept_with_failing_200(usize::MAX, cancel).await?;
+        let row = format!("{cancel:?}: {wire:?} {states:?}");
+        assert_eq!(only(&wire, " INVITE"), ["180 1 INVITE"], "{row}");
+        assert_eq!(only(&wire, " CANCEL"), cancel_answers, "{row}");
+        assert!(!only(&wire, "BYE").is_empty(), "{row}");
+        assert!(
+            matches!(
+                states.as_slice(),
+                [
+                    DialogState::Early(..),
+                    DialogState::WaitAck(..),
+                    DialogState::Terminated(_, TerminatedReason::Timeout)
+                ]
+            ),
+            "{row}"
+        );
+        assert_eq!(answers, 0, "{row}");
+    }
     Ok(())
 }

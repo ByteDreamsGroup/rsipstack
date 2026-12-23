@@ -614,6 +614,13 @@ impl Transaction {
             ack_route.map(|route| (self.endpoint_inner.clone(), route, self.key.clone())),
         );
         connection.send(response, self.destination.as_ref()).await?;
+        self.record_initial_acceptance();
+        guard.0 = None;
+        self.transition(new_state).map(|_| ())
+    }
+
+    /// `last_response` was sent: report a 2xx to the initial INVITE.
+    fn record_initial_acceptance(&self) {
         let initial_dialog = self
             .initial_dialog
             .lock()
@@ -627,8 +634,6 @@ impl Transaction {
                 );
             }
         }
-        guard.0 = None;
-        self.transition(new_state).map(|_| ())
     }
 
     fn add_ack_cseq_route(&self, dialog_id: &DialogId) -> Option<(DialogId, u32)> {
@@ -1022,7 +1027,23 @@ impl Transaction {
                 None
             }
             TransactionEvent::Respond(response) => {
-                self.respond(response).await.ok();
+                let answers_invite = self.transaction_type == TransactionType::ServerInvite
+                    && response.status_code.kind() == StatusCodeKind::Successful;
+                if let Err(e) = self.respond(response).await {
+                    // RFC 6026 §7.1: the TU's 2xx moves a server INVITE to
+                    // Accepted, and a transport error does not end it. Timer G
+                    // sends the 2xx again; without an ACK, Timer L ends the
+                    // transaction.
+                    if answers_invite
+                        && matches!(
+                            self.state,
+                            TransactionState::Trying | TransactionState::Proceeding
+                        )
+                    {
+                        warn!(key = %self.key, error = %e, "failed to send the 2xx");
+                        self.transition(TransactionState::Accepted).ok();
+                    }
+                }
                 None
             }
             TransactionEvent::Terminate(key) => {
@@ -1446,9 +1467,16 @@ impl Transaction {
                     } else {
                         last_response.to_owned().into()
                     };
-                connection
+                match connection
                     .send(last_response, self.destination.as_ref())
-                    .await?;
+                    .await
+                {
+                    // The first send of the 2xx may have failed.
+                    Ok(()) => self.record_initial_acceptance(),
+                    Err(e) => {
+                        warn!(key = %self.key, error = %e, "timer G resend failed");
+                    }
+                }
             }
         }
         let duration = (*duration * 2).min(self.endpoint_inner.option.t2);
