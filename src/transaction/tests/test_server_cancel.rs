@@ -4,13 +4,22 @@
 //! nothing matches. Once the INVITE has a final response the CANCEL has no
 //! effect on it.
 
-use crate::sip::StatusCode;
-use crate::transaction::{transaction::Transaction, TransactionState};
+use crate::dialog::{
+    dialog::{DialogState, TerminatedReason},
+    dialog_layer::DialogLayer,
+};
+use crate::sip::{Method, SipMessage, StatusCode};
+use crate::transaction::{
+    endpoint::EndpointInnerRef,
+    transaction::{Transaction, TransactionEvent},
+    TransactionReceiver, TransactionState,
+};
 use crate::transport::{tcp_listener::TcpListenerConnection, udp::UdpConnection, TransportLayer};
 use crate::EndpointBuilder;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -92,12 +101,11 @@ async fn timeout_at<T>(
     tokio::time::timeout_at(deadline, f).await.ok()?.ok()
 }
 
-/// Runs `case` against a server endpoint, sending the same CANCEL twice (a
-/// retransmission). Returns the responses the peer received from the first
-/// CANCEL on, and the To tag of the INVITE's final response, if any, sent
-/// before it.
-async fn cancel_answers(case: &str, tcp: bool) -> (Vec<Seen>, Option<String>) {
-    let token = CancellationToken::new();
+/// A running server endpoint, its incoming transactions and a connected peer.
+async fn serve(
+    token: &CancellationToken,
+    tcp: bool,
+) -> (EndpointInnerRef, TransactionReceiver, Peer) {
     let tl = TransportLayer::new(token.child_token());
     let (udp_peer, tcp_addr) = if tcp {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -121,16 +129,26 @@ async fn cancel_answers(case: &str, tcp: bool) -> (Vec<Seen>, Option<String>) {
         .with_transport_layer(tl)
         .with_cancel_token(token.child_token())
         .build();
-    let mut incoming = endpoint.incoming_transactions().unwrap();
+    let incoming = endpoint.incoming_transactions().unwrap();
     let inner = endpoint.inner.clone();
     let mut serving = Box::pin(async move { inner.serve().await });
     // Start listeners through Endpoint before connecting the TCP peer.
     assert!(futures::poll!(&mut serving).is_pending());
     tokio::spawn(serving);
-    let mut peer = match tcp_addr {
+    let peer = match tcp_addr {
         Some(addr) => Peer::Tcp(tokio::net::TcpStream::connect(addr).await.unwrap()),
         None => udp_peer.unwrap(),
     };
+    (endpoint.inner.clone(), incoming, peer)
+}
+
+/// Runs `case` against a server endpoint, sending the same CANCEL twice (a
+/// retransmission). Returns the responses the peer received from the first
+/// CANCEL on, and the To tag of the INVITE's final response, if any, sent
+/// before it.
+async fn cancel_answers(case: &str, tcp: bool) -> (Vec<Seen>, Option<String>) {
+    let token = CancellationToken::new();
+    let (_endpoint, mut incoming, mut peer) = serve(&token, tcp).await;
 
     let mut tx: Option<Transaction> = None;
     let mut final_tag = None;
@@ -257,5 +275,114 @@ async fn test_cancel_answers_by_invite_state() {
                 assert!(cancels.iter().all(|r| r.1 == final_tag), "{row}");
             }
         }
+    }
+}
+
+/// A CANCEL reaches a ringing server dialog. If `accepted`, the application
+/// has answered: the 200 is queued for the transaction behind the CANCEL.
+/// Returns the responses the peer received and the states notified, from the
+/// CANCEL on.
+async fn cancel_ringing_dialog(accepted: bool, tcp: bool) -> (Vec<Seen>, Vec<DialogState>) {
+    let token = CancellationToken::new();
+    let (endpoint, mut incoming, mut peer) = serve(&token, tcp).await;
+    let dialog_layer = DialogLayer::new(endpoint);
+    // A dialog needs the peer's Contact.
+    let invite = peer.request("INVITE", "dialog", None).replacen(
+        "Max-Forwards",
+        "Contact: <sip:alice@127.0.0.1>\r\nMax-Forwards",
+        1,
+    );
+    peer.send(&invite).await;
+    let mut tx = incoming.recv().await.unwrap();
+    let (state_sender, mut states) = unbounded_channel();
+    let dialog = dialog_layer
+        .get_or_create_server_invite(&tx, state_sender, None, None)
+        .unwrap();
+    dialog.ringing(None, None).unwrap();
+    let Ok(TransactionEvent::Respond(ringing)) = tx.tu_receiver.try_recv() else {
+        panic!("expected the 180");
+    };
+    tx.respond(ringing).await.unwrap();
+    assert!(matches!(states.try_recv(), Ok(DialogState::Early(..))));
+    let first = peer.responses(Duration::from_millis(100)).await;
+    assert_eq!(first[0].0, "180 1 INVITE");
+
+    // The transaction reads its queue in order. Wait for the CANCEL, put it
+    // back and only then accept, all before `handle()` reads anything.
+    peer.send(&peer.request("CANCEL", "dialog", None)).await;
+    let cancel = timeout(Duration::from_secs(1), tx.tu_receiver.recv()).await;
+    let cancel = cancel.unwrap().unwrap();
+    assert!(matches!(
+        &cancel,
+        TransactionEvent::Received(SipMessage::Request(r), _) if r.method == Method::Cancel
+    ));
+    tx.tu_sender.send(cancel).unwrap();
+    if accepted {
+        dialog.accept(None, None).unwrap();
+    }
+    let mut handler = dialog.clone();
+    let handling = tokio::spawn(async move { handler.handle(&mut tx).await });
+
+    let got = peer.responses(Duration::from_millis(300)).await;
+    if accepted {
+        let invite = got.iter().find(|r| r.0.ends_with(" INVITE"));
+        let invite = invite.expect("a response to the INVITE");
+        let ack = peer.request("ACK", "dialog-ack", invite.1.as_deref());
+        assert!(dialog.state().waiting_ack(), "tcp: {tcp}: {got:?}");
+        peer.send(&ack).await;
+    }
+    let handled = timeout(Duration::from_secs(1), handling).await;
+    handled.unwrap().unwrap().unwrap();
+    let mut seen = Vec::new();
+    while let Ok(state) = states.try_recv() {
+        seen.push(state);
+    }
+    token.cancel();
+    (got, seen)
+}
+
+/// The codes of the responses to the INVITE and to the CANCEL.
+fn codes(got: &[Seen]) -> (Vec<&str>, Vec<&str>) {
+    got.iter()
+        .map(|r| r.0.as_str())
+        .partition(|r| r.ends_with(" INVITE"))
+}
+
+/// Once the application has accepted, a CANCEL has no effect on the INVITE
+/// (§9.2), also while the transaction has not sent the 200 yet.
+#[tokio::test]
+async fn test_cancel_while_the_200_is_queued_does_not_end_the_dialog() {
+    for tcp in [false, true] {
+        let (got, states) = cancel_ringing_dialog(true, tcp).await;
+        let row = format!("tcp: {tcp}: {got:?}");
+        let (invites, cancels) = codes(&got);
+        assert_eq!(invites, ["200 1 INVITE"], "{row}");
+        assert_eq!(cancels, ["200 1 CANCEL"], "{row}");
+        assert!(
+            matches!(
+                states.as_slice(),
+                [DialogState::WaitAck(..), DialogState::Confirmed(..)]
+            ),
+            "tcp: {tcp}: {states:?}"
+        );
+    }
+}
+
+/// A CANCEL before the application accepts still ends the call.
+#[tokio::test]
+async fn test_cancel_before_the_dialog_accepts_ends_it() {
+    for tcp in [false, true] {
+        let (got, states) = cancel_ringing_dialog(false, tcp).await;
+        let row = format!("tcp: {tcp}: {got:?}");
+        let (invites, cancels) = codes(&got);
+        assert_eq!(invites, ["487 1 INVITE"], "{row}");
+        assert_eq!(cancels, ["200 1 CANCEL"], "{row}");
+        assert!(
+            matches!(
+                states.as_slice(),
+                [DialogState::Terminated(_, TerminatedReason::UacCancel)]
+            ),
+            "tcp: {tcp}: {states:?}"
+        );
     }
 }

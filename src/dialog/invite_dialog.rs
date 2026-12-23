@@ -1284,6 +1284,13 @@ impl InviteDialog {
                         }
                         Method::Cancel => {
                             debug!(id = %self.id(), "received cancel {}", req.uri);
+                            // The application has accepted and its 200 is
+                            // still queued behind this CANCEL, which the
+                            // transaction has answered. It has no effect on
+                            // the INVITE (RFC 3261 §9.2).
+                            if self.inner.waiting_ack() {
+                                continue;
+                            }
                             tx.reply(StatusCode::RequestTerminated).await?;
                             self.inner.terminate_from_remote_cancel(
                                 self.id(),
