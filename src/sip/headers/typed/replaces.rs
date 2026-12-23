@@ -42,6 +42,12 @@ impl Replaces {
             return Err(Error::ParseError(format!("Replaces invalid Call-ID: {s}")));
         }
         let tag = |name: &str| {
+            let same_name = params.iter().filter(
+                |p| matches!(p, Param::Other(n, _) if n.value().eq_ignore_ascii_case(name)),
+            );
+            if same_name.count() > 1 {
+                return Err(Error::ParseError(format!("Replaces repeated {name}: {s}")));
+            }
             param_value(&params, name)
                 .filter(|v| !v.is_empty())
                 .map(Tag::new)
@@ -168,6 +174,35 @@ mod tests {
         assert!(Replaces::parse("id@host;to-tag;from-tag=2").is_err());
         assert!(Replaces::parse("id@host;to-tag=;from-tag=2").is_err());
         assert!(Replaces::parse("id@host;to-tag=1;;from-tag=2").is_err());
+    }
+
+    #[test]
+    fn rejects_repeated_tags() {
+        for raw in [
+            "id@host;to-tag=1;from-tag=2;to-tag=3",
+            "id@host;to-tag=1;from-tag=2;TO-TAG=1",
+            "id@host;To-Tag=1;to-tag=3;from-tag=2",
+            "id@host;to-tag=1;from-tag=2;to-tag",
+            "id@host;to-tag=1;from-tag=2;to-tag=",
+            "id@host;to-tag;to-tag=1;from-tag=2",
+        ] {
+            let err = Replaces::parse(raw).unwrap_err().to_string();
+            assert!(err.contains("repeated to-tag"), "{raw}: {err}");
+        }
+        for raw in [
+            "id@host;to-tag=1;from-tag=2;from-tag=3",
+            "id@host;to-tag=1;from-tag=2;FROM-TAG=2",
+            "id@host;From-Tag=2;from-tag=3;to-tag=1",
+            "id@host;to-tag=1;from-tag=2;from-tag",
+            "id@host;to-tag=1;from-tag=2;from-tag=",
+        ] {
+            let err = Replaces::parse(raw).unwrap_err().to_string();
+            assert!(err.contains("repeated from-tag"), "{raw}: {err}");
+        }
+
+        // Only a param of exactly that name repeats the tag.
+        let raw = r#"id@host;to-tag=1;from-tag=1;x-to-tag=3;note="a;to-tag=4;from-tag=5""#;
+        assert_eq!(Replaces::parse(raw).unwrap().to_string(), raw);
     }
 
     #[test]
