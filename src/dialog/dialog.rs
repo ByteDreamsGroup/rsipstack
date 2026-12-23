@@ -1627,15 +1627,20 @@ impl DialogInner {
                         // UPDATE, ...) must not regress an established dialog to
                         // Early, or BYE is refused and hangup() tries to CANCEL.
                         // The provisional is still notified so the caller sees it.
-                        let state = DialogState::Early(self.id.lock().clone(), resp);
-                        if self.can_cancel() {
-                            self.transition(state);
-                        } else if !self.is_terminated() {
-                            // Still notify the provisional so the caller sees
-                            // it (e.g. a reliable 183 with SDP to a
-                            // re-INVITE) — but never after the dialog
-                            // terminated, matching `transition`'s contract.
-                            self.state_sender.send(state).ok();
+                        // Decided under the state lock `accept()` takes, so its
+                        // `WaitAck` is never undone.
+                        let early = DialogState::Early(self.id.lock().clone(), resp);
+                        {
+                            let mut state = self.state.lock();
+                            if state.can_cancel() {
+                                self.transition_locked(&mut state, early);
+                            } else if !state.is_terminated() {
+                                // Still notify the provisional so the caller
+                                // sees it (e.g. a reliable 183 with SDP to a
+                                // re-INVITE) — but never after the dialog
+                                // terminated, matching `transition`'s contract.
+                                self.state_sender.send(early).ok();
+                            }
                         }
                         continue;
                     }
@@ -1647,7 +1652,6 @@ impl DialogInner {
                         .as_ref()
                         .is_some_and(|o| o.cancellation.is_cancelled())
                     {
-                        let id = self.id.lock().clone();
                         if !auth.should_answer(&resp) {
                             debug!(
                                 id = self.id.lock().to_string(),
@@ -1655,16 +1659,12 @@ impl DialogInner {
                             );
                             // A failed in-dialog request does not undo the
                             // established session (RFC 3261 sections 12/14.1).
-                            if self.is_confirmed() {
+                            if !self.terminate_unless_established() {
                                 if method != Method::PRack {
                                     self.clear_remote_reliable();
                                 }
                                 return Ok(Some(resp));
                             }
-                            self.transition(DialogState::Terminated(
-                                id,
-                                TerminatedReason::ProxyAuthRequired,
-                            ));
                             break;
                         }
                         if let Some(cred) = &self.credential {
@@ -1695,16 +1695,12 @@ impl DialogInner {
                             // Return the final challenge to the application;
                             // the established dialog remains available for
                             // another operation or normal call teardown.
-                            if self.is_confirmed() {
+                            if !self.terminate_unless_established() {
                                 if method != Method::PRack {
                                     self.clear_remote_reliable();
                                 }
                                 return Ok(Some(resp));
                             }
-                            self.transition(DialogState::Terminated(
-                                id,
-                                TerminatedReason::ProxyAuthRequired,
-                            ));
                             continue;
                         }
                     }
@@ -2307,6 +2303,24 @@ impl DialogInner {
             return false;
         }
         self.transition_locked(&mut state, DialogState::Calling(id));
+        true
+    }
+
+    /// A 401/407 that ends an in-dialog request: `Terminated(ProxyAuthRequired)`,
+    /// unless the session is established, which a 2xx does before its ACK
+    /// (`WaitAck`, RFC 3261 §12). Decided under the state lock `accept()`
+    /// takes, so an `accept()` that ran first is never undone. Returns whether
+    /// the dialog has ended.
+    fn terminate_unless_established(&self) -> bool {
+        let id = self.id.lock().clone();
+        let mut state = self.state.lock();
+        if state.is_confirmed() || state.waiting_ack() {
+            return false;
+        }
+        self.transition_locked(
+            &mut state,
+            DialogState::Terminated(id, TerminatedReason::ProxyAuthRequired),
+        );
         true
     }
 

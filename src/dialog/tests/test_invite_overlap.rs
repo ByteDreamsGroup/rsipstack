@@ -1,6 +1,6 @@
 use super::test_dialog_states::create_invite_request;
 use crate::dialog::{
-    dialog::{DialogInner, DialogState, TransactionHandle},
+    dialog::{DialogInner, DialogState, TerminatedReason, TransactionHandle},
     invite_dialog::InviteDialog,
     DialogId,
 };
@@ -821,6 +821,94 @@ async fn early_update_can_be_sent_without_confirming_dialog() {
         assert_eq!(response.status_code, StatusCode::OK);
         assert!(matches!(dialog.state(), DialogState::Early(..)));
         assert!(fixture.states.try_recv().is_err());
+    }
+}
+
+/// A provisional response to an UPDATE is notified. It moves an early dialog,
+/// not one the application accepted while the UPDATE was pending.
+#[tokio::test]
+async fn provisional_to_an_early_update_keeps_an_accepted_dialog() {
+    for accepted in [false, true] {
+        let mut fixture = Fixture::new(TransactionRole::Server).await;
+        let id = fixture.dialog.id();
+        *fixture.dialog.inner.state.lock() = DialogState::Early(id.clone(), Default::default());
+        let dialog = fixture.dialog.clone();
+        let mut update = Box::pin(dialog.update(None, None));
+        assert!(update.as_mut().now_or_never().is_none());
+        let request = fixture.next_request(Method::Update);
+        if accepted {
+            *dialog.inner.state.lock() = DialogState::WaitAck(id, Default::default());
+        }
+        fixture.respond(&request, StatusCode::SessionProgress, vec![]);
+        assert!(update.as_mut().now_or_never().is_none());
+        let is_progress = |state: &DialogState| matches!(state, DialogState::Early(_, r) if r.status_code == StatusCode::SessionProgress);
+        assert!(is_progress(&fixture.states.try_recv().unwrap()));
+        let state = dialog.state();
+        assert_eq!(state.waiting_ack(), accepted, "{state}");
+        assert_eq!(is_progress(&state), !accepted, "{state}");
+    }
+}
+
+/// A 401/407 that ends an UPDATE ends an early dialog, not one the application
+/// accepted while the UPDATE was pending: the 2xx established the session
+/// (RFC 3261 §12), so it is kept as in a confirmed dialog.
+#[tokio::test]
+async fn challenge_to_an_early_update_keeps_an_accepted_dialog() {
+    let credential = crate::dialog::authenticate::Credential {
+        username: "bob".into(),
+        password: "secret".into(),
+        realm: None,
+        auth_username: None,
+    };
+    for (accepted, credential) in [
+        (false, None),
+        (true, None),
+        (false, Some(&credential)),
+        (true, Some(&credential)),
+    ] {
+        let row = format!("accepted: {accepted}, credential: {}", credential.is_some());
+        let mut fixture = Fixture::new(TransactionRole::Server).await;
+        Arc::get_mut(&mut fixture.dialog.inner).unwrap().credential = credential.cloned();
+        let id = fixture.dialog.id();
+        *fixture.dialog.inner.state.lock() = DialogState::Early(id.clone(), Default::default());
+        let dialog = fixture.dialog.clone();
+        let mut update = Box::pin(dialog.update(None, None));
+        let mut result = update.as_mut().now_or_never();
+        if accepted {
+            *dialog.inner.state.lock() = DialogState::WaitAck(id, Default::default());
+        }
+        // The credential answers the first challenge only.
+        for _ in 0..if credential.is_some() { 2 } else { 1 } {
+            assert!(result.is_none(), "{row}");
+            let request = fixture.next_request(Method::Update);
+            let challenge = "Digest realm=\"example.com\", nonce=\"nonce\", algorithm=MD5";
+            fixture.respond(
+                &request,
+                StatusCode::ProxyAuthenticationRequired,
+                vec![Header::ProxyAuthenticate(challenge.into())],
+            );
+            result = update.as_mut().now_or_never();
+        }
+        let state = dialog.state();
+        if accepted {
+            assert!(state.waiting_ack(), "{row}: {state}");
+            let response = result.expect("the challenge is returned").unwrap().unwrap();
+            assert_eq!(
+                response.status_code,
+                StatusCode::ProxyAuthenticationRequired,
+                "{row}"
+            );
+            assert!(fixture.states.try_recv().is_err(), "{row}");
+        } else {
+            let is_ended = |state: &DialogState| {
+                matches!(
+                    state,
+                    DialogState::Terminated(_, TerminatedReason::ProxyAuthRequired)
+                )
+            };
+            assert!(is_ended(&state), "{row}: {state}");
+            assert!(is_ended(&fixture.states.try_recv().unwrap()), "{row}");
+        }
     }
 }
 
