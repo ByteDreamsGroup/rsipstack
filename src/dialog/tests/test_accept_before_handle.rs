@@ -250,8 +250,10 @@ async fn lifecycle_local_rejection_has_no_answer_fact() -> crate::Result<()> {
     Ok(())
 }
 
+/// Holds the send of the `status` response to the INVITE until `release`.
 struct DelayedSendCompletion {
     socket: UdpSocket,
+    status: crate::sip::StatusCode,
     sent: CancellationToken,
     release: CancellationToken,
 }
@@ -264,7 +266,7 @@ impl crate::platform::net::UdpSocket for DelayedSendCompletion {
     async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> crate::Result<usize> {
         let len = self.socket.send_to(buf, addr).await?;
         if matches!(SipMessage::try_from(buf), Ok(SipMessage::Response(r))
-            if r.status_code == crate::sip::StatusCode::OK && r.cseq_header()?.method()? == Method::Invite)
+            if r.status_code == self.status && r.cseq_header()?.method()? == Method::Invite)
         {
             self.sent.cancel();
             self.release.cancelled().await;
@@ -284,6 +286,7 @@ async fn lifecycle_uas_send_completion_after_bye_still_reports_answer() -> crate
     let stop = CancellationToken::new();
     let socket = Arc::new(DelayedSendCompletion {
         socket: UdpSocket::bind("127.0.0.1:0").await?,
+        status: StatusCode::OK,
         sent: CancellationToken::new(),
         release: CancellationToken::new(),
     });
@@ -663,5 +666,145 @@ async fn unsendable_200_ends_the_dialog() -> crate::Result<()> {
         );
         assert_eq!(answers, 0, "{row}");
     }
+    Ok(())
+}
+
+/// The responses `peer` receives until none arrives for 100 ms.
+async fn responses(peer: &UdpSocket) -> crate::Result<Vec<String>> {
+    let mut wire = Vec::new();
+    let mut buf = [0; 4096];
+    let wait = Duration::from_millis(100);
+    while let Ok(received) = tokio::time::timeout(wait, peer.recv_from(&mut buf)).await {
+        let SipMessage::Response(resp) = SipMessage::try_from(&buf[..received?.0])? else {
+            panic!("expected a response");
+        };
+        let cseq = resp.cseq_header()?;
+        wire.push(format!("{} {}", resp.status_code.code(), cseq.value()));
+    }
+    Ok(wire)
+}
+
+/// A CANCEL is decided before the INVITE is answered with 487 (RFC 3261 §9.2).
+/// An application that responds while the 487 is being sent finds the dialog
+/// terminated, and its response is not queued.
+#[tokio::test]
+async fn response_while_the_487_is_sent_finds_the_dialog_cancelled() -> crate::Result<()> {
+    use crate::transaction::transaction::TransactionEvent;
+    type Respond = fn(&InviteDialog) -> crate::Result<()>;
+    let cases: [(&str, Respond); 3] = [
+        ("accept", |dialog| dialog.accept(None, None)),
+        ("ringing", |dialog| dialog.ringing(None, None)),
+        ("reject", |dialog| dialog.reject(None, None)),
+    ];
+    for (case, respond) in cases {
+        let token = CancellationToken::new();
+        let _guard = token.clone().drop_guard();
+        let socket = Arc::new(DelayedSendCompletion {
+            socket: UdpSocket::bind("127.0.0.1:0").await?,
+            status: crate::sip::StatusCode::RequestTerminated,
+            sent: CancellationToken::new(),
+            release: CancellationToken::new(),
+        });
+        let (dialog, mut tx, mut states, peer) =
+            incoming_with_socket(&token, Some(socket.clone()), EndpointOption::default()).await?;
+        let cancel = tx.endpoint_inner.make_cancel(&tx.original)?;
+        dialog.ringing(None, None)?;
+        let mut handler = dialog.clone();
+        let handling = tokio::spawn(async move { handler.handle(&mut tx).await.map(|_| tx) });
+        peer.send_to(&cancel.to_bytes(), socket.socket.local_addr()?)
+            .await?;
+        tokio::time::timeout(Duration::from_secs(1), socket.sent.cancelled())
+            .await
+            .expect("the INVITE must be answered with a 487");
+
+        respond(&dialog)?;
+        let state = dialog.state();
+        assert!(
+            matches!(
+                state,
+                DialogState::Terminated(_, TerminatedReason::UacCancel)
+            ),
+            "{case}: {state}"
+        );
+        socket.release.cancel();
+        let handled = tokio::time::timeout(Duration::from_secs(1), handling).await;
+        let mut tx = handled.expect("handle() must return").unwrap()?;
+        assert!(
+            !matches!(tx.tu_receiver.try_recv(), Ok(TransactionEvent::Respond(_))),
+            "{case}: a response was queued"
+        );
+        assert_eq!(
+            responses(&peer).await?,
+            ["180 1 INVITE", "200 1 CANCEL", "487 1 INVITE"],
+            "{case}"
+        );
+        let states = drain(&mut states);
+        assert!(
+            matches!(
+                states.as_slice(),
+                [
+                    DialogState::Early(..),
+                    DialogState::Terminated(_, TerminatedReason::UacCancel)
+                ]
+            ),
+            "{case}: {states:?}"
+        );
+    }
+    Ok(())
+}
+
+/// An early BYE ends the dialog without a final response to the INVITE. A
+/// CANCEL that follows still gets the INVITE its 487, and leaves the dialog as
+/// the BYE ended it.
+#[tokio::test]
+async fn cancel_after_early_bye_answers_the_invite() -> crate::Result<()> {
+    use crate::sip::Request;
+    use crate::transaction::key::{TransactionKey, TransactionRole};
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (dialog, mut tx, _states, peer) = incoming_invite(&token).await?;
+    let connection = tx.connection.clone();
+    let uas = connection.as_ref().unwrap().get_addr().get_socketaddr()?;
+    let cancel = tx.endpoint_inner.make_cancel(&tx.original)?;
+    dialog.ringing(None, None)?;
+    let mut handler = dialog.clone();
+    let handling = tokio::spawn(async move { handler.handle(&mut tx).await });
+    assert_eq!(responses(&peer).await?, ["180 1 INVITE"]);
+
+    let id = dialog.id();
+    let bye = format!(
+        "BYE sip:bob@{uas} SIP/2.0\r\n\
+         Via: SIP/2.0/UDP {};branch=z9hG4bK-bye\r\n\
+         From: <sip:alice@example.com>;tag={}\r\n\
+         To: <sip:bob@example.com>;tag={}\r\n\
+         Call-ID: {}\r\n\
+         CSeq: 2 BYE\r\n\
+         Content-Length: 0\r\n\r\n",
+        peer.local_addr()?,
+        id.remote_tag,
+        id.local_tag,
+        id.call_id
+    );
+    let bye = Request::try_from(bye.as_str())?;
+    let mut tx = Transaction::new_server(
+        TransactionKey::from_request(&bye, TransactionRole::Server)?,
+        bye,
+        dialog.inner.endpoint_inner.clone(),
+        connection,
+    );
+    dialog.clone().handle(&mut tx).await?;
+    assert_eq!(responses(&peer).await?, ["200 2 BYE"]);
+
+    peer.send_to(&cancel.to_bytes(), uas).await?;
+    assert_eq!(responses(&peer).await?, ["200 1 CANCEL", "487 1 INVITE"]);
+    let handled = tokio::time::timeout(Duration::from_secs(1), handling).await;
+    handled.expect("handle() must return").unwrap()?;
+    let state = dialog.state();
+    assert!(
+        matches!(state, DialogState::Terminated(_, TerminatedReason::UacBye)),
+        "{state}"
+    );
+    let (request, _) = dialog.remote_termination_request().unwrap();
+    assert_eq!(request.method, Method::Bye);
     Ok(())
 }

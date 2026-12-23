@@ -2261,15 +2261,24 @@ impl DialogInner {
         }
     }
 
+    /// A CANCEL of the initial INVITE: `Terminated(UacCancel)`, unless the
+    /// application has accepted (RFC 3261 §9.2). Decided under the state lock
+    /// `accept()` takes, so a racing `accept()` is either seen here or sees
+    /// `Terminated` and queues no 200. Returns whether the INVITE is answered
+    /// with 487. That includes a dialog that has already ended, such as by an
+    /// early BYE, which stays as it is.
     pub(super) fn terminate_from_remote_cancel(
         &self,
         id: DialogId,
         request: Request,
         source: Option<SipAddr>,
-    ) {
+    ) -> bool {
         let mut state = self.state.lock();
+        if state.waiting_ack() || state.is_confirmed() {
+            return false;
+        }
         if state.is_terminated() {
-            return;
+            return true;
         }
 
         *self.remote_termination_request.lock() = Some(Box::new((request, source)));
@@ -2277,6 +2286,7 @@ impl DialogInner {
             &mut state,
             DialogState::Terminated(id, TerminatedReason::UacCancel),
         );
+        true
     }
 
     pub(super) fn transition(&self, state: DialogState) {
