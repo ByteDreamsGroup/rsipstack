@@ -104,6 +104,10 @@ impl InviteDialog {
     /// inspect the request and persist a snapshot before sending. Authentication
     /// retries, when configured, can allocate additional CSeq values. Send each
     /// prepared request once, before preparing another in-dialog request.
+    ///
+    /// On a confirmed dialog, returns `DialogError` with `RequestPending`, and
+    /// reserves no CSeq, while another INVITE transaction prevents a new local
+    /// INVITE (RFC 3261 §14.1).
     pub fn prepare_reinvite(
         &self,
         headers: Option<Vec<Header>>,
@@ -114,6 +118,12 @@ impl InviteDialog {
                 "re-INVITE requires a confirmed dialog".into(),
             ));
         }
+        let admitted = self
+            .inner
+            .invite_usage
+            .lock()
+            .admit(TransactionRole::Client);
+        admitted.map_err(|_| self.inner.invite_pending_error())?;
         self.inner
             .make_request(Method::Invite, None, None, None, headers, body)
     }

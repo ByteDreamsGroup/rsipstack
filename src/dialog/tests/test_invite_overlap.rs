@@ -2,6 +2,7 @@ use super::test_dialog_states::create_invite_request;
 use crate::dialog::{
     dialog::{DialogInner, DialogState, TerminatedReason, TransactionHandle},
     invite_dialog::InviteDialog,
+    reinvite::ReinviteOptions,
     DialogId,
 };
 use crate::sip::{Header, HeadersExt, Method, Request, SipMessage, StatusCode};
@@ -156,6 +157,16 @@ impl Fixture {
         assert!(self.dialog.reinvite(None, None).now_or_never().is_none());
         self.next_request(Method::Invite);
     }
+}
+
+fn assert_pending<T: core::fmt::Debug>(result: crate::Result<T>) {
+    assert!(
+        matches!(
+            result,
+            Err(crate::Error::DialogError(_, _, StatusCode::RequestPending))
+        ),
+        "{result:?}"
+    );
 }
 
 fn request(method: Method, cseq: u32) -> Request {
@@ -331,6 +342,40 @@ async fn server_final_response_allows_remote_retry_but_local_waits_for_ack() {
         drop(first); // cleanup after the reservation was already released
         f.assert_local_can_start();
     }
+}
+
+/// RFC 3261 §12.2.1.1: the CSeq numbers of the requests in a dialog are
+/// contiguous, so a re-INVITE that cannot be sent must not take one.
+#[tokio::test]
+async fn prepared_reinvite_takes_no_cseq_while_the_peers_invite_is_open() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    assert!(f.dialog.info(None, None).now_or_never().is_none());
+    let sent = f.next_request(Method::Info).cseq_header().unwrap().seq();
+    let sent = sent.unwrap();
+    let mut first = f.transaction(Method::Invite, 10);
+    let events = first.tu_sender.clone();
+    let mut dialog = f.dialog.clone();
+    let mut handling = Box::pin(dialog.handle(&mut first));
+    assert!(handling.as_mut().now_or_never().is_none());
+    f.update_handle().reply(StatusCode::OK).await.unwrap();
+    assert!(handling.as_mut().now_or_never().is_none());
+
+    assert_pending(f.dialog.prepare_reinvite(None, None));
+    assert_eq!(f.dialog.inner.get_local_seq(), sent);
+
+    let ack = request(Method::Ack, 10).into();
+    events.send(TransactionEvent::Received(ack, None)).unwrap();
+    assert!(matches!(handling.as_mut().now_or_never(), Some(Ok(()))));
+    let prepared = f.dialog.prepare_reinvite(None, Some(b"offer".to_vec()));
+    let prepared = prepared.unwrap();
+    assert_eq!(prepared.cseq_header().unwrap().seq().unwrap(), sent + 1);
+
+    // A peer's INVITE can still cross the prepared one before it is sent.
+    let mut crossing = f.transaction(Method::Invite, 11);
+    let mut dialog = f.dialog.clone();
+    assert!(dialog.handle(&mut crossing).now_or_never().is_none());
+    let options = ReinviteOptions::default();
+    assert_pending(f.dialog.send_reinvite(prepared, options).await);
 }
 
 #[tokio::test]

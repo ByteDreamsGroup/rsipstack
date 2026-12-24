@@ -11,6 +11,21 @@ pub(crate) struct InviteUsage {
     server_waiting_ack: usize,
 }
 
+impl InviteUsage {
+    /// Whether an INVITE transaction in `role` may start now. The error is the
+    /// role of the transaction in progress that prevents it.
+    pub(crate) fn admit(&self, role: TransactionRole) -> core::result::Result<(), TransactionRole> {
+        if self.client_pending {
+            return Err(TransactionRole::Client);
+        }
+        if self.server_pending || (role == TransactionRole::Client && self.server_waiting_ack != 0)
+        {
+            return Err(TransactionRole::Server);
+        }
+        Ok(())
+    }
+}
+
 enum Phase {
     ClientPending,
     ServerPending,
@@ -28,14 +43,7 @@ impl InviteReservation {
         role: TransactionRole,
     ) -> core::result::Result<Self, TransactionRole> {
         let mut state = usage.lock();
-        if state.client_pending {
-            return Err(TransactionRole::Client);
-        }
-        if state.server_pending
-            || (role == TransactionRole::Client && state.server_waiting_ack != 0)
-        {
-            return Err(TransactionRole::Server);
-        }
+        state.admit(role)?;
         let phase = match role {
             TransactionRole::Client => {
                 state.client_pending = true;
