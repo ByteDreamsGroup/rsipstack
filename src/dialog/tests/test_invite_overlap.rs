@@ -377,6 +377,7 @@ async fn prepared_reinvite_takes_no_cseq_while_the_peers_invite_is_open() {
     assert!(dialog.handle(&mut crossing).now_or_never().is_none());
     let options = ReinviteOptions::default();
     assert_pending(f.dialog.send_reinvite(prepared, options).await);
+    assert_eq!(f.dialog.inner.get_local_seq(), sent);
 }
 
 #[tokio::test]

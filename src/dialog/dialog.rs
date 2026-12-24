@@ -1819,7 +1819,7 @@ impl DialogInner {
 
     pub(super) async fn do_reinvite(
         &self,
-        request: Request,
+        mut request: Request,
         options: super::reinvite::ReinviteOptions,
     ) -> Result<Option<Response>> {
         let reservation = InviteReservation::acquire(&self.invite_usage, TransactionRole::Client)
@@ -1830,12 +1830,10 @@ impl DialogInner {
                 "re-INVITE requires a session that has not ended".into(),
             ));
         }
-        // A prepared request can be overtaken before the owning task starts.
-        if request.cseq_header()?.seq()? != self.get_local_seq() {
-            return Err(crate::Error::Error(
-                "prepared re-INVITE CSeq is no longer current".into(),
-            ));
-        }
+        // Other requests can have been sent since this one was prepared.
+        request
+            .cseq_header_mut()?
+            .mut_seq(self.increment_local_seq())?;
         self.send_dialog_request(request, Some(options), Some(guard), Some(reservation))
             .boxed()
             .await
