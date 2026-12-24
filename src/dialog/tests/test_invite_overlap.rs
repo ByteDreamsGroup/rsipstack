@@ -1,8 +1,9 @@
 use super::test_dialog_states::create_invite_request;
 use crate::dialog::{
-    dialog::{DialogInner, DialogState, TerminatedReason, TransactionHandle},
+    dialog::{DialogInner, DialogState, InviteAck, TerminatedReason, TransactionHandle},
     invite_dialog::InviteDialog,
     reinvite::ReinviteOptions,
+    subscription::ClientSubscriptionDialog,
     DialogId,
 };
 use crate::sip::{Header, HeadersExt, Method, Request, SipMessage, StatusCode};
@@ -583,6 +584,119 @@ async fn client_accepted_retransmission_window_does_not_block_next_invite() {
     assert!(matches!(tx.receive().now_or_never(), Some(Some(_))));
     drop(tx);
     f.assert_local_blocked();
+}
+
+/// RFC 3261 §15.1.1: the session is over once our BYE is handed to its
+/// transaction, although the dialog is confirmed until the BYE is answered.
+#[tokio::test]
+async fn no_invite_is_sent_behind_our_unanswered_bye() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let prepared = f.dialog.prepare_reinvite(None, Some(b"offer".to_vec()));
+    let dialog = f.dialog.clone();
+    let mut bye = Box::pin(dialog.bye());
+    assert!(bye.as_mut().now_or_never().is_none());
+    let sent = f.next_request(Method::Bye).cseq_header().unwrap().seq();
+    assert!(f.dialog.inner.is_confirmed());
+
+    let options = ReinviteOptions::default();
+    let sending = f.dialog.send_reinvite(prepared.unwrap(), options);
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(1), sending).await;
+    assert!(matches!(refused, Ok(Err(_))), "{refused:?}");
+    let refused = f.dialog.reinvite(None, None).now_or_never();
+    assert!(matches!(refused, Some(Ok(None))), "{refused:?}");
+    assert!(f.wire.try_recv().is_err());
+    assert_eq!(f.dialog.inner.get_local_seq(), sent.unwrap());
+
+    let prepared = f.dialog.prepare_reinvite(None, Some(b"offer".to_vec()));
+    let options = ReinviteOptions::default();
+    let sending = f.dialog.send_reinvite(prepared.unwrap(), options);
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(1), sending).await;
+    assert!(matches!(refused, Ok(Err(_))), "{refused:?}");
+    assert!(f.wire.try_recv().is_err());
+}
+
+/// Only our BYE or the end of the dialog stops an INVITE. A subscription can
+/// send one before it is confirmed.
+#[tokio::test]
+async fn invite_of_an_unconfirmed_subscription_is_sent() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let calling = DialogState::Calling(f.dialog.id());
+    *f.dialog.inner.state.lock() = calling;
+    let subscription = ClientSubscriptionDialog {
+        inner: f.dialog.inner.clone(),
+    };
+    let mut sending = Box::pin(subscription.request(Method::Invite, None, None));
+    let refused = sending.as_mut().now_or_never();
+    assert!(refused.is_none(), "{refused:?}");
+    f.next_request(Method::Invite);
+}
+
+#[tokio::test]
+async fn invite_that_waits_behind_our_bye_is_not_sent() {
+    for prepared in [false, true] {
+        let mut f = Fixture::new(TransactionRole::Client).await;
+        let request = f.dialog.prepare_reinvite(None, Some(b"offer".to_vec()));
+        let inner = f.dialog.inner.clone();
+        let queue = inner.outgoing.lock().await;
+        let dialog = f.dialog.clone();
+        let mut bye = Box::pin(dialog.bye());
+        assert!(bye.as_mut().now_or_never().is_none());
+        let options = ReinviteOptions::default();
+        let mut sending = if prepared {
+            inner.do_reinvite(request.unwrap(), options).boxed()
+        } else {
+            dialog.reinvite(None, None).boxed()
+        };
+        assert!(sending.as_mut().now_or_never().is_none());
+        drop(queue);
+
+        assert!(bye.as_mut().now_or_never().is_none());
+        let sent = f.next_request(Method::Bye).cseq_header().unwrap().seq();
+        let refused = sending.as_mut().now_or_never();
+        assert!(
+            matches!(refused, Some(Ok(None) | Err(crate::Error::Error(_)))),
+            "{refused:?}"
+        );
+        assert!(f.wire.try_recv().is_err());
+        assert_eq!(inner.get_local_seq(), sent.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn invite_that_waits_while_the_peer_ends_the_dialog_is_not_sent() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let inner = f.dialog.inner.clone();
+    let queue = inner.outgoing.lock().await;
+    let dialog = f.dialog.clone();
+    let mut sending = Box::pin(dialog.reinvite(None, None));
+    assert!(sending.as_mut().now_or_never().is_none());
+    let ended = DialogState::Terminated(dialog.id(), TerminatedReason::UasBye);
+    inner.transition(ended);
+    drop(queue);
+    let before = inner.get_local_seq();
+    assert!(matches!(sending.as_mut().now_or_never(), Some(Ok(None))));
+    assert!(f.wire.try_recv().is_err());
+    assert_eq!(inner.get_local_seq(), before);
+}
+
+/// `bye()` waits for our ACK first, and a BYE can fail before it has a
+/// transaction. The session goes on without a BYE.
+#[tokio::test]
+async fn bye_that_is_not_sent_stops_no_invite() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let ack = InviteAck::new();
+    ack.done.cancel();
+    f.dialog.inner.initial_ack.lock().replace(ack);
+    let interrupted = f.dialog.bye().now_or_never();
+    assert!(matches!(interrupted, Some(Err(_))), "{interrupted:?}");
+    f.assert_local_can_start();
+
+    let transport = &f.dialog.inner.endpoint_inner.transport_layer;
+    transport.del_transport(f.conn.get_addr());
+    let failed = f.dialog.request(Method::Bye, None, None).now_or_never();
+    assert!(matches!(failed, Some(Err(_))), "{failed:?}");
+    transport.add_transport(f.conn.clone());
+    f.assert_local_can_start();
 }
 
 /// Sending a state event wakes its receiver inside transition_locked. Probe the

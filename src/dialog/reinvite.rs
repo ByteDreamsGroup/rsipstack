@@ -4,7 +4,8 @@
 //! then [`InviteDialog::send_reinvite`] with per-request cancellation and an
 //! optional provisional-response observer. A prepared request is single-use;
 //! do not send another local request between preparing and sending it. The
-//! transaction reserves the dialog's INVITE usage when it starts sending.
+//! transaction reserves the dialog's INVITE usage when it starts sending. No new
+//! re-INVITE is sent behind a local BYE, also while that BYE is unanswered.
 //!
 //! Requests with an SDP offer use the normal automatic ACK. For an offerless
 //! request, implement [`InviteAnswerHandler`]: `answer` receives the 2xx offer
