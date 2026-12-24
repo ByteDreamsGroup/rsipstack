@@ -39,7 +39,8 @@ async fn deferred_ack_waits_for_answer_and_retransmits_identically() -> crate::R
     let (dialog, _states, peer) = establish_with_credential(&token, Some(credential())).await?;
     let before = dialog.snapshot().local_cseq;
     let request = dialog.prepare_reinvite(None, None)?;
-    assert_eq!(dialog.snapshot().local_cseq, before + 1);
+    assert_eq!(request.cseq_header()?.seq()?, before + 1);
+    assert_eq!(dialog.snapshot().local_cseq, before);
 
     let (offers, mut received_offer) = mpsc::channel(1);
     let (answers, receive_answer) = mpsc::channel(1);
@@ -113,6 +114,115 @@ async fn deferred_ack_waits_for_answer_and_retransmits_identically() -> crate::R
             .is_err(),
         "another dialog or CSeq must not reuse the ACK answer"
     );
+    Ok(())
+}
+
+/// RFC 3261 §12.2.1.1: the CSeq numbers of the requests in a dialog are
+/// contiguous and increase in the order the requests are sent, whatever the
+/// order they were prepared in.
+#[tokio::test]
+async fn prepared_reinvite_is_numbered_when_it_is_sent() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (dialog, _states, peer) = establish(&token).await?;
+    let before = dialog.snapshot().local_cseq;
+    let prepared = dialog.prepare_reinvite(None, Some(OFFER.into()))?;
+
+    let sender = dialog.clone();
+    let update = tokio::spawn(async move { sender.update(None, None).await });
+    let (request, address) = recv_request(&peer, Method::Update).await;
+    assert_eq!(request.cseq_header()?.seq()?, before + 1);
+    reply(&peer, address, &request, 200, "OK").await;
+    update.await.unwrap()?;
+
+    let sender = dialog.clone();
+    let pending = tokio::spawn(async move {
+        sender
+            .send_reinvite(prepared, ReinviteOptions::default())
+            .await
+    });
+    let (request, address) = recv_request(&peer, Method::Invite).await;
+    assert_eq!(request.cseq_header()?.seq()?, before + 2);
+    reply(&peer, address, &request, 200, "OK").await;
+    let (ack, _) = recv_request(&peer, Method::Ack).await;
+    assert_eq!(ack.cseq_header()?.seq()?, before + 2);
+    assert_eq!(pending.await.unwrap()?.unwrap().status_code.code(), 200);
+    Ok(())
+}
+
+/// A request ahead of the re-INVITE in the send queue is numbered first.
+#[tokio::test]
+async fn prepared_reinvite_is_numbered_behind_the_send_queue() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (dialog, _states, peer) = establish(&token).await?;
+    let before = dialog.snapshot().local_cseq;
+    let prepared = dialog.prepare_reinvite(None, Some(OFFER.into()))?;
+
+    let queue = dialog.inner.outgoing.lock().await;
+    let sender = dialog.clone();
+    let mut update = Box::pin(async move { sender.update(None, None).await });
+    assert!(futures::poll!(update.as_mut()).is_pending());
+    let inner = dialog.inner.clone();
+    let options = ReinviteOptions::default();
+    let mut pending = Box::pin(async move { inner.do_reinvite(prepared, options).await });
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    assert_eq!(dialog.snapshot().local_cseq, before);
+    drop(queue);
+
+    let update = tokio::spawn(update);
+    let pending = tokio::spawn(pending);
+    let (request, address) = recv_request(&peer, Method::Update).await;
+    assert_eq!(request.cseq_header()?.seq()?, before + 1);
+    reply(&peer, address, &request, 200, "OK").await;
+    update.await.unwrap()?;
+    let (request, address) = recv_request(&peer, Method::Invite).await;
+    assert_eq!(request.cseq_header()?.seq()?, before + 2);
+    reply(&peer, address, &request, 200, "OK").await;
+    recv_request(&peer, Method::Ack).await;
+    assert_eq!(pending.await.unwrap()?.unwrap().status_code.code(), 200);
+    Ok(())
+}
+
+/// Several prepared requests, an authentication retry and a prepared request
+/// that is never sent leave no gap.
+#[tokio::test]
+async fn prepared_reinvites_leave_no_cseq_gap() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (dialog, _states, peer) = establish_with_credential(&token, Some(credential())).await?;
+    let before = dialog.snapshot().local_cseq;
+    let first = dialog.prepare_reinvite(None, Some(OFFER.into()))?;
+    let second = dialog.prepare_reinvite(None, Some(OFFER.into()))?;
+    let _never_sent = dialog.prepare_reinvite(None, Some(OFFER.into()))?;
+
+    let mut sent = Vec::new();
+    for (prepared, challenged) in [(first, true), (second, false)] {
+        let sender = dialog.clone();
+        let pending = tokio::spawn(async move {
+            sender
+                .send_reinvite(prepared, ReinviteOptions::default())
+                .await
+        });
+        let (mut request, address) = recv_request(&peer, Method::Invite).await;
+        sent.push(request.cseq_header()?.seq()?);
+        if challenged {
+            challenge(&peer, address, &request).await?;
+            recv_request(&peer, Method::Ack).await;
+            (request, _) = recv_request(&peer, Method::Invite).await;
+            sent.push(request.cseq_header()?.seq()?);
+        }
+        reply(&peer, address, &request, 200, "OK").await;
+        recv_request(&peer, Method::Ack).await;
+        assert_eq!(pending.await.unwrap()?.unwrap().status_code.code(), 200);
+    }
+    let sender = dialog.clone();
+    let bye = tokio::spawn(async move { sender.bye().await });
+    let (request, address) = recv_request(&peer, Method::Bye).await;
+    sent.push(request.cseq_header()?.seq()?);
+    reply(&peer, address, &request, 200, "OK").await;
+    bye.await.unwrap()?;
+    assert_eq!(sent, [before + 1, before + 2, before + 3, before + 4]);
     Ok(())
 }
 

@@ -323,6 +323,21 @@ pub trait HeadersExt: HasHeaders {
     ) -> Option<&crate::sip::headers::untyped::PAssertedIdentity> {
         header_opt!(self.headers().iter(), Header::PAssertedIdentity)
     }
+    /// All P-Asserted-Identity header lines (RFC 3325 allows two values, on
+    /// one line or on a line each).
+    fn p_asserted_identity_headers(&self) -> Vec<&crate::sip::headers::untyped::PAssertedIdentity> {
+        all_headers!(self.headers().iter(), Header::PAssertedIdentity)
+    }
+    /// Flattened typed identities across every P-Asserted-Identity header line.
+    fn p_asserted_identity_entries(
+        &self,
+    ) -> Result<Vec<crate::sip::typed::PAssertedIdentityEntry>, Error> {
+        let mut entries = Vec::new();
+        for identity in self.p_asserted_identity_headers() {
+            entries.extend(identity.clone().into_typed()?.entries);
+        }
+        Ok(entries)
+    }
     fn call_info_header(&self) -> Option<&CallInfo> {
         header_opt!(self.headers().iter(), Header::CallInfo)
     }

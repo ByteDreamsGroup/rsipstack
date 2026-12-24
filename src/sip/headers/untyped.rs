@@ -943,6 +943,21 @@ impl core::convert::From<typed::Diversion> for Diversion {
     }
 }
 
+impl<'a> ToTypedHeader<'a> for PAssertedIdentity {
+    type Typed = typed::PAssertedIdentity;
+}
+impl core::convert::TryInto<typed::PAssertedIdentity> for PAssertedIdentity {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::PAssertedIdentity, Error> {
+        typed::PAssertedIdentity::parse(&self.0)
+    }
+}
+impl core::convert::From<typed::PAssertedIdentity> for PAssertedIdentity {
+    fn from(p: typed::PAssertedIdentity) -> Self {
+        Self(p.to_string())
+    }
+}
+
 impl<'a> ToTypedHeader<'a> for ReferTo {
     type Typed = typed::ReferTo;
 }

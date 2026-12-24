@@ -2,9 +2,11 @@
 //!
 //! Use [`InviteDialog::prepare_reinvite`] to inspect a request before sending,
 //! then [`InviteDialog::send_reinvite`] with per-request cancellation and an
-//! optional provisional-response observer. A prepared request is single-use;
-//! do not send another local request between preparing and sending it. The
-//! transaction reserves the dialog's INVITE usage when it starts sending.
+//! optional provisional-response observer. A prepared request is single-use.
+//! It takes its CSeq when it is sent, so other local requests can be sent
+//! between preparing and sending it. The transaction reserves the dialog's
+//! INVITE usage when it starts sending. No new re-INVITE is sent behind a local
+//! BYE, also while that BYE is unanswered.
 //!
 //! Requests with an SDP offer use the normal automatic ACK. For an offerless
 //! request, implement [`InviteAnswerHandler`]: `answer` receives the 2xx offer
@@ -100,14 +102,17 @@ pub struct ReinviteOptions {
 }
 
 impl InviteDialog {
-    /// Build a re-INVITE and reserve its CSeq without sending it. The caller can
-    /// inspect the request and persist a snapshot before sending. Authentication
-    /// retries, when configured, can allocate additional CSeq values. Send each
-    /// prepared request once, before preparing another in-dialog request.
+    /// Build a re-INVITE without sending it, so that the caller can inspect it.
+    /// It carries the dialog's next CSeq but does not reserve it:
+    /// [`Self::send_reinvite`] writes the number that is next by then. A dialog
+    /// snapshot taken before that does not count the request. The rest, such as
+    /// the Request-URI, stays as prepared, also when the remote target changes
+    /// in between. Authentication retries, when configured, can allocate
+    /// additional CSeq values. Send each prepared request once, because its Via
+    /// branch names one transaction.
     ///
-    /// On a confirmed dialog, returns `DialogError` with `RequestPending`, and
-    /// reserves no CSeq, while another INVITE transaction prevents a new local
-    /// INVITE (RFC 3261 §14.1).
+    /// On a confirmed dialog, returns `DialogError` with `RequestPending` while
+    /// another INVITE transaction prevents a new local INVITE (RFC 3261 §14.1).
     pub fn prepare_reinvite(
         &self,
         headers: Option<Vec<Header>>,
@@ -124,8 +129,9 @@ impl InviteDialog {
             .lock()
             .admit(TransactionRole::Client);
         admitted.map_err(|_| self.inner.invite_pending_error())?;
+        let cseq = self.inner.get_local_seq().wrapping_add(1);
         self.inner
-            .make_request(Method::Invite, None, None, None, headers, body)
+            .make_request(Method::Invite, Some(cseq), None, None, headers, body)
     }
 
     /// Send a prepared re-INVITE. Offerless requests require an answer handler;
@@ -141,7 +147,6 @@ impl InviteDialog {
         if !self.inner.is_confirmed()
             || request.method != Method::Invite
             || request.cseq_header()?.method()? != Method::Invite
-            || request.cseq_header()?.seq()? != self.inner.get_local_seq()
             || DialogId::try_from((&request, TransactionRole::Client))? != self.id()
             || request.body.is_empty() != options.answer_handler.is_some()
         {

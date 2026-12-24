@@ -414,6 +414,9 @@ pub struct DialogInner {
     pub(super) cancel_headers: Mutex<Option<Vec<Header>>>,
     pub(super) initial_ack: Mutex<Option<Arc<InviteAck>>>,
     pub(super) reinvite_ack: Mutex<Option<Arc<InviteAck>>>,
+    /// Our BYE was handed to its transaction, which ends the session (RFC 3261
+    /// §15.1.1). The dialog stays `Confirmed` until the BYE is answered.
+    bye_sent: AtomicBool,
     /// The endpoint has queued the ACK for this UAS dialog's 2xx to the
     /// initial INVITE's transaction, whose task confirms the dialog with it.
     initial_ack_received: AtomicBool,
@@ -618,6 +621,7 @@ impl DialogInner {
             cancel_headers: Mutex::new(None),
             initial_ack: Mutex::new(None),
             reinvite_ack: Mutex::new(None),
+            bye_sent: AtomicBool::new(false),
             initial_ack_received: AtomicBool::new(false),
             initial_invite_served: Mutex::new(None),
         })
@@ -1800,7 +1804,13 @@ impl DialogInner {
             } else {
                 Some(self.outgoing.lock().await)
             };
-            let request = self.make_request(method, None, None, None, headers, body)?;
+            if method == Method::Invite && !self.can_send_invite() {
+                return Ok(None);
+            }
+            let request = self.make_request(method.clone(), None, None, None, headers, body)?;
+            if method == Method::Bye {
+                self.bye_sent.store(true, Ordering::SeqCst);
+            }
             self.send_dialog_request(request, None, guard, reservation)
                 .await
         }
@@ -1809,21 +1819,29 @@ impl DialogInner {
 
     pub(super) async fn do_reinvite(
         &self,
-        request: Request,
+        mut request: Request,
         options: super::reinvite::ReinviteOptions,
     ) -> Result<Option<Response>> {
         let reservation = InviteReservation::acquire(&self.invite_usage, TransactionRole::Client)
             .map_err(|_| self.invite_pending_error())?;
         let guard = self.outgoing.lock().await;
-        // A prepared request can be overtaken before the owning task starts.
-        if request.cseq_header()?.seq()? != self.get_local_seq() {
+        if !self.can_send_invite() {
             return Err(crate::Error::Error(
-                "prepared re-INVITE CSeq is no longer current".into(),
+                "re-INVITE requires a session that has not ended".into(),
             ));
         }
+        // Other requests can have been sent since this one was prepared.
+        request
+            .cseq_header_mut()?
+            .mut_seq(self.increment_local_seq())?;
         self.send_dialog_request(request, Some(options), Some(guard), Some(reservation))
             .boxed()
             .await
+    }
+
+    /// Asked while holding `outgoing`, so that no BYE gets ahead of the INVITE.
+    fn can_send_invite(&self) -> bool {
+        !self.is_terminated() && !self.bye_sent.load(Ordering::SeqCst)
     }
 
     pub(super) fn invite_pending_error(&self) -> crate::Error {
@@ -2105,6 +2123,7 @@ impl DialogInner {
             cancel_headers: Mutex::new(None),
             initial_ack: Mutex::new(None),
             reinvite_ack: Mutex::new(None),
+            bye_sent: AtomicBool::new(false),
             initial_ack_received: AtomicBool::new(false),
             initial_invite_served: Mutex::new(None),
         }))

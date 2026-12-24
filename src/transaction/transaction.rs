@@ -6,6 +6,7 @@ use super::{SipConnection, TransactionState, TransactionTimer, TransactionType};
 use crate::dialog::DialogId;
 use crate::platform::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::platform::sync::Mutex;
+use crate::platform::Instant;
 use crate::prelude::*;
 use crate::sip::{
     ContentLength, HasHeaders, Header, HeadersExt, Method, Request, Response, SipMessage,
@@ -204,6 +205,8 @@ pub struct Transaction {
         u32,
         core::result::Result<u32, u32>,
     )>,
+    /// An earlier INVITE of the peer was open when this one arrived.
+    pub(crate) overlaps_invite: bool,
     retransmission: bool,
     request_written: bool,
     is_cleaned_up: bool,
@@ -256,6 +259,7 @@ impl Transaction {
             last_received_at: None,
             initial_dialog: Mutex::new(None),
             remote_cseq_admission: None,
+            overlaps_invite: false,
             retransmission: true,
             request_written: false,
             timer_l: None,
@@ -290,13 +294,37 @@ impl Transaction {
         if self.original.method != Method::Invite {
             return Ok(());
         }
+        // The order of arrival decides between two INVITEs of the peer.
+        if self.overlaps_invite {
+            return Err(TransactionRole::Server);
+        }
         let mut slot = self.invite_reservation.lock();
-        if slot.is_none() {
-            let mut reservation = InviteReservation::acquire(usage, self.role())?;
+        let held = match slot.as_mut() {
+            Some(reservation) => reservation.serve(usage, &self.state)?,
+            None => false,
+        };
+        if !held {
+            let mut reservation = match self.role() {
+                // The initial INVITE or an authentication retry.
+                TransactionRole::Client => InviteReservation::resume(usage)?,
+                role => InviteReservation::acquire(usage, role)?,
+            };
             reservation.transition(&self.state);
             *slot = Some(reservation);
         }
         Ok(())
+    }
+
+    /// Reserve an INVITE of the peer when it arrives, before a task serves it.
+    /// [`Self::reserve_invite`] takes the reservation over.
+    pub(crate) fn reserve_arrived_invite(&mut self, usage: &Arc<Mutex<InviteUsage>>) {
+        if self.original.method != Method::Invite {
+            return;
+        }
+        let lapse = Instant::now() + self.endpoint_inner.option.t1x64;
+        let (reservation, overlaps) = InviteReservation::arrive(usage, lapse);
+        self.overlaps_invite = overlaps;
+        self.set_invite_reservation(Some(reservation));
     }
 
     pub(crate) fn set_invite_reservation(&mut self, reservation: Option<InviteReservation>) {
@@ -513,10 +541,17 @@ impl Transaction {
     /// - the connection is missing,
     /// - the underlying transport send fails.
     ///
+    /// If the send fails or is dropped, the state does not advance, but a final
+    /// response to an INVITE has already let the peer's next INVITE in. If no
+    /// dialog task had taken this INVITE over, our own next INVITE is let in too.
+    /// Otherwise ours is refused until this transaction is confirmed, terminated
+    /// or dropped.
+    ///
     /// # Cancel safety
     ///
     /// **NOT cancel-safe.** The mutation order is: store `last_response`
-    /// (and, for a server INVITE 2xx, add its ACK route) → `await` the
+    /// (and, for a server INVITE 2xx, add its ACK route) → for a final
+    /// response to an INVITE, let the peer's next INVITE in → `await` the
     /// transport send → transition the state machine. If the
     /// future is dropped during the `await`, the ACK route is removed
     /// again but `last_response` will already
@@ -613,6 +648,11 @@ impl Transaction {
         let mut guard = AckRouteGuard(
             ack_route.map(|route| (self.endpoint_inner.clone(), route, self.key.clone())),
         );
+        // The peer can also send its next INVITE before the transition. RFC 3261
+        // §14.2 refuses only one that arrives before the final response is sent.
+        if let Some(reservation) = self.invite_reservation.lock().as_mut() {
+            reservation.transition(&new_state);
+        }
         connection.send(response, self.destination.as_ref()).await?;
         self.record_initial_acceptance();
         guard.0 = None;

@@ -11,7 +11,7 @@ use crate::dialog::{
 };
 use crate::sip::{Header, HeadersExt, Method, Request, Response, SipMessage, StatusCode};
 use crate::transaction::{
-    endpoint::EndpointInnerRef,
+    endpoint::{EndpointInnerRef, EndpointOption},
     transaction::{Transaction, TransactionEvent},
     TransactionReceiver, TransactionTimer,
 };
@@ -23,17 +23,21 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 /// A server endpoint whose peer controls the arrival order of every message
 /// and whose test controls the order in which the handlers run.
-struct Uas {
-    endpoint: EndpointInnerRef,
-    layer: DialogLayer,
+pub(super) struct Uas {
+    pub(super) endpoint: EndpointInnerRef,
+    pub(super) layer: DialogLayer,
     incoming: TransactionReceiver,
-    conn: SipConnection,
+    pub(super) conn: SipConnection,
     wire: UnboundedReceiver<TransportEvent>,
 }
 
 impl Uas {
-    async fn new() -> Self {
-        let endpoint = EndpointBuilder::new().build();
+    pub(super) async fn new() -> Self {
+        Self::with_option(Default::default()).await
+    }
+
+    pub(super) async fn with_option(option: EndpointOption) -> Self {
+        let endpoint = EndpointBuilder::new().with_option(option).build();
         let incoming = endpoint.incoming_transactions().unwrap();
         let (_, from_peer) = unbounded_channel();
         let (outgoing, wire) = unbounded_channel();
@@ -57,7 +61,7 @@ impl Uas {
     }
 
     /// Deliver one request as the transport layer does, in arrival order.
-    async fn deliver(&self, method: Method, cseq: u32, branch: &str, tag: Option<&str>) {
+    pub(super) async fn deliver(&self, method: Method, cseq: u32, branch: &str, tag: Option<&str>) {
         let mut request: Request = create_invite_request("alice", "bob", "after-ack");
         request.uri = "sip:bob@127.0.0.1:5060".try_into().unwrap();
         for header in [
@@ -78,12 +82,12 @@ impl Uas {
             .unwrap();
     }
 
-    fn next_transaction(&mut self) -> Transaction {
+    pub(super) fn next_transaction(&mut self) -> Transaction {
         self.incoming.try_recv().expect("a new server transaction")
     }
 
     /// Deliver the initial INVITE and create its dialog.
-    async fn invite(&mut self) -> (InviteDialog, Transaction, DialogStateReceiver) {
+    pub(super) async fn invite(&mut self) -> (InviteDialog, Transaction, DialogStateReceiver) {
         self.deliver(Method::Invite, 1, "invite", None).await;
         let tx = self.next_transaction();
         let (sender, states) = unbounded_channel();
@@ -104,12 +108,12 @@ impl Uas {
     }
 
     /// The To tag that the 200 to the initial INVITE gave the dialog.
-    fn next_accepted_tag(&mut self) -> String {
+    pub(super) fn next_accepted_tag(&mut self) -> String {
         let ok = self.next_final().expect("the 200 to the INVITE");
         ok.to_header().unwrap().tag().unwrap().unwrap().to_string()
     }
 
-    fn next_final(&mut self) -> Option<Response> {
+    pub(super) fn next_final(&mut self) -> Option<Response> {
         while let Ok(event) = self.wire.try_recv() {
             if let TransportEvent::Incoming(SipMessage::Response(response), _, _) = event {
                 if response.status_code.code() >= 200 {
@@ -118,6 +122,17 @@ impl Uas {
             }
         }
         None
+    }
+
+    pub(super) fn next_request(&mut self, method: Method) -> Request {
+        while let Ok(event) = self.wire.try_recv() {
+            if let TransportEvent::Incoming(SipMessage::Request(request), _, _) = event {
+                if request.method == method {
+                    return request;
+                }
+            }
+        }
+        panic!("no outgoing {method}");
     }
 
     /// The request no longer waits, and meets a dialog without its ACK.

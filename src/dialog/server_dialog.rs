@@ -382,7 +382,7 @@ impl ServerInviteDialog {
     /// # Returns
     ///
     /// * `Ok(Some(Response))` - Response to the re-INVITE
-    /// * `Ok(None)` - Dialog not confirmed, no request sent
+    /// * `Ok(None)` - Dialog not confirmed, or its BYE was already sent; no request sent
     /// * `Err(Error)` - Failed to send re-INVITE
     ///
     /// # Examples
