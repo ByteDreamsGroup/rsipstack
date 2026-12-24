@@ -1826,7 +1826,7 @@ impl DialogInner {
             .await
     }
 
-    fn invite_pending_error(&self) -> crate::Error {
+    pub(super) fn invite_pending_error(&self) -> crate::Error {
         crate::Error::DialogError(
             "an INVITE transaction is already in progress".into(),
             self.id.lock().clone(),

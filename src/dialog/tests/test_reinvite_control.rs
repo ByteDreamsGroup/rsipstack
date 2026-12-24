@@ -80,11 +80,7 @@ async fn deferred_ack_waits_for_answer_and_retransmits_identically() -> crate::R
     assert_eq!(received_offer.recv().await.unwrap().body, OFFER);
     peer.send_to(success.to_string().as_bytes(), address)
         .await?;
-    let overlapping = dialog.prepare_reinvite(None, Some(OFFER.to_vec()))?;
-    assert!(dialog
-        .send_reinvite(overlapping, ReinviteOptions::default())
-        .await
-        .is_err());
+    assert!(dialog.prepare_reinvite(None, Some(OFFER.to_vec())).is_err());
     let mut packet = [0; 4096];
     assert!(
         tokio::time::timeout(Duration::from_millis(30), peer.recv_from(&mut packet))
