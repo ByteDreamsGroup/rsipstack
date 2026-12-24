@@ -1100,9 +1100,12 @@ impl InviteDialog {
         }
 
         // Before a final response, keep the normal overlap admission (500
-        // with Retry-After). After the 200, reject a new INVITE on its own
-        // transaction even if the initial transaction is still sending it.
-        if !self.inner.waiting_ack() && !self.admit_incoming_invite(tx).await? {
+        // with Retry-After), also for an INVITE that arrived before the 200.
+        // After the 200, reject a new INVITE on its own transaction even if
+        // the initial transaction is still sending it.
+        if (tx.overlaps_invite || !self.inner.waiting_ack())
+            && !self.admit_incoming_invite(tx).await?
+        {
             return Ok(());
         }
         if self.role() == TransactionRole::Server {

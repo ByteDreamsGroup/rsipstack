@@ -80,6 +80,11 @@ impl DialogLayerInner {
             return false;
         };
         let admission = dialog.inner.admit_remote_cseq(cseq);
+        if admission.is_ok() {
+            // The later of two overlapping INVITEs is refused (RFC 3261
+            // §14.2), whichever task runs first.
+            tx.reserve_arrived_invite(&dialog.inner.invite_usage);
+        }
         tx.remote_cseq_admission = Some((Arc::downgrade(&dialog.inner), cseq, admission));
         true
     }

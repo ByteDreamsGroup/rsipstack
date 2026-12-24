@@ -478,6 +478,37 @@ async fn auth_retry_reserves_its_new_invite_transaction() {
     }
 }
 
+/// The retry continues our INVITE. One of the peer that has arrived meanwhile
+/// and that no task serves yet does not prevent it, and is glare afterwards.
+#[tokio::test]
+async fn auth_retry_goes_out_beside_an_invite_that_no_task_serves() {
+    use crate::dialog::authenticate::Credential;
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    Arc::get_mut(&mut f.dialog.inner).unwrap().credential = Some(Credential {
+        username: "alice".into(),
+        password: "secret".into(),
+        ..Default::default()
+    });
+    let dialog = f.dialog.clone();
+    let mut sending = Box::pin(dialog.reinvite(None, None));
+    assert!(sending.as_mut().now_or_never().is_none());
+    let req = f.next_request(Method::Invite);
+    let value = "Digest realm=\"test\", nonce=\"challenge\", algorithm=MD5";
+    let challenge = Header::WwwAuthenticate(value.into());
+    f.respond(&req, StatusCode::Unauthorized, vec![challenge]);
+    let mut incoming = f.transaction(Method::Invite, 10);
+    incoming.reserve_arrived_invite(&f.dialog.inner.invite_usage);
+    let sent = sending.as_mut().now_or_never();
+    assert!(sent.is_none(), "{sent:?}");
+    f.next_request(Method::Invite);
+
+    let mut dialog = f.dialog.clone();
+    let refused = dialog.handle(&mut incoming).now_or_never();
+    assert!(matches!(refused, Some(Ok(()))));
+    let response = incoming.last_response.as_ref().unwrap();
+    assert_eq!(response.status_code, StatusCode::RequestPending);
+}
+
 #[tokio::test]
 async fn non_invite_requests_and_bye_remain_available_while_invite_pending() {
     let mut f = Fixture::new(TransactionRole::Client).await;
