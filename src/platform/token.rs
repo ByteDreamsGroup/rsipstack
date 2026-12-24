@@ -141,10 +141,7 @@ impl Future for Cancelled<'_> {
         }
         // Register on every node of the chain so a cancel at any level
         // wakes this waiter. Critical sections make the registration
-        // ISR-safe; a cancel racing between the check and the registration
-        // still wakes us because cancel() flips the flag first and drains
-        // the list afterwards — if the list was drained before our push,
-        // the very next poll re-checks `is_cancelled` and completes.
+        // ISR-safe.
         //
         // Registration is idempotent per task: a future polled over and over
         // (select loops re-poll `cancelled()` on every tick) must not grow
@@ -161,6 +158,12 @@ impl Future for Cancelled<'_> {
                 }
             });
             node = n.parent.as_ref().and_then(Weak::upgrade);
+        }
+        // cancel() flips the flag first and drains the list afterwards. If it
+        // drained a list before our push, nobody wakes us any more, but the
+        // flag is set by now.
+        if inner.is_cancelled() {
+            return Poll::Ready(());
         }
         Poll::Pending
     }
