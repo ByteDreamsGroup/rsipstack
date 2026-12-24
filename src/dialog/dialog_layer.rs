@@ -61,6 +61,15 @@ impl DialogLayerInner {
         })
     }
 
+    /// Record, in endpoint order, that the ACK for a 2xx of the dialog arrived.
+    pub(crate) fn record_ack_received(&self, id: &DialogId, cseq: u32) -> bool {
+        let Some(Dialog::Invite(dialog)) = self.get_dialog(id) else {
+            return false;
+        };
+        dialog.inner.record_initial_ack_received(cseq);
+        true
+    }
+
     pub(crate) fn admit_invite_request(
         &self,
         id: &DialogId,
