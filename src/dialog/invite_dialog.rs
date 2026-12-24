@@ -941,6 +941,10 @@ impl InviteDialog {
     // ── Incoming request handling ─────────────────────────────────────────
 
     /// Handle an incoming transaction routed to this dialog.
+    ///
+    /// A request that arrives behind the ACK for the 2xx waits until the
+    /// `handle()` of the initial INVITE has taken that ACK, so the application
+    /// must drive the two concurrently.
     pub async fn handle(&mut self, tx: &mut Transaction) -> Result<()> {
         trace!(
             id = %self.id(),
@@ -973,6 +977,7 @@ impl InviteDialog {
             self.inner.reserve_invite(tx)?;
             return self.handle_invite(tx).await;
         }
+        self.inner.wait_received_initial_ack().await;
 
         let cseq = tx.original.cseq_header()?.seq()?;
         // ACK and CANCEL reuse their INVITE's CSeq and are matched by the
@@ -1265,6 +1270,9 @@ impl InviteDialog {
     }
 
     async fn handle_invite(&mut self, tx: &mut Transaction) -> Result<()> {
+        let served = CancellationToken::new();
+        *self.inner.initial_invite_served.lock() = Some(served.clone());
+        let served = served.drop_guard();
         *tx.initial_dialog.lock() = Some(Arc::downgrade(&self.inner));
         let handle_loop = async {
             if matches!(tx.original.method, Method::Invite)
@@ -1304,6 +1312,8 @@ impl InviteDialog {
                     SipMessage::Response(_) => {}
                 }
             }
+            // The BYE of a session that ends without an ACK can take 64*T1.
+            drop(served);
             let answered_2xx = self.inner.waiting_ack();
             self.inner.end_session_without_ack(tx, answered_2xx).await;
             Ok::<(), crate::Error>(())

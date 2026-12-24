@@ -410,6 +410,7 @@ impl EndpointInner {
                 TransactionKey::from_response(resp, super::key::TransactionRole::Client)?
             }
         };
+        let mut ack_route = None;
         match &msg {
             SipMessage::Request(req) => {
                 if key.is_legacy() && req.method != crate::sip::Method::Ack {
@@ -423,13 +424,13 @@ impl EndpointInner {
                     let accepted = DialogId::try_from((req, super::key::TransactionRole::Server))
                         .ok()
                         .and_then(|id| {
-                            req.cseq_header()
-                                .and_then(|c| c.seq())
-                                .ok()
-                                .and_then(|seq| self.waiting_ack_cseq.get(&(id, seq)))
+                            let route = (id, req.cseq_header().and_then(|c| c.seq()).ok()?);
+                            let accepted = self.waiting_ack_cseq.get(&route)?;
+                            Some((route, accepted))
                         });
-                    if let Some(accepted) = accepted {
+                    if let Some((route, accepted)) = accepted {
                         key = accepted;
+                        ack_route = Some(route);
                     } else if key.is_legacy() {
                         let candidate = self.legacy_ack_tags.with(|m| {
                             key.candidates(m).find_map(|(candidate, tag)| {
@@ -600,6 +601,15 @@ impl EndpointInner {
             if let (Some(time), Some(receipts)) = (received_at, self.receipt_times.get(&key)) {
                 receipts.record(&msg, time);
             }
+            // Another task takes the ACK from this queue. Record it here while
+            // requests are still in Endpoint order.
+            if let Some((id, cseq)) = &ack_route {
+                for layer in self.live_dialog_layers() {
+                    if layer.record_ack_received(id, *cseq) {
+                        break;
+                    }
+                }
+            }
             tu.send(TransactionEvent::Received(msg, Some(connection)))
                 .map_err(|e| Error::TransactionError(e.to_string(), key))?;
             return Ok(());
@@ -633,13 +643,7 @@ impl EndpointInner {
         if let Ok(id) = DialogId::try_from(&tx) {
             if !id.local_tag.is_empty() {
                 if let Ok(cseq) = tx.original.cseq_header().and_then(|header| header.seq()) {
-                    let layers: Vec<_> = self
-                        .dialog_layers
-                        .lock()
-                        .iter()
-                        .filter_map(Weak::upgrade)
-                        .collect();
-                    for layer in layers {
+                    for layer in self.live_dialog_layers() {
                         if layer.admit_invite_request(&id, cseq, &mut tx) {
                             break;
                         }
@@ -649,6 +653,14 @@ impl EndpointInner {
         }
         self.incoming_sender.send(tx).ok();
         Ok(())
+    }
+
+    fn live_dialog_layers(&self) -> Vec<Arc<DialogLayerInner>> {
+        self.dialog_layers
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
     }
 
     fn match_legacy_request(&self, incoming: &TransactionKey) -> Option<TransactionKey> {

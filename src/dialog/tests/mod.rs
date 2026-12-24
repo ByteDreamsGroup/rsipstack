@@ -23,6 +23,7 @@ mod test_refer_notify;
 mod test_registration_keep_alive;
 mod test_reject;
 mod test_remote_cseq;
+mod test_request_after_ack;
 mod test_server_dialog;
 mod test_session_id;
 mod test_snapshot_restore;

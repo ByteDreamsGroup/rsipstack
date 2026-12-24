@@ -414,6 +414,11 @@ pub struct DialogInner {
     pub(super) cancel_headers: Mutex<Option<Vec<Header>>>,
     pub(super) initial_ack: Mutex<Option<Arc<InviteAck>>>,
     pub(super) reinvite_ack: Mutex<Option<Arc<InviteAck>>>,
+    /// The endpoint has queued the ACK for this UAS dialog's 2xx to the
+    /// initial INVITE's transaction, whose task confirms the dialog with it.
+    initial_ack_received: AtomicBool,
+    /// Set by that task. Cancelled once it takes no ACK any more.
+    pub(super) initial_invite_served: Mutex<Option<CancellationToken>>,
 }
 
 pub type DialogStateReceiver = UnboundedReceiver<DialogState>;
@@ -613,6 +618,8 @@ impl DialogInner {
             cancel_headers: Mutex::new(None),
             initial_ack: Mutex::new(None),
             reinvite_ack: Mutex::new(None),
+            initial_ack_received: AtomicBool::new(false),
+            initial_invite_served: Mutex::new(None),
         })
     }
     /// Extract RFC 7989 Session-ID state from the initial request.
@@ -2098,6 +2105,8 @@ impl DialogInner {
             cancel_headers: Mutex::new(None),
             initial_ack: Mutex::new(None),
             reinvite_ack: Mutex::new(None),
+            initial_ack_received: AtomicBool::new(false),
+            initial_invite_served: Mutex::new(None),
         }))
     }
     fn build_restored_initial_request(
@@ -2244,6 +2253,33 @@ impl DialogInner {
         };
         self.transition_locked(&mut state, next);
         Ok(())
+    }
+
+    /// Called in endpoint order, before any later request is dispatched. An
+    /// ACK with another CSeq than the initial INVITE's is for a re-INVITE.
+    pub(super) fn record_initial_ack_received(&self, cseq: u32) {
+        let initial = self
+            .initial_request
+            .lock()
+            .cseq_header()
+            .and_then(|header| header.seq())
+            .ok();
+        if initial == Some(cseq) {
+            self.initial_ack_received.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The peer may send a request right behind the ACK for the 2xx, and the
+    /// application may poll that request's task before the initial INVITE's.
+    /// Wait until the ACK has confirmed the dialog, so the request meets the
+    /// state that the peer's messages reached in the order they arrived.
+    pub(super) async fn wait_received_initial_ack(&self) {
+        let served = self.initial_invite_served.lock().clone();
+        if let Some(served) = served {
+            if self.waiting_ack() && self.initial_ack_received.load(Ordering::SeqCst) {
+                served.cancelled().await;
+            }
+        }
     }
 
     /// Only the initial INVITE transaction can supply this ACK. Publish the
