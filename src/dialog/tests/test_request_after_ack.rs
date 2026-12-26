@@ -12,7 +12,7 @@ use crate::dialog::{
 use crate::sip::{Header, HeadersExt, Method, Request, Response, SipMessage, StatusCode};
 use crate::transaction::{
     endpoint::{EndpointInnerRef, EndpointOption},
-    transaction::{Transaction, TransactionEvent},
+    transaction::Transaction,
     TransactionReceiver, TransactionTimer,
 };
 use crate::transport::{channel::ChannelConnection, SipAddr, SipConnection, TransportEvent};
@@ -28,7 +28,7 @@ pub(super) struct Uas {
     pub(super) layer: DialogLayer,
     incoming: TransactionReceiver,
     pub(super) conn: SipConnection,
-    wire: UnboundedReceiver<TransportEvent>,
+    pub(super) wire: UnboundedReceiver<TransportEvent>,
 }
 
 impl Uas {
@@ -186,22 +186,38 @@ async fn request_behind_the_ack_meets_the_confirmed_dialog() {
     }
 }
 
-/// The application may drop the initial INVITE's handler, such as when the
-/// connection closes. No task takes the ACK then, and nothing may wait for it.
+/// The endpoint confirms the dialog even if no handler takes the ACK.
 #[tokio::test]
-async fn request_behind_the_ack_does_not_outwait_a_dropped_handler() {
-    let mut uas = Uas::new().await;
-    let (dialog, mut first, _states) = uas.invite().await;
-    let mut handler = dialog.clone();
-    let mut answering = Box::pin(handler.handle(&mut first));
-    assert!(answering.as_mut().now_or_never().is_none());
-    dialog.accept(None, Some(b"answer".to_vec())).unwrap();
-    assert!(answering.as_mut().now_or_never().is_none());
-    let (mut later, mut second) = uas.ack_and_request(Method::Invite).await;
-    let mut serving = Box::pin(later.handle(&mut second));
-    assert!(serving.as_mut().now_or_never().is_none());
-    drop(answering);
-    uas.assert_refused(serving, 2);
+async fn request_behind_the_ack_without_an_invite_handler() {
+    for dropped in [true, false] {
+        let mut uas = Uas::new().await;
+        let (dialog, mut first, mut states) = uas.invite().await;
+        dialog.accept(None, Some(b"answer".to_vec())).unwrap();
+        let mut handler = dialog.clone();
+        let answering = if dropped {
+            let mut answering = Box::pin(handler.handle(&mut first));
+            assert!(answering.as_mut().now_or_never().is_none());
+            Some(answering)
+        } else {
+            assert!(first.receive().now_or_never().is_none());
+            None
+        };
+        let (mut later, mut second) = uas.ack_and_request(Method::Invite).await;
+        assert!(dialog.state().is_confirmed());
+        drop(answering);
+        let mut serving = Box::pin(later.handle(&mut second));
+        assert!(serving.as_mut().now_or_never().is_none());
+        let events = drain(&mut states);
+        let [.., DialogState::Confirmed(..), DialogState::Updated(_, request, handle)] =
+            events.as_slice()
+        else {
+            panic!("expected the re-INVITE behind the ACK: {events:?}");
+        };
+        assert_eq!(request.cseq_header().unwrap().seq().unwrap(), 2);
+        handle.reply(StatusCode::OK).await.unwrap();
+        let _ = serving.as_mut().now_or_never();
+        assert_eq!(uas.next_final().unwrap().status_code, StatusCode::OK);
+    }
 }
 
 /// Timer L fires just before the ACK arrives. The handler then sends BYE and
@@ -210,31 +226,16 @@ async fn request_behind_the_ack_does_not_outwait_a_dropped_handler() {
 async fn request_behind_an_ack_after_timer_l_does_not_wait_for_the_bye() {
     let mut uas = Uas::new().await;
     let (dialog, mut first, _states) = uas.invite().await;
-    let events = first.tu_sender.clone();
-    let timer_l = TransactionEvent::Timer(TransactionTimer::TimerL(first.key.clone()));
+    let timer_l = TransactionTimer::TimerL(first.key.clone());
     let mut handler = dialog.clone();
     let mut answering = Box::pin(handler.handle(&mut first));
     assert!(answering.as_mut().now_or_never().is_none());
     dialog.accept(None, Some(b"answer".to_vec())).unwrap();
     assert!(answering.as_mut().now_or_never().is_none());
-    events.send(timer_l).unwrap();
+    uas.expire(timer_l);
     let (mut later, mut second) = uas.ack_and_request(Method::Invite).await;
-    let mut serving = Box::pin(later.handle(&mut second));
-    assert!(serving.as_mut().now_or_never().is_none());
     assert!(answering.as_mut().now_or_never().is_none());
     assert!(dialog.state().is_terminated());
-    uas.assert_refused(serving, 2);
-}
-
-/// An application that receives on the INVITE's transaction itself runs no
-/// handler that could take the ACK.
-#[tokio::test]
-async fn request_behind_the_ack_does_not_wait_without_a_handler() {
-    let mut uas = Uas::new().await;
-    let (dialog, mut first, _states) = uas.invite().await;
-    dialog.accept(None, Some(b"answer".to_vec())).unwrap();
-    assert!(first.receive().now_or_never().is_none());
-    let (mut later, mut second) = uas.ack_and_request(Method::Invite).await;
     uas.assert_refused(later.handle(&mut second), 2);
 }
 

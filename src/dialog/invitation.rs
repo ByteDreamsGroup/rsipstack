@@ -230,8 +230,17 @@ impl Drop for DialogGuardForUnconfirmed {
             return;
         }
 
-        match client_dialog.state() {
-            DialogState::Terminated(_, _) => {}
+        let state = {
+            let state = client_dialog.inner.state.lock();
+            if state.can_cancel() {
+                client_dialog
+                    .inner
+                    .cancel_requested
+                    .store(true, core::sync::atomic::Ordering::SeqCst);
+            }
+            state.clone()
+        };
+        match state {
             state @ (DialogState::Calling(_)
             | DialogState::Trying(_)
             | DialogState::Early(_, _)) => {
@@ -304,50 +313,36 @@ impl Drop for DialogGuardForUnconfirmed {
                     bye_if_2xx(&client_dialog, final_response).await;
                 });
             }
-            // Reaching `Confirmed` here with `self.dialog.is_some()` means
-            // `do_invite` / `do_invite_async` was dropped/aborted AFTER
-            // `establish_from_2xx` confirmed and registered the dialog, BEFORE
-            // `process_invite` returned ownership to the caller (e.g. while
-            // awaiting `send_ack()`). Normal completion clears `self.dialog`
-            // first and returns at the top of `drop()`.
-            //
-            // Remove the confirmed registry entry, finish the initial ACK if
-            // not sent yet (avoiding a duplicate ACK), let `drop(tx)` hand the
-            // cached ACK to `EndpointInner::finished_invite_acks` for any
-            // retransmitted 2xx, and send BYE.
-            DialogState::Confirmed(confirmed_id, _) => {
-                self.dialog_layer_inner.dialogs.remove(&confirmed_id);
-                let invite_tx = self.invite_tx.take();
-                debug!(
-                    %confirmed_id,
-                    "confirmed invite dropped before completion; finishing ACK + BYE"
-                );
+            // The endpoint can have read the final response while this
+            // task was still waiting to run, or while it was sending ACK.
+            DialogState::Confirmed(id, _) | DialogState::Terminated(id, _) => {
+                self.dialog_layer_inner.dialogs.remove(&id);
+                let Some(mut tx) = self.invite_tx.take() else {
+                    return;
+                };
                 crate::platform::spawn_detached(async move {
-                    if let Some(mut tx) = invite_tx {
-                        if tx.state == TransactionState::Accepted
-                            && !tx.last_ack_sent()
-                            && !tx.defer_success_ack
-                        {
+                    let response = if matches!(
+                        tx.state,
+                        TransactionState::Accepted | TransactionState::Completed
+                    ) {
+                        if !tx.last_ack_sent() && !tx.defer_success_ack {
                             let conn = tx.last_response_connection();
                             if let Err(e) = tx.send_ack(conn).await {
-                                warn!(
-                                    id = %confirmed_id,
-                                    error = %e,
-                                    "dropped confirmed invite ACK failed"
-                                );
+                                warn!(%id, error = %e, "dropped invite ACK failed");
                             }
                         }
-                        if tx.last_ack_sent() {
-                            client_dialog.inner.finish_initial_ack();
+                        tx.last_response.clone()
+                    } else {
+                        let window = tx.endpoint_inner.option.t1x64;
+                        wait_response(&mut tx, window, true, None).await
+                    };
+                    drop(tx);
+                    if client_dialog.inner.finish_invite_ack() {
+                        if let Err(e) = client_dialog.hangup().await {
+                            warn!(%id, error = %e, "dropped invite BYE failed");
                         }
-                        drop(tx);
-                    }
-                    if let Err(e) = client_dialog.hangup().await {
-                        warn!(
-                            id = %confirmed_id,
-                            error = %e,
-                            "dropped confirmed invite BYE failed"
-                        );
+                    } else {
+                        bye_if_2xx(&client_dialog, response).await;
                     }
                 });
             }
@@ -779,15 +774,7 @@ impl DialogLayer {
             .as_mut()
             .expect("transcation should be avaible");
 
-        let r = dialog
-            .process_invite_with_registration(tx, |new_id| {
-                self.inner.dialogs.with_mut(|dialogs| {
-                    dialogs.remove(&id);
-                    dialogs.insert(new_id.clone(), Dialog::Invite(dialog.clone()));
-                });
-            })
-            .boxed()
-            .await;
+        let r = dialog.process_invite(tx).boxed().await;
         guard.dialog = None;
         if !dialog.inner.is_confirmed() {
             self.inner.dialogs.remove(&id);
@@ -907,15 +894,7 @@ impl DialogLayer {
                 .invite_tx
                 .as_mut()
                 .expect("transaction should be available");
-            let r = dialog_clone
-                .process_invite_with_registration(invite_tx, |new_id| {
-                    inner.dialogs.with_mut(|dialogs| {
-                        dialogs.remove(&id0);
-                        dialogs.insert(new_id.clone(), Dialog::Invite(dialog_clone.clone()));
-                    });
-                })
-                .boxed()
-                .await;
+            let r = dialog_clone.process_invite(invite_tx).boxed().await;
             guard.dialog = None;
             let tx = guard
                 .invite_tx
@@ -993,7 +972,7 @@ impl DialogLayer {
             .and_then(|c| c.typed().ok().map(|ct| ct.uri))
             .or(Some(opt.contact));
 
-        let dlg_inner = DialogInner::new(
+        let mut dlg_inner = DialogInner::new(
             TransactionRole::Client,
             id.clone(),
             request.clone(),
@@ -1008,6 +987,7 @@ impl DialogLayer {
             let uri = destination.clone().into();
             *dlg_inner.remote_uri.lock() = uri;
         }
+        dlg_inner.layer = Arc::downgrade(&self.inner);
         *dlg_inner.invite_destination.lock() = tx.destination.clone();
         let dialog = InviteDialog::from_inner(Arc::new(dlg_inner));
         dialog.inner.lifecycle.lock().sender = self.inner.lifecycle_sender.lock().clone();

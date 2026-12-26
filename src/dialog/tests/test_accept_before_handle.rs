@@ -483,8 +483,8 @@ impl crate::platform::net::UdpSocket for FailingInviteOk {
 #[derive(Clone, Copy, Debug)]
 enum Cancel {
     Never,
-    /// Before the application accepts: the 200 is queued behind it.
-    BeforeAccept,
+    /// After the application accepts, before the task sends the 200.
+    BeforeHandle,
     /// Once the first send of the 200 has failed.
     AfterFailure,
 }
@@ -536,13 +536,15 @@ async fn accept_with_failing_200(
         panic!("expected 180");
     };
     tx.respond(ringing).await?;
-    if matches!(cancel, Cancel::BeforeAccept) {
+    dialog.accept(None, None)?;
+    if matches!(cancel, Cancel::BeforeHandle) {
+        let ok = tx.tu_receiver.try_recv().unwrap();
         let cancel = request(Method::Cancel, "invite", "");
         peer.send_to(cancel.as_bytes(), uas).await?;
         let queued = tokio::time::timeout(Duration::from_secs(1), tx.tu_receiver.recv()).await;
+        tx.tu_sender.send(ok)?;
         tx.tu_sender.send(queued.unwrap().unwrap())?;
     }
-    dialog.accept(None, None)?;
     let mut handler = dialog.clone();
     let mut handling = tokio::spawn(async move { handler.handle(&mut tx).await });
     if matches!(cancel, Cancel::AfterFailure) {
@@ -613,7 +615,7 @@ async fn failed_200_is_sent_again_and_confirms() -> crate::Result<()> {
     for (failures, cancel, cancel_answers) in [
         (1, Cancel::Never, &[][..]),
         (2, Cancel::Never, &[][..]),
-        (1, Cancel::BeforeAccept, &["200 1 CANCEL"][..]),
+        (1, Cancel::BeforeHandle, &["200 1 CANCEL"][..]),
         (1, Cancel::AfterFailure, &["200 1 CANCEL"][..]),
     ] {
         let (wire, states, answers) = accept_with_failing_200(failures, cancel).await?;
@@ -645,7 +647,7 @@ async fn failed_200_is_sent_again_and_confirms() -> crate::Result<()> {
 async fn unsendable_200_ends_the_dialog() -> crate::Result<()> {
     for (cancel, cancel_answers) in [
         (Cancel::Never, &[][..]),
-        (Cancel::BeforeAccept, &["200 1 CANCEL"][..]),
+        (Cancel::BeforeHandle, &["200 1 CANCEL"][..]),
         (Cancel::AfterFailure, &["200 1 CANCEL"][..]),
     ] {
         let (wire, states, answers) = accept_with_failing_200(usize::MAX, cancel).await?;

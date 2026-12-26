@@ -718,9 +718,10 @@ async fn bye_that_is_not_sent_stops_no_invite() {
     let mut f = Fixture::new(TransactionRole::Client).await;
     let ack = InviteAck::new();
     ack.done.cancel();
-    f.dialog.inner.initial_ack.lock().replace(ack);
+    f.dialog.inner.invite_ack.lock().replace(ack);
     let interrupted = f.dialog.bye().now_or_never();
     assert!(matches!(interrupted, Some(Err(_))), "{interrupted:?}");
+    f.dialog.inner.invite_ack.lock().take();
     f.assert_local_can_start();
 
     let transport = &f.dialog.inner.endpoint_inner.transport_layer;

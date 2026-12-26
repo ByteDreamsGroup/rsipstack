@@ -1,17 +1,22 @@
 use super::{
+    invite_usage::InviteReservation,
     key::TransactionKey,
     make_via_branch,
     timer::Timer,
     transaction::{Transaction, TransactionEvent, TransactionEventSender},
     CallIdFormat, SipConnection, TransactionReceiver, TransactionSender, TransactionTimer,
 };
-use crate::dialog::dialog_layer::DialogLayerInner;
+use crate::dialog::{
+    dialog::{DialogInner, DialogState, TerminatedReason},
+    dialog_layer::DialogLayerInner,
+    invite_dialog::InviteDialog,
+};
 use crate::platform::mpsc::{error, unbounded_channel};
 use crate::platform::sync::Mutex;
 use crate::platform::sync::RwMap;
 use crate::platform::CancellationToken;
 use crate::prelude::*;
-use crate::sip::{prelude::HeadersExt, SipMessage};
+use crate::sip::{prelude::HeadersExt, Method, SipMessage, StatusCode, StatusCodeKind};
 use crate::{
     dialog::DialogId,
     transport::{transport_layer::DomainResolver, SipAddr, TransportEvent, TransportLayer},
@@ -87,6 +92,16 @@ pub struct EndpointStats {
     pub waiting_ack: usize,
 }
 
+/// An INVITE whose outcome is open: its final response, or for a caller's INVITE the ACK.
+pub(crate) struct PendingInvite {
+    pub(crate) dialog: Weak<DialogInner>,
+    pub(crate) cseq: u32,
+    /// A provisional response was read. Timer B has no effect any more (RFC 3261 §17.1.1.2).
+    pub(crate) proceeding: bool,
+    /// Refuses another INVITE in this dialog. It ends with the entry.
+    pub(crate) claim: Option<InviteReservation>,
+}
+
 /// SIP Endpoint Core Implementation
 ///
 /// `EndpointInner` is the core implementation of a SIP endpoint that manages
@@ -127,8 +142,7 @@ pub struct EndpointInner {
     pub finished_transactions: RwMap<TransactionKey, Option<SipMessage>>,
     pub(crate) finished_invite_acks: RwMap<TransactionKey, super::ack_cache::AckCache>,
     pub transactions: RwMap<TransactionKey, TransactionEventSender>,
-    pub(crate) record_receipt_times: core::sync::atomic::AtomicBool,
-    pub(crate) receipt_times: RwMap<TransactionKey, Arc<super::receipt::ReceiptTimes>>,
+    pub(crate) pending_invites: RwMap<TransactionKey, PendingInvite>,
     pub(crate) legacy_ack_tags: RwMap<TransactionKey, Option<String>>,
     pub waiting_ack: RwMap<DialogId, TransactionKey>,
     /// Server INVITE transactions waiting for the ACK of their 2xx, by dialog
@@ -253,8 +267,7 @@ impl EndpointInner {
             timers: Timer::new(),
             transport_layer,
             transactions: RwMap::<TransactionKey, TransactionEventSender>::new(),
-            record_receipt_times: core::sync::atomic::AtomicBool::new(false),
-            receipt_times: RwMap::new(),
+            pending_invites: RwMap::new(),
             legacy_ack_tags: RwMap::new(),
             finished_transactions: RwMap::<TransactionKey, Option<SipMessage>>::new(),
             finished_invite_acks: RwMap::new(),
@@ -341,6 +354,72 @@ impl EndpointInner {
         Ok(())
     }
 
+    fn receive_for_invite(&self, key: &TransactionKey, msg: &SipMessage, source: Option<&SipAddr>) {
+        let Some((inner, cseq)) = self.pending_invites.with(|invites| {
+            let invite = invites.get(key)?;
+            Some((invite.dialog.upgrade()?, invite.cseq))
+        }) else {
+            return;
+        };
+        let dialog = InviteDialog::from_inner(inner);
+        match msg {
+            SipMessage::Request(req) if req.method == Method::Cancel => {
+                dialog.inner.terminate_from_remote_cancel(
+                    dialog.id(),
+                    req.clone(),
+                    source.cloned(),
+                );
+            }
+            SipMessage::Request(req) if req.method == Method::Ack => {
+                if req.cseq_header().and_then(|h| h.seq()).ok() == Some(cseq)
+                    && dialog.inner.confirm_initial_ack(req.clone())
+                {
+                    self.pending_invites.remove(key);
+                }
+            }
+            SipMessage::Response(resp) => {
+                let id = dialog.id();
+                if resp.call_id_header().map(|h| h.value()).ok() != Some(id.call_id.as_str())
+                    || !resp
+                        .from_header()
+                        .and_then(|h| h.tag())
+                        .ok()
+                        .flatten()
+                        .is_some_and(|tag| tag.value() == id.local_tag)
+                    || resp.cseq_header().and_then(|h| h.seq()).ok() != Some(cseq)
+                {
+                    return;
+                }
+                if resp.status_code.kind() == StatusCodeKind::Provisional {
+                    self.pending_invites.with_mut(|invites| {
+                        if let Some(invite) = invites.get_mut(key) {
+                            invite.proceeding = true;
+                        }
+                    });
+                } else if matches!(
+                    resp.status_code,
+                    StatusCode::Unauthorized | StatusCode::ProxyAuthenticationRequired
+                ) && dialog.inner.credential.is_some()
+                    && !dialog
+                        .inner
+                        .cancel_requested
+                        .load(core::sync::atomic::Ordering::SeqCst)
+                {
+                    dialog.inner.observe_peer_session_uuid(
+                        resp.session_id_header().and_then(|s| s.local_uuid()),
+                    );
+                    return;
+                } else if self.pending_invites.remove(key).is_none() {
+                    return;
+                }
+                if let Err(e) = dialog.receive_invite_response(resp) {
+                    warn!(%key, error = %e, "invalid INVITE response");
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub async fn process_timer(&self) {
         loop {
             for t in self.timers.wait_for_ready().await.into_iter() {
@@ -356,6 +435,28 @@ impl EndpointInner {
                 }
 
                 if let Some(tu) = self.transactions.get(t.key()) {
+                    let pending = self.pending_invites.with_mut(|invites| match &t {
+                        TransactionTimer::TimerB(key) if invites.get(key)?.proceeding => None,
+                        TransactionTimer::TimerB(key)
+                        | TransactionTimer::TimerC(key)
+                        | TransactionTimer::TimerL(key) => invites.remove(key),
+                        _ => None,
+                    });
+                    if let Some(invite) = pending {
+                        drop(invite.claim);
+                        if let Some(dialog) = invite.dialog.upgrade() {
+                            let mut state = dialog.state.lock();
+                            let reason = if matches!(t, TransactionTimer::TimerL(_)) {
+                                state.waiting_ack().then_some(TerminatedReason::Timeout)
+                            } else {
+                                Some(TerminatedReason::UasOther(StatusCode::RequestTimeout))
+                            };
+                            if let Some(reason) = reason {
+                                let end = DialogState::Terminated(state.id().clone(), reason);
+                                dialog.transition_locked(&mut state, end);
+                            }
+                        }
+                    }
                     match tu.send(TransactionEvent::Timer(t)) {
                         Ok(_) => {}
                         Err(error::SendError(t)) => {
@@ -398,10 +499,6 @@ impl EndpointInner {
         connection: SipConnection,
         from: &SipAddr,
     ) -> Result<()> {
-        let received_at = self
-            .record_receipt_times
-            .load(core::sync::atomic::Ordering::Relaxed)
-            .then(crate::dialog::lifecycle::LifecycleTime::now);
         let mut key = match &msg {
             SipMessage::Request(req) => {
                 TransactionKey::from_request(req, super::key::TransactionRole::Server)?
@@ -410,7 +507,6 @@ impl EndpointInner {
                 TransactionKey::from_response(resp, super::key::TransactionRole::Client)?
             }
         };
-        let mut ack_route = None;
         match &msg {
             SipMessage::Request(req) => {
                 if key.is_legacy() && req.method != crate::sip::Method::Ack {
@@ -425,12 +521,10 @@ impl EndpointInner {
                         .ok()
                         .and_then(|id| {
                             let route = (id, req.cseq_header().and_then(|c| c.seq()).ok()?);
-                            let accepted = self.waiting_ack_cseq.get(&route)?;
-                            Some((route, accepted))
+                            self.waiting_ack_cseq.get(&route)
                         });
-                    if let Some((route, accepted)) = accepted {
+                    if let Some(accepted) = accepted {
                         key = accepted;
-                        ack_route = Some(route);
                     } else if key.is_legacy() {
                         let candidate = self.legacy_ack_tags.with(|m| {
                             key.candidates(m).find_map(|(candidate, tag)| {
@@ -611,18 +705,9 @@ impl EndpointInner {
         };
 
         if let Some(tu) = self.transactions.get(&key) {
-            if let (Some(time), Some(receipts)) = (received_at, self.receipt_times.get(&key)) {
-                receipts.record(&msg, time);
-            }
-            // Another task takes the ACK from this queue. Record it here while
-            // requests are still in Endpoint order.
-            if let Some((id, cseq)) = &ack_route {
-                for layer in self.live_dialog_layers() {
-                    if layer.record_ack_received(id, *cseq) {
-                        break;
-                    }
-                }
-            }
+            // The dialog takes the message here, while messages are still
+            // in Endpoint order. Another task takes it from the queue.
+            self.receive_for_invite(&key, &msg, connection.get_remote_addr());
             tu.send(TransactionEvent::Received(msg, Some(connection)))
                 .map_err(|e| Error::TransactionError(e.to_string(), key))?;
             return Ok(());
@@ -650,7 +735,6 @@ impl EndpointInner {
 
         let mut tx =
             Transaction::new_server(key.clone(), request.clone(), self.clone(), Some(connection));
-        tx.original_received_at = received_at;
 
         // Match ACK and CANCEL above; neither advances the dialog sequence.
         // Record admission here while requests are still in Endpoint order.
@@ -789,7 +873,7 @@ impl EndpointInner {
     pub fn detach_transaction(&self, key: &TransactionKey, last_message: Option<SipMessage>) {
         trace!(%key, "detach transaction");
         self.transactions.remove(key);
-        self.receipt_times.remove(key);
+        self.pending_invites.remove(key);
 
         if last_message.is_none() {
             self.legacy_ack_tags.remove(key);

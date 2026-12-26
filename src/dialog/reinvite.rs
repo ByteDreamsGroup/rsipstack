@@ -43,8 +43,7 @@
 //! # Ok(()) }
 //! ```
 use super::dialog::{
-    DialogInner, DialogState, InviteAck, TransactionCommand, TransactionCommandReceiver,
-    TransactionHandle,
+    DialogInner, DialogState, TransactionCommand, TransactionCommandReceiver, TransactionHandle,
 };
 use super::invite_dialog::InviteDialog;
 use super::DialogId;
@@ -198,10 +197,20 @@ impl HandleControl {
         self.acknowledged.cancel();
     }
 }
-pub(super) struct AckGuard(pub(super) Arc<InviteAck>);
-impl Drop for AckGuard {
+/// The endpoint can install the gate while the INVITE task is suspended.
+pub(super) struct AckGuard<'a>(pub(super) Option<&'a DialogInner>);
+impl AckGuard<'_> {
+    pub(super) fn finish(mut self) -> bool {
+        self.0.take().is_some_and(DialogInner::finish_invite_ack)
+    }
+}
+impl Drop for AckGuard<'_> {
     fn drop(&mut self) {
-        self.0.done.cancel();
+        if let Some(dialog) = self.0 {
+            if let Some(ack) = dialog.invite_ack.lock().as_ref() {
+                ack.done.cancel();
+            }
+        }
     }
 }
 

@@ -16,6 +16,7 @@ mod test_in_dialog_via;
 mod test_info_during_waitack;
 mod test_invite_arrival_order;
 mod test_invite_auth_challenge;
+mod test_invite_order;
 mod test_invite_overlap;
 mod test_prack;
 mod test_proxy_headers;

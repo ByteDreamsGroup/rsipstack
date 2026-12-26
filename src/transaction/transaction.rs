@@ -196,9 +196,6 @@ pub struct Transaction {
     pub timer_g: Option<u64>, // server invite only (non-2xx final response retransmits per RFC 6026 §7.1)
     pub timer_l: Option<u64>, // server invite only (Accepted-state 64*T1 per RFC 6026 §7.1)
     pub timer_m: Option<u64>, // client invite only (Accepted-state 64*T1 per RFC 6026 §7.2)
-    pub(crate) original_received_at: Option<crate::dialog::lifecycle::LifecycleTime>,
-    receipt_times: Option<Arc<super::receipt::ReceiptTimes>>,
-    last_received_at: Option<crate::dialog::lifecycle::LifecycleTime>,
     pub(crate) initial_dialog: Mutex<Option<alloc::sync::Weak<crate::dialog::dialog::DialogInner>>>,
     pub(crate) remote_cseq_admission: Option<(
         alloc::sync::Weak<crate::dialog::dialog::DialogInner>,
@@ -210,7 +207,7 @@ pub struct Transaction {
     retransmission: bool,
     request_written: bool,
     is_cleaned_up: bool,
-    invite_reservation: Mutex<Option<InviteReservation>>,
+    pub(crate) invite_reservation: Mutex<Option<InviteReservation>>,
 }
 
 impl Transaction {
@@ -254,9 +251,6 @@ impl Transaction {
             timer_d: None,
             timer_k: None,
             timer_g: None,
-            original_received_at: None,
-            receipt_times: None,
-            last_received_at: None,
             initial_dialog: Mutex::new(None),
             remote_cseq_admission: None,
             overlaps_invite: false,
@@ -272,19 +266,6 @@ impl Transaction {
         tx.endpoint_inner
             .attach_transaction(&tx.key, tx.tu_sender.clone());
         tx
-    }
-
-    pub(crate) fn track_receipt_times(&mut self, enabled: bool) {
-        if enabled && self.receipt_times.is_none() {
-            let receipts = Arc::new(super::receipt::ReceiptTimes::default());
-            self.endpoint_inner
-                .receipt_times
-                .insert(self.key.clone(), receipts.clone());
-            self.receipt_times = Some(receipts);
-        } else if !enabled {
-            self.endpoint_inner.receipt_times.remove(&self.key);
-            self.receipt_times = None;
-        }
     }
 
     pub(crate) fn reserve_invite(
@@ -996,7 +977,12 @@ impl Transaction {
     /// dedicated cancellation channel that the transaction itself
     /// observes via `TransactionEvent::Terminate`.
     pub async fn receive(&mut self) -> Option<SipMessage> {
-        self.receive_with_response_observer(|_, _| {}).await
+        while let Some(event) = self.tu_receiver.recv().await {
+            if let Some(result) = self.dispatch_event(event).await {
+                return result;
+            }
+        }
+        None
     }
 
     /// Release dialog send ordering after the first actual transport write,
@@ -1020,45 +1006,17 @@ impl Transaction {
         }
     }
 
-    /// Let the dialog install its state before an automatic ACK can suspend
-    /// reception. The observer is synchronous and only sees accepted responses.
-    pub(crate) async fn receive_with_response_observer(
-        &mut self,
-        mut observer: impl FnMut(&Response, crate::dialog::lifecycle::LifecycleTime) + Send,
-    ) -> Option<SipMessage> {
-        while let Some(event) = self.tu_receiver.recv().await {
-            if let Some(result) = self.dispatch_event_observed(event, &mut observer).await {
-                return result;
-            }
-        }
-        None
-    }
-
     // Receive from the channel in a cancel-safe select, then finish dispatch
     // outside the select so a competing application command cannot drop it.
     pub(crate) async fn dispatch_event(
         &mut self,
         event: TransactionEvent,
     ) -> Option<Option<SipMessage>> {
-        self.dispatch_event_observed(event, &mut |_, _| {}).await
-    }
-
-    async fn dispatch_event_observed(
-        &mut self,
-        event: TransactionEvent,
-        observer: &mut (impl FnMut(&Response, crate::dialog::lifecycle::LifecycleTime) + Send),
-    ) -> Option<Option<SipMessage>> {
         match event {
             TransactionEvent::Received(msg, connection) => {
-                self.last_received_at = self
-                    .receipt_times
-                    .as_ref()
-                    .and_then(|times| times.take(&msg));
                 let message = match msg {
                     SipMessage::Request(req) => self.on_received_request(req, connection).await,
-                    SipMessage::Response(resp) => {
-                        self.on_received_response(resp, connection, observer).await
-                    }
+                    SipMessage::Response(resp) => self.on_received_response(resp, connection).await,
                 };
                 message.map(Some)
             }
@@ -1328,7 +1286,6 @@ impl Transaction {
         &mut self,
         resp: Response,
         connection: Option<SipConnection>,
-        observer: &mut (impl FnMut(&Response, crate::dialog::lifecycle::LifecycleTime) + Send),
     ) -> Option<SipMessage> {
         match self.transaction_type {
             TransactionType::ServerInvite | TransactionType::ServerNonInvite => return None,
@@ -1359,11 +1316,6 @@ impl Transaction {
                 self.transition(TransactionState::Accepted).ok()?;
             }
             self.last_response.replace(resp.clone());
-            observer(
-                &resp,
-                self.last_received_at
-                    .unwrap_or_else(crate::dialog::lifecycle::LifecycleTime::now),
-            );
             return Some(SipMessage::Response(resp));
         }
         let new_state = match resp.status_code.kind() {
@@ -1461,12 +1413,11 @@ impl Transaction {
 
         self.transition(new_state).ok();
 
-        observer(
-            &resp,
-            self.last_received_at
-                .unwrap_or_else(crate::dialog::lifecycle::LifecycleTime::now),
-        );
-        if auto_ack_client_invite {
+        if auto_ack_client_invite && connection.is_none() {
+            // A locally generated timeout or transport failure has no peer
+            // to ACK (RFC 3261 §17.1.1.2). Leave no ACK for a late 2xx.
+            self.transition(TransactionState::Terminated).ok();
+        } else if auto_ack_client_invite {
             self.last_ack_sent = false;
             self.last_response_connection = connection.clone();
             if let Err(e) = self.send_ack(connection).await {

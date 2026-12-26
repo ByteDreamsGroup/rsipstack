@@ -39,17 +39,7 @@ use tracing::{debug, info, trace, warn};
 /// return an error for a UAS.
 #[derive(Clone)]
 pub struct InviteDialog {
-    pub(super) inner: DialogInnerRef,
-}
-
-// Wake local teardown if the INVITE driver is dropped during ACK. It must
-// report an interrupted ACK instead of waiting forever or sending BYE first.
-struct InitialAckGuard(Arc<InviteAck>);
-
-impl Drop for InitialAckGuard {
-    fn drop(&mut self) {
-        self.0.done.cancel();
-    }
+    pub(crate) inner: DialogInnerRef,
 }
 
 impl InviteDialog {
@@ -388,14 +378,6 @@ impl InviteDialog {
         &self,
         tx: &mut Transaction,
     ) -> Result<(DialogId, Option<Response>)> {
-        self.process_invite_with_registration(tx, |_| {}).await
-    }
-
-    pub(super) async fn process_invite_with_registration(
-        &self,
-        tx: &mut Transaction,
-        mut register: impl FnMut(&DialogId) + Send,
-    ) -> Result<(DialogId, Option<Response>)> {
         if self.role() != TransactionRole::Client {
             return Err(crate::Error::DialogError(
                 "process_invite requires a UAC (Client) dialog".to_string(),
@@ -408,188 +390,177 @@ impl InviteDialog {
         self.inner.reserve_invite(tx)?;
         self.inner.transition(DialogState::Calling(self.id()));
         let mut auth = AuthRetry::new();
-        tx.track_receipt_times(self.inner.lifecycle.lock().sender.is_some());
-        tx.send().await?;
-        // Record the flow the INVITE actually went out on, so later
-        // in-dialog requests (BYE / re-INVITE / INFO) reuse it instead of
-        // destination-routing off a possibly unroutable Contact.
-        self.inner.set_server_connection(tx.connection.clone());
-        self.inner.record_invite_destination(tx);
-        let mut dialog_id = self.id();
-        let mut final_response = None;
+        let guard = super::reinvite::AckGuard(Some(&self.inner));
         loop {
-            let ack = InviteAck::new();
-            let _ack_guard = InitialAckGuard(ack.clone());
-            let mut established = Ok(false);
-            let msg = tx
-                .receive_with_response_observer(|resp, received_at| {
-                    let peer_uuid = resp.session_id_header().and_then(|s| s.local_uuid());
-                    self.inner.observe_peer_session_uuid(peer_uuid);
-                    if resp.status_code.kind() == StatusCodeKind::Successful {
-                        self.inner.initial_ack.lock().replace(ack.clone());
-                        established = self.establish_from_2xx(resp, received_at, &mut register);
-                    }
-                })
-                .await;
-            ack.finish();
-            let cancelled = established?;
-            let Some(msg) = msg else { break };
-            if let SipMessage::Response(response) = &msg {
-                if response.status_code.kind() == StatusCodeKind::Provisional {
-                    // Timer A may have resolved the INVITE after the first send.
-                    // A 2xx auto-ACK can replace the transaction's destination.
-                    self.inner.record_invite_destination(tx);
+            // A reliable provisional has to reserve its PRACK's place in
+            // the sending order before the application sees Early.
+            if !self.inner.supports_100rel {
+                let claim = tx.invite_reservation.lock().take();
+                self.inner.endpoint_inner.pending_invites.insert(
+                    tx.key.clone(),
+                    crate::transaction::endpoint::PendingInvite {
+                        dialog: Arc::downgrade(&self.inner),
+                        cseq: tx.original.cseq_header()?.seq()?,
+                        proceeding: false,
+                        claim,
+                    },
+                );
+            }
+            tx.send().await?;
+            self.inner.set_server_connection(tx.connection.clone());
+            self.inner.record_invite_destination(tx);
+            let resp = loop {
+                let Some(msg) = tx.receive().await else {
+                    return Ok((self.id(), None));
+                };
+                let SipMessage::Response(resp) = msg else {
+                    continue;
+                };
+                if resp.status_code.kind() != StatusCodeKind::Provisional {
+                    break resp;
+                }
+                // Timer A may have resolved the INVITE after the first send.
+                self.inner.record_invite_destination(tx);
+                let outgoing = if resp.header_contains_token("Require", "100rel") {
+                    Some(self.inner.outgoing.lock().await)
                 } else {
-                    tx.track_receipt_times(false);
+                    None
+                };
+                if self.inner.supports_100rel {
+                    self.receive_invite_response(&resp)?;
+                }
+                if let Some(outgoing) = outgoing {
+                    match self.inner.prepare_prack_request(&resp) {
+                        Ok(Some(prack)) => self.inner.spawn_prack_request(prack, outgoing).await,
+                        Ok(None) => {}
+                        Err(e) => warn!(id = %self.id(), error = %e, "failed to prepare PRACK"),
+                    }
+                }
+                self.send_deferred_cancel();
+            };
+
+            let challenge = matches!(
+                resp.status_code,
+                StatusCode::ProxyAuthenticationRequired | StatusCode::Unauthorized
+            );
+            if challenge && !self.inner.cancel_requested.load(Ordering::SeqCst) {
+                if let Some(credential) = self
+                    .inner
+                    .credential
+                    .as_ref()
+                    .filter(|_| auth.should_answer(&resp))
+                {
+                    self.inner.endpoint_inner.pending_invites.remove(&tx.key);
+                    *tx = handle_client_authenticate(
+                        self.inner.increment_local_seq(),
+                        tx,
+                        resp,
+                        credential,
+                    )
+                    .await?;
+                    self.inner.reserve_invite(tx)?;
+                    self.inner.update_remote_tag("")?;
+                    *self.inner.initial_request.lock() = tx.original.clone();
+                    continue;
                 }
             }
-            match msg {
-                SipMessage::Request(_) => {}
-                SipMessage::Response(resp) => {
-                    let status = resp.status_code.clone();
-
-                    if status == StatusCode::Trying {
-                        self.inner.transition(DialogState::Trying(self.id()));
-                        self.send_deferred_cancel();
-                        continue;
-                    }
-
-                    if matches!(status.kind(), crate::sip::StatusCodeKind::Provisional) {
-                        // Not held back by a PRACK (RFC 3262); again after
-                        // the transition for a cancel() racing this one.
-                        self.send_deferred_cancel();
-                        if let Some(tag) = resp.to_header()?.tag()? {
-                            let tag_changed = self.id().remote_tag != tag.value();
-                            self.inner.update_remote_tag(tag.value())?;
-                            // RFC 3261 §12.1.2 / RFC 3262 §4: establish (or refresh
-                            // when the To tag changes) the early dialog route set
-                            // from Record-Route so PRACK and early UPDATE traverse
-                            // the proxy chain. Keep an already-learned early route
-                            // set if a later provisional in the same early dialog
-                            // omits Record-Route.
-                            if tag_changed || !resp.record_route_headers().is_empty() {
-                                self.inner.update_route_set_from_response(&resp);
-                            }
-                        }
-                        let prack = if resp.header_contains_token("Require", "100rel") {
-                            let guard = self.inner.outgoing.lock().await;
-                            match self.inner.prepare_prack_request(&resp) {
-                                Ok(Some(prack)) => Some((guard, prack)),
-                                Ok(None) => None,
-                                Err(e) => {
-                                    warn!(
-                                        id = %self.id(),
-                                        error = %e,
-                                        "failed to prepare PRACK for reliable provisional"
-                                    );
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        // The provisional establishes the early dialog before
-                        // PRACK completes. IMS may send UPDATE as soon as it
-                        // receives PRACK, even before we consume its 200 OK.
-                        self.inner.transition(DialogState::Early(self.id(), resp));
-                        self.send_deferred_cancel();
-                        if let Some((guard, prack)) = prack {
-                            self.inner.spawn_prack_request(prack, guard).await;
-                        }
-                        continue;
-                    }
-
-                    // A challenge to a cancelled INVITE is its final response.
-                    if matches!(
-                        status,
-                        StatusCode::ProxyAuthenticationRequired | StatusCode::Unauthorized
-                    ) && !self.inner.cancel_requested.load(Ordering::SeqCst)
-                    {
-                        if !auth.should_answer(&resp) {
-                            final_response = Some(resp.clone());
-                            debug!(id = %self.id(), ?status, "received auth response after auth sent");
-                            self.inner.transition(DialogState::Terminated(
-                                self.id(),
-                                TerminatedReason::ProxyAuthRequired,
-                            ));
-                            break;
-                        }
-                        if let Some(credential) = &self.inner.credential {
-                            *tx = handle_client_authenticate(
-                                self.inner.increment_local_seq(),
-                                tx,
-                                resp,
-                                credential,
-                            )
-                            .await?;
-                            self.inner.reserve_invite(tx)?;
-                            tx.track_receipt_times(self.inner.lifecycle.lock().sender.is_some());
-                            tx.send().await?;
-                            self.inner.set_server_connection(tx.connection.clone());
-                            self.inner.record_invite_destination(tx);
-                            self.inner.update_remote_tag("").ok();
-                            {
-                                let mut req = self.inner.initial_request.lock();
-                                *req = tx.original.clone();
-                            }
-                            continue;
-                        } else {
-                            // No credential to retry with: the challenge is the
-                            // final response (RFC 3261 §22.2, §22.3).
-                            final_response = Some(resp);
-                            debug!(id = %self.id(), ?status, "received auth challenge without credential");
-                            self.inner.transition(DialogState::Terminated(
-                                self.id(),
-                                TerminatedReason::ProxyAuthRequired,
-                            ));
-                            break;
-                        }
-                    }
-                    final_response = Some(resp.clone());
-                    if let Some(tag) = resp.to_header()?.tag()? {
-                        self.inner.update_remote_tag(tag.value())?
-                    }
-
-                    if let Ok(id) = DialogId::try_from((&resp, TransactionRole::Client)) {
-                        dialog_id = id;
-                    }
-                    match resp.status_code {
-                        _ if resp.status_code.kind() == StatusCodeKind::Successful => {
-                            // Already established before the ACK. Never confirm
-                            // again: an incoming BYE may have terminated it.
-                            if cancelled {
-                                self.bye_2xx_of_cancelled(resp);
-                            }
-                        }
-                        _ => {
-                            self.inner.transition(DialogState::Terminated(
-                                self.id(),
-                                TerminatedReason::UasOther(resp.status_code.clone()),
-                            ));
-                        }
-                    }
-                    break;
-                }
+            // Challenges we cannot answer and locally generated failures
+            // need the same decision as a final response from the peer.
+            if self.inner.supports_100rel
+                || challenge
+                || matches!(
+                    resp.status_code,
+                    StatusCode::ServiceUnavailable | StatusCode::RequestTimeout
+                )
+            {
+                self.receive_invite_response(&resp)?;
             }
+            let confirmed = guard.finish();
+            let id =
+                DialogId::try_from((&resp, TransactionRole::Client)).unwrap_or_else(|_| self.id());
+            if resp.status_code.kind() == StatusCodeKind::Successful && !confirmed {
+                if resp.typed_contact_headers()?.is_empty() {
+                    return Err(crate::Error::Error("missing Contact header".into()));
+                }
+                self.bye_2xx_of_cancelled(resp.clone());
+            }
+            return Ok((id, Some(resp)));
         }
-        Ok((dialog_id, final_response))
     }
 
-    fn establish_from_2xx(
-        &self,
-        resp: &Response,
-        received_at: super::lifecycle::LifecycleTime,
-        register: &mut impl FnMut(&DialogId),
-    ) -> Result<bool> {
-        if let Some(tag) = resp.to_header()?.tag()? {
-            self.inner.update_remote_tag(tag.value())?;
+    pub(crate) fn receive_invite_response(&self, resp: &Response) -> Result<()> {
+        let mut state = self.inner.state.lock();
+        if state.is_terminated() || state.is_confirmed() {
+            return Ok(());
         }
-        self.update_remote_target_from_2xx(resp)?;
+        let peer_uuid = resp.session_id_header().and_then(|s| s.local_uuid());
+        self.inner.observe_peer_session_uuid(peer_uuid);
+        if resp.status_code == StatusCode::Trying {
+            if matches!(*state, DialogState::Calling(_)) {
+                self.inner
+                    .transition_locked(&mut state, DialogState::Trying(self.id()));
+            }
+            return Ok(());
+        }
+        if let Some(tag) = resp.to_header()?.tag()? {
+            let changed = self.id().remote_tag != tag.value();
+            self.inner.update_remote_tag(tag.value())?;
+            // Keep the early route set when a later 18x omits Record-Route.
+            if resp.status_code.kind() == StatusCodeKind::Provisional
+                && (changed || !resp.record_route_headers().is_empty())
+            {
+                self.inner.update_route_set_from_response(resp);
+            }
+        }
         let id = self.id();
-        let confirmed = DialogState::Confirmed(id.clone(), resp.clone());
-        Ok(self
-            .inner
-            .confirm_unless_cancelled(confirmed, received_at, || register(&id)))
+        let next = match resp.status_code.kind() {
+            StatusCodeKind::Provisional => DialogState::Early(id, resp.clone()),
+            StatusCodeKind::Successful => {
+                if let Err(e) = self.update_remote_target_from_2xx(resp) {
+                    self.inner.transition_locked(
+                        &mut state,
+                        DialogState::Terminated(
+                            id,
+                            TerminatedReason::UacOther(StatusCode::NotAcceptableHere),
+                        ),
+                    );
+                    return Err(e);
+                }
+                if self.inner.cancel_requested.load(Ordering::SeqCst) {
+                    DialogState::Terminated(id, TerminatedReason::UacCancel)
+                } else {
+                    self.inner.invite_ack.lock().replace(InviteAck::new());
+                    if let Some(layer) = self.inner.layer.upgrade() {
+                        let mut early = id.clone();
+                        early.remote_tag.clear();
+                        layer.dialogs.with_mut(|dialogs| {
+                            if let Some(dialog) = dialogs.remove(&early) {
+                                dialogs.insert(id.clone(), dialog);
+                            }
+                        });
+                    }
+                    self.inner.lifecycle.lock().emit(
+                        id.clone(),
+                        self.role(),
+                        super::lifecycle::LifecycleTime::now(),
+                        super::lifecycle::DialogLifecycleKind::InviteAccepted {
+                            status: resp.status_code.clone(),
+                        },
+                    );
+                    DialogState::Confirmed(id, resp.clone())
+                }
+            }
+            _ if matches!(
+                resp.status_code,
+                StatusCode::Unauthorized | StatusCode::ProxyAuthenticationRequired
+            ) && !self.inner.cancel_requested.load(Ordering::SeqCst) =>
+            {
+                DialogState::Terminated(id, TerminatedReason::ProxyAuthRequired)
+            }
+            _ => DialogState::Terminated(id, TerminatedReason::UasOther(resp.status_code.clone())),
+        };
+        self.inner.transition_locked(&mut state, next);
+        Ok(())
     }
 
     /// Take the route set, Contact and remote target from a 2xx to the INVITE.
@@ -977,7 +948,6 @@ impl InviteDialog {
             self.inner.reserve_invite(tx)?;
             return self.handle_invite(tx).await;
         }
-        self.inner.wait_received_initial_ack().await;
 
         let cseq = tx.original.cseq_header()?.seq()?;
         // ACK and CANCEL reuse their INVITE's CSeq and are matched by the
@@ -1273,9 +1243,6 @@ impl InviteDialog {
     }
 
     async fn handle_invite(&mut self, tx: &mut Transaction) -> Result<()> {
-        let served = CancellationToken::new();
-        *self.inner.initial_invite_served.lock() = Some(served.clone());
-        let served = served.drop_guard();
         *tx.initial_dialog.lock() = Some(Arc::downgrade(&self.inner));
         let handle_loop = async {
             if matches!(tx.original.method, Method::Invite)
@@ -1290,7 +1257,6 @@ impl InviteDialog {
                     SipMessage::Request(req) => match req.method {
                         Method::Ack => {
                             debug!(id = %self.id(), "received ack {}", req.uri);
-                            self.inner.confirm_initial_ack(req);
                             break;
                         }
                         Method::Cancel => {
@@ -1315,10 +1281,14 @@ impl InviteDialog {
                     SipMessage::Response(_) => {}
                 }
             }
-            // The BYE of a session that ends without an ACK can take 64*T1.
-            drop(served);
-            let answered_2xx = self.inner.waiting_ack();
-            self.inner.end_session_without_ack(tx, answered_2xx).await;
+            if matches!(
+                self.state(),
+                DialogState::Terminated(_, TerminatedReason::Timeout)
+            ) {
+                if let Err(e) = self.inner.send_request(Method::Bye, None, None).await {
+                    warn!(id = %self.id(), error = %e, "BYE after missing ACK failed");
+                }
+            }
             Ok::<(), crate::Error>(())
         };
         match handle_loop.await {

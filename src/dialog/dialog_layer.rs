@@ -61,15 +61,6 @@ impl DialogLayerInner {
         })
     }
 
-    /// Record, in endpoint order, that the ACK for a 2xx of the dialog arrived.
-    pub(crate) fn record_ack_received(&self, id: &DialogId, cseq: u32) -> bool {
-        let Some(Dialog::Invite(dialog)) = self.get_dialog(id) else {
-            return false;
-        };
-        dialog.inner.record_initial_ack_received(cseq);
-        true
-    }
-
     pub(crate) fn admit_invite_request(
         &self,
         id: &DialogId,
@@ -203,11 +194,6 @@ impl DialogLayer {
     /// dialogs retain their subscription. None disables new subscriptions.
     /// A slow or closed receiver never delays SIP processing.
     pub fn set_lifecycle_events(&self, sender: Option<super::lifecycle::DialogLifecycleSender>) {
-        if sender.is_some() {
-            self.endpoint
-                .record_receipt_times
-                .store(true, Ordering::Relaxed);
-        }
         *self.inner.lifecycle_sender.lock() = sender;
     }
 
@@ -274,6 +260,15 @@ impl DialogLayer {
         dialog.inner.lifecycle.lock().sender = self.inner.lifecycle_sender.lock().clone();
         *tx.initial_dialog.lock() = Some(Arc::downgrade(&dialog.inner));
         dialog.inner.reserve_invite(tx)?;
+        self.endpoint.pending_invites.insert(
+            tx.key.clone(),
+            crate::transaction::endpoint::PendingInvite {
+                dialog: Arc::downgrade(&dialog.inner),
+                cseq: tx.original.cseq_header()?.seq()?,
+                proceeding: false,
+                claim: None,
+            },
+        );
         dialog.inner.set_server_connection(tx.connection.clone());
         self.inner
             .dialogs

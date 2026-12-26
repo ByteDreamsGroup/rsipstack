@@ -408,20 +408,15 @@ pub struct DialogInner {
     /// Request-URI resolves to.
     pub(super) invite_destination: Mutex<Option<SipAddr>>,
     /// `cancel()` was called on this UAC dialog's INVITE.
-    pub(super) cancel_requested: AtomicBool,
+    pub(crate) cancel_requested: AtomicBool,
     /// That CANCEL waits for a provisional response (RFC 3261 §9.1).
     pub(super) cancel_deferred: AtomicBool,
     pub(super) cancel_headers: Mutex<Option<Vec<Header>>>,
-    pub(super) initial_ack: Mutex<Option<Arc<InviteAck>>>,
-    pub(super) reinvite_ack: Mutex<Option<Arc<InviteAck>>>,
+    pub(super) layer: alloc::sync::Weak<super::dialog_layer::DialogLayerInner>,
+    pub(super) invite_ack: Mutex<Option<Arc<InviteAck>>>,
     /// Our BYE was handed to its transaction, which ends the session (RFC 3261
     /// §15.1.1). The dialog stays `Confirmed` until the BYE is answered.
     bye_sent: AtomicBool,
-    /// The endpoint has queued the ACK for this UAS dialog's 2xx to the
-    /// initial INVITE's transaction, whose task confirms the dialog with it.
-    initial_ack_received: AtomicBool,
-    /// Set by that task. Cancelled once it takes no ACK any more.
-    pub(super) initial_invite_served: Mutex<Option<CancellationToken>>,
 }
 
 pub type DialogStateReceiver = UnboundedReceiver<DialogState>;
@@ -619,11 +614,9 @@ impl DialogInner {
             cancel_requested: AtomicBool::new(false),
             cancel_deferred: AtomicBool::new(false),
             cancel_headers: Mutex::new(None),
-            initial_ack: Mutex::new(None),
-            reinvite_ack: Mutex::new(None),
+            layer: alloc::sync::Weak::new(),
+            invite_ack: Mutex::new(None),
             bye_sent: AtomicBool::new(false),
-            initial_ack_received: AtomicBool::new(false),
-            initial_invite_served: Mutex::new(None),
         })
     }
     /// Extract RFC 7989 Session-ID state from the initial request.
@@ -1738,9 +1731,8 @@ impl DialogInner {
                     if let Some(options) = &options {
                         if status.kind() == StatusCodeKind::Successful {
                             let gate = options.answer_handler.as_ref().map(|_| {
-                                let gate = InviteAck::new();
-                                self.reinvite_ack.lock().replace(gate.clone());
-                                super::reinvite::AckGuard(gate)
+                                self.invite_ack.lock().replace(InviteAck::new());
+                                super::reinvite::AckGuard(Some(self))
                             });
                             let answer = if let Some(handler) = &options.answer_handler {
                                 self.answer_reinvite(&mut tx, &resp, handler).await
@@ -1759,17 +1751,17 @@ impl DialogInner {
                                         id,
                                         TerminatedReason::UacOther(StatusCode::NotAcceptableHere),
                                     ));
-                                    if let Some(gate) = &gate {
-                                        gate.0.finish();
+                                    if let Some(gate) = gate {
+                                        gate.finish();
                                     }
                                     self.send_request(Method::Bye, None, None).await.ok();
-                                } else if let Some(gate) = &gate {
-                                    gate.0.finish();
+                                } else if let Some(gate) = gate {
+                                    gate.finish();
                                 }
                                 return Err(error);
                             }
-                            if let Some(gate) = &gate {
-                                gate.0.finish();
+                            if let Some(gate) = gate {
+                                gate.finish();
                             }
                         }
                     }
@@ -1808,6 +1800,7 @@ impl DialogInner {
             let guard = if matches!(method, Method::Ack | Method::Cancel) {
                 None
             } else {
+                self.wait_invite_ack().await?;
                 Some(self.outgoing.lock().await)
             };
             if method == Method::Invite && !self.can_send_invite() {
@@ -1830,6 +1823,7 @@ impl DialogInner {
     ) -> Result<Option<Response>> {
         let reservation = InviteReservation::acquire(&self.invite_usage, TransactionRole::Client)
             .map_err(|_| self.invite_pending_error())?;
+        self.wait_invite_ack().await?;
         let guard = self.outgoing.lock().await;
         if !self.can_send_invite() {
             return Err(crate::Error::Error(
@@ -1863,10 +1857,23 @@ impl DialogInner {
             .map_err(|_| self.invite_pending_error())
     }
 
-    pub(super) fn finish_initial_ack(&self) {
-        if let Some(ack) = self.initial_ack.lock().as_ref() {
+    pub(super) fn finish_invite_ack(&self) -> bool {
+        if let Some(ack) = self.invite_ack.lock().as_ref() {
             ack.finish();
+            return true;
         }
+        false
+    }
+
+    async fn wait_invite_ack(&self) -> Result<()> {
+        let ack = self.invite_ack.lock().clone();
+        if let Some(ack) = ack {
+            ack.done.cancelled().await;
+            if !ack.completed.load(Ordering::SeqCst) {
+                return Err(crate::Error::Error("INVITE ACK was interrupted".into()));
+            }
+        }
+        Ok(())
     }
 
     /// Send the BYE that ends this dialog. RFC 3261 §15.1.1: the session ends
@@ -1885,17 +1892,10 @@ impl DialogInner {
             }
             self.record_local_termination();
         }
-        let initial_ack = self.initial_ack.lock().clone();
-        let reinvite_ack = self.reinvite_ack.lock().clone();
-        for ack in [initial_ack, reinvite_ack].into_iter().flatten() {
-            ack.done.cancelled().await;
-            // The peer may have ended the dialog while our ACK was blocked.
-            if self.is_terminated() {
-                return Ok(());
-            }
-            if !ack.completed.load(Ordering::SeqCst) {
-                return Err(crate::Error::Error("INVITE ACK was interrupted".into()));
-            }
+        self.wait_invite_ack().await?;
+        // The peer may have ended the dialog while our ACK was blocked.
+        if self.is_terminated() {
+            return Ok(());
         }
         let result = self.send_request(Method::Bye, headers, None).await;
         let id = self.id.lock().clone();
@@ -2124,11 +2124,9 @@ impl DialogInner {
             cancel_requested: AtomicBool::new(false),
             cancel_deferred: AtomicBool::new(false),
             cancel_headers: Mutex::new(None),
-            initial_ack: Mutex::new(None),
-            reinvite_ack: Mutex::new(None),
+            layer: alloc::sync::Weak::new(),
+            invite_ack: Mutex::new(None),
             bye_sent: AtomicBool::new(false),
-            initial_ack_received: AtomicBool::new(false),
-            initial_invite_served: Mutex::new(None),
         }))
     }
     fn build_restored_initial_request(
@@ -2251,8 +2249,7 @@ impl DialogInner {
         self.lifecycle.lock().emit(
             id.clone(),
             self.role,
-            tx.original_received_at
-                .unwrap_or_else(super::lifecycle::LifecycleTime::now),
+            super::lifecycle::LifecycleTime::now(),
             super::lifecycle::DialogLifecycleKind::RemoteByeReceived,
         );
         self.transition_locked(&mut state, DialogState::Terminated(id, reason));
@@ -2277,42 +2274,17 @@ impl DialogInner {
         Ok(())
     }
 
-    /// Called in endpoint order, before any later request is dispatched. An
-    /// ACK with another CSeq than the initial INVITE's is for a re-INVITE.
-    pub(super) fn record_initial_ack_received(&self, cseq: u32) {
-        let initial = self
-            .initial_request
-            .lock()
-            .cseq_header()
-            .and_then(|header| header.seq())
-            .ok();
-        if initial == Some(cseq) {
-            self.initial_ack_received.store(true, Ordering::SeqCst);
-        }
-    }
-
-    /// The peer may send a request right behind the ACK for the 2xx, and the
-    /// application may poll that request's task before the initial INVITE's.
-    /// Wait until the ACK has confirmed the dialog, so the request meets the
-    /// state that the peer's messages reached in the order they arrived.
-    pub(super) async fn wait_received_initial_ack(&self) {
-        let served = self.initial_invite_served.lock().clone();
-        if let Some(served) = served {
-            if self.waiting_ack() && self.initial_ack_received.load(Ordering::SeqCst) {
-                served.cancelled().await;
-            }
-        }
-    }
-
     /// Only the initial INVITE transaction can supply this ACK. Publish the
     /// answer before notifying observers, preserving the INVITE response.
-    pub(super) fn confirm_initial_ack(&self, ack: Request) {
+    pub(crate) fn confirm_initial_ack(&self, ack: Request) -> bool {
         let mut state = self.state.lock();
         if let DialogState::WaitAck(id, response) = &*state {
             let next = DialogState::Confirmed(id.clone(), response.clone());
             self.remote_ack.lock().replace(ack);
             self.transition_locked(&mut state, next);
+            return true;
         }
+        false
     }
 
     /// A CANCEL of the initial INVITE: `Terminated(UacCancel)`, unless the
@@ -2321,7 +2293,7 @@ impl DialogInner {
     /// `Terminated` and queues no 200. Returns whether the INVITE is answered
     /// with 487. That includes a dialog that has already ended, such as by an
     /// early BYE, which stays as it is.
-    pub(super) fn terminate_from_remote_cancel(
+    pub(crate) fn terminate_from_remote_cancel(
         &self,
         id: DialogId,
         request: Request,
@@ -2382,44 +2354,7 @@ impl DialogInner {
         true
     }
 
-    /// The 2xx to the INVITE: `confirmed`, or `Terminated(UacCancel)` once
-    /// `cancel()` was called. Decided under the state lock `cancel()` takes,
-    /// so a racing `cancel()` is either seen here or sees `Confirmed`.
-    /// Returns whether the INVITE was cancelled.
-    pub(super) fn confirm_unless_cancelled(
-        &self,
-        confirmed: DialogState,
-        received_at: super::lifecycle::LifecycleTime,
-        register: impl FnOnce(),
-    ) -> bool {
-        let id = self.id.lock().clone();
-        let mut state = self.state.lock();
-        if self.cancel_requested.load(Ordering::SeqCst) {
-            let cancelled = DialogState::Terminated(id, TerminatedReason::UacCancel);
-            self.transition_locked(&mut state, cancelled);
-            return true;
-        }
-        if state.is_terminated() {
-            return false;
-        }
-        // Publish the full dialog key before notifying the application. A
-        // concurrent handler cannot inspect the state until this lock releases.
-        register();
-        if let DialogState::Confirmed(id, response) = &confirmed {
-            self.lifecycle.lock().emit(
-                id.clone(),
-                self.role,
-                received_at,
-                super::lifecycle::DialogLifecycleKind::InviteAccepted {
-                    status: response.status_code.clone(),
-                },
-            );
-        }
-        self.transition_locked(&mut state, confirmed);
-        false
-    }
-
-    fn transition_locked(&self, old_state: &mut DialogState, state: DialogState) {
+    pub(crate) fn transition_locked(&self, old_state: &mut DialogState, state: DialogState) {
         // Late updates after termination (e.g. CANCEL's 200 arriving after
         // the INVITE's 487, or a second Terminated from a racing teardown)
         // are neither applied nor broadcast: observers already saw Terminated.

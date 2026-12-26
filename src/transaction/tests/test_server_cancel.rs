@@ -279,7 +279,7 @@ async fn test_cancel_answers_by_invite_state() {
 }
 
 /// A CANCEL reaches a ringing server dialog. If `accepted`, the application
-/// has answered: the 200 is queued for the transaction behind the CANCEL.
+/// has answered: the 200 is queued for the transaction ahead of the CANCEL.
 /// Returns the responses the peer received and the states notified, from the
 /// CANCEL on.
 async fn cancel_ringing_dialog(accepted: bool, tcp: bool) -> (Vec<Seen>, Vec<DialogState>) {
@@ -307,8 +307,11 @@ async fn cancel_ringing_dialog(accepted: bool, tcp: bool) -> (Vec<Seen>, Vec<Dia
     let first = peer.responses(Duration::from_millis(100)).await;
     assert_eq!(first[0].0, "180 1 INVITE");
 
-    // The transaction reads its queue in order. Wait for the CANCEL, put it
-    // back and only then accept, all before `handle()` reads anything.
+    // Hold the transaction back until the CANCEL has arrived.
+    let ok = accepted.then(|| {
+        dialog.accept(None, None).unwrap();
+        tx.tu_receiver.try_recv().unwrap()
+    });
     peer.send(&peer.request("CANCEL", "dialog", None)).await;
     let cancel = timeout(Duration::from_secs(1), tx.tu_receiver.recv()).await;
     let cancel = cancel.unwrap().unwrap();
@@ -316,10 +319,10 @@ async fn cancel_ringing_dialog(accepted: bool, tcp: bool) -> (Vec<Seen>, Vec<Dia
         &cancel,
         TransactionEvent::Received(SipMessage::Request(r), _) if r.method == Method::Cancel
     ));
-    tx.tu_sender.send(cancel).unwrap();
-    if accepted {
-        dialog.accept(None, None).unwrap();
+    if let Some(ok) = ok {
+        tx.tu_sender.send(ok).unwrap();
     }
+    tx.tu_sender.send(cancel).unwrap();
     let mut handler = dialog.clone();
     let handling = tokio::spawn(async move { handler.handle(&mut tx).await });
 
