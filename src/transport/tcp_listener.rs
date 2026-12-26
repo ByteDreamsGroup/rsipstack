@@ -90,6 +90,23 @@ impl TcpListenerConnection {
     }
 }
 
+/// How long the kernel waits for a peer that takes no data before it ends the
+/// connection: 64 * T1, the default lifetime of a SIP transaction.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_USER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(32);
+
+/// Sends small messages at once. On Linux and Android the kernel also ends a
+/// connection whose peer has stopped reading, so no write waits for it for ever.
+pub(crate) fn set_tcp_options(stream: &TcpStream) {
+    let socket = socket2::SockRef::from(stream);
+    let result = socket.set_tcp_nodelay(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let result = result.and_then(|()| socket.set_tcp_user_timeout(Some(TCP_USER_TIMEOUT)));
+    if let Err(e) = result {
+        warn!(error = %e, "failed to set TCP options");
+    }
+}
+
 /// Accepts the next connection, or returns `None` once `cancel_token` fires.
 ///
 /// Listener accept loops run in detached tasks; racing the token lets them exit
@@ -103,10 +120,10 @@ pub(crate) async fn accept_or_cancelled(
     let mut accept_f = core::pin::pin!(listener.accept());
     match crate::platform::select::select2(&mut cancel_f, &mut accept_f).await {
         crate::platform::select::Either::A(()) => None,
-        crate::platform::select::Either::B(accepted) => Some(
-            accepted
-                .map(|(stream, addr)| (stream, crate::platform::net::canonical_socket_addr(addr))),
-        ),
+        crate::platform::select::Either::B(accepted) => Some(accepted.map(|(stream, addr)| {
+            set_tcp_options(&stream);
+            (stream, crate::platform::net::canonical_socket_addr(addr))
+        })),
     }
 }
 
@@ -133,5 +150,26 @@ impl fmt::Display for TcpListenerConnection {
 impl fmt::Debug for TcpListenerConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accepted_stream_has_the_tcp_options() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let token = CancellationToken::new();
+        let (stream, _) = accept_or_cancelled(&listener, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.tcp_nodelay().unwrap());
+        assert_eq!(socket.tcp_user_timeout().unwrap(), Some(TCP_USER_TIMEOUT));
     }
 }
