@@ -342,6 +342,10 @@ async fn test_hangup_with_headers_sends_typed_reason_on_bye() -> crate::Result<(
             panic!("expected BYE");
         };
         assert_eq!(req.method, Method::Bye);
+        assert!(
+            req.contact_header().is_err(),
+            "BYE must not carry Contact (RFC 3261 section 20, table 2)"
+        );
         let reasons: Vec<_> = req
             .headers
             .iter()

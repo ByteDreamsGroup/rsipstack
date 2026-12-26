@@ -1125,7 +1125,13 @@ impl DialogInner {
             self.endpoint_inner.user_agent.clone().into(),
         ));
 
-        if let Some(uri) = self.local_contact.as_ref() {
+        // RFC 3261 section 20 (BYE, CANCEL), RFC 3262 (PRACK), RFC 3428 section
+        // 4 (MESSAGE) and RFC 6086 section 6.1 (INFO) allow no Contact.
+        let has_contact = !matches!(
+            method,
+            Method::Bye | Method::Cancel | Method::PRack | Method::Message | Method::Info
+        );
+        if let Some(uri) = self.local_contact.as_ref().filter(|_| has_contact) {
             out.push(Contact::from(uri.clone()).into());
         }
 
@@ -1940,9 +1946,6 @@ impl DialogInner {
             Header::CSeq(cseq.into()),
             Header::UserAgent(self.endpoint_inner.user_agent.clone().into()),
         ];
-        if let Some(uri) = self.local_contact.as_ref() {
-            headers.push(Contact::from(uri.clone()).into());
-        }
         headers.extend(routes.into_iter().map(Header::Route));
         headers.push(
             crate::sip::typed::MaxForwards::from(self.endpoint_inner.option.max_forwards).into(),
