@@ -656,7 +656,10 @@ async fn test_invite_2xx_upstream_via_delivery_and_ack() -> Result<()> {
                     // 3xx-6xx: Completed → ACK → Terminated (RFC 3261 §17.1.1.3).
                     assert_eq!(tx.state, TransactionState::Terminated);
                     let TransportEvent::Incoming(SipMessage::Request(ack), _, _) =
-                        outgoing_rx.try_recv().expect("proxy non-2xx requires ACK") else {
+                        tokio::time::timeout(Duration::from_secs(1), outgoing_rx.recv())
+                            .await
+                            .expect("proxy non-2xx requires ACK")
+                            .expect("outgoing ACK") else {
                             panic!("expected ACK");
                         };
                     assert_eq!(ack.method, crate::sip::Method::Ack);
@@ -673,7 +676,10 @@ async fn test_invite_2xx_upstream_via_delivery_and_ack() -> Result<()> {
                 let ack = endpoint.inner.make_ack(&request, &response)?;
                 endpoint.inner.finished_transactions.insert(key.clone(), Some(ack.into()));
                 endpoint.inner.on_received_message(response.clone().into(), conn.clone(), &addr).await?;
-                assert!(outgoing_rx.try_recv().is_err(), "cached ACK must not acknowledge proxy 2xx");
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), outgoing_rx.recv()).await.is_err(),
+                    "cached ACK must not acknowledge proxy 2xx"
+                );
             }
         }
     }

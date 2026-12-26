@@ -309,8 +309,12 @@ async fn cached_legacy_response_uses_same_uri_comparison() {
         .await
         .unwrap();
     assert!(matches!(
-        out.try_recv(),
-        Ok(TransportEvent::Incoming(SipMessage::Response(_), _, _))
+        timeout(Duration::from_secs(1), out.recv()).await,
+        Ok(Some(TransportEvent::Incoming(
+            SipMessage::Response(_),
+            _,
+            _
+        )))
     ));
 }
 #[tokio::test]
@@ -387,7 +391,12 @@ async fn cancel_cannot_cancel_a_different_sent_by() {
         .await
         .unwrap();
     assert!(tx.tu_receiver.try_recv().is_err());
-    let TransportEvent::Incoming(SipMessage::Response(resp), _, _) = out.try_recv().unwrap() else {
+    let TransportEvent::Incoming(SipMessage::Response(resp), _, _) =
+        timeout(Duration::from_secs(1), out.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
         panic!()
     };
     assert_eq!(resp.status_code, StatusCode::CallTransactionDoesNotExist);
@@ -552,7 +561,12 @@ async fn legacy_cancel_checks_original_request_uri() {
         .await
         .unwrap();
     assert!(tx.tu_receiver.try_recv().is_err());
-    let TransportEvent::Incoming(SipMessage::Response(resp), _, _) = out.try_recv().unwrap() else {
+    let TransportEvent::Incoming(SipMessage::Response(resp), _, _) =
+        timeout(Duration::from_secs(1), out.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
         panic!()
     };
     assert_eq!(resp.status_code, StatusCode::CallTransactionDoesNotExist);
