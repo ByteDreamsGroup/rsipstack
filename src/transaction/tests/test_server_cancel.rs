@@ -181,6 +181,8 @@ async fn cancel_answers(case: &str, tcp: bool) -> (Vec<Seen>, Option<String>) {
         if case == "acked" {
             // The ACK ended the transaction; only its cached 2xx remains.
             assert_eq!(t.state, TransactionState::Terminated);
+            // It absorbs a repeated INVITE (RFC 6026 §7.1).
+            peer.send(&peer.request("INVITE", case, None)).await;
         } else if !case.starts_with("dropped") {
             tx = Some(t);
         }

@@ -503,6 +503,14 @@ impl TransportLayerInner {
         self.connections.remove(addr);
     }
 
+    /// Looks up a domain name. An IP address comes back unchanged.
+    pub(crate) async fn resolve_domain(&self, addr: SipAddr) -> Option<SipAddr> {
+        if matches!(addr.addr.host, Host::Domain(_)) {
+            return self.domain_resolver.resolve(&addr).await.ok();
+        }
+        Some(addr)
+    }
+
     async fn lookup(
         &self,
         destination: &SipAddr,
