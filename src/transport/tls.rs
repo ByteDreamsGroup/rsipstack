@@ -6,7 +6,7 @@ use super::{
 };
 use crate::platform::CancellationToken;
 use crate::sip::SipMessage;
-use crate::transport::tcp_listener::accept_or_cancelled;
+use crate::transport::tcp_listener::{accept_or_cancelled, set_tcp_nodelay};
 use crate::{error::Error, transport::transport_layer::TransportLayerInnerRef, Result};
 use core::future::Future;
 use core::pin::Pin;
@@ -686,6 +686,7 @@ impl TlsConnection {
             .to_owned();
 
         let stream = TcpStream::connect(socket_addr).await?;
+        set_tcp_nodelay(&stream);
         let local_addr = SipAddr {
             r#type: Some(crate::sip::transport::Transport::Tls),
             addr: stream.local_addr()?.into(),

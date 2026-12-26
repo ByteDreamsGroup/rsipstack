@@ -90,6 +90,12 @@ impl TcpListenerConnection {
     }
 }
 
+pub(crate) fn set_tcp_nodelay(stream: &TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        warn!(error = %e, "failed to set TCP_NODELAY");
+    }
+}
+
 /// Accepts the next connection, or returns `None` once `cancel_token` fires.
 ///
 /// Listener accept loops run in detached tasks; racing the token lets them exit
@@ -103,10 +109,10 @@ pub(crate) async fn accept_or_cancelled(
     let mut accept_f = core::pin::pin!(listener.accept());
     match crate::platform::select::select2(&mut cancel_f, &mut accept_f).await {
         crate::platform::select::Either::A(()) => None,
-        crate::platform::select::Either::B(accepted) => Some(
-            accepted
-                .map(|(stream, addr)| (stream, crate::platform::net::canonical_socket_addr(addr))),
-        ),
+        crate::platform::select::Either::B(accepted) => Some(accepted.map(|(stream, addr)| {
+            set_tcp_nodelay(&stream);
+            (stream, crate::platform::net::canonical_socket_addr(addr))
+        })),
     }
 }
 
