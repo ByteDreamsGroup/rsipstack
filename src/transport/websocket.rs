@@ -1,6 +1,6 @@
 use crate::platform::CancellationToken;
 use crate::sip::SipMessage;
-use crate::transport::tcp_listener::accept_or_cancelled;
+use crate::transport::tcp_listener::{accept_or_cancelled, set_tcp_options};
 use crate::{
     transport::{
         connection::{TransportSender, KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE},
@@ -274,6 +274,7 @@ impl WebSocketConnection {
             .insert("sec-websocket-protocol", "sip".parse().unwrap());
 
         let (ws_stream, _) = connect_async(request).await?;
+        set_tcp_options(ws_stream.get_ref().get_ref());
         let local_addr = SipAddr {
             r#type: Some(
                 remote

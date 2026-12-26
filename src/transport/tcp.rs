@@ -1,5 +1,6 @@
 use crate::platform::CancellationToken;
 use crate::sip::SipMessage;
+use crate::transport::tcp_listener::set_tcp_options;
 use crate::{
     transport::{
         connection::TransportSender,
@@ -30,6 +31,7 @@ impl TcpConnection {
     ) -> Result<Self> {
         let socket_addr = remote.get_socketaddr()?;
         let stream = TcpStream::connect(socket_addr).await?;
+        set_tcp_options(&stream);
 
         let local_addr = SipAddr {
             r#type: Some(crate::sip::transport::Transport::Tcp),
