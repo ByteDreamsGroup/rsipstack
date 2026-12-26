@@ -458,13 +458,18 @@ impl EndpointInner {
                         }
                         return Ok(());
                     }
-                    // For INVITE retransmissions, re-send the last response
-                    let dest = if !connection.is_reliable() {
-                        self.get_destination_from_request(req).await
-                    } else {
-                        None
-                    };
-                    connection.send(last_message, dest.as_ref()).await?;
+                    // RFC 6026 §7.1: after a 2xx (Accepted), a server INVITE
+                    // absorbs a repeated INVITE. After any other final response,
+                    // RFC 3261 §17.2.1 sends that response again.
+                    let is_2xx = matches!(
+                        &last_message,
+                        SipMessage::Response(r)
+                            if r.status_code.kind() == crate::sip::StatusCodeKind::Successful
+                    );
+                    if req.method == crate::sip::Method::Invite && is_2xx {
+                        return Ok(());
+                    }
+                    self.spawn_send_for_request(connection, last_message, req);
                     return Ok(());
                 }
                 if req.method == crate::sip::Method::Cancel && !self.transactions.contains_key(&key)
@@ -500,9 +505,8 @@ impl EndpointInner {
                         } else {
                             crate::sip::StatusCode::CallTransactionDoesNotExist
                         };
-                        return self
-                            .reply_cancel(req, status, response.as_ref(), &connection)
-                            .await;
+                        self.reply_cancel(req, status, response.as_ref(), connection);
+                        return Ok(());
                     }
                 }
             }
@@ -522,9 +526,8 @@ impl EndpointInner {
                     });
                     if let Some(cached) = cached {
                         if let Some(ack) = cached {
-                            connection
-                                .send(ack.request.into(), ack.destination.as_ref())
-                                .await?;
+                            let dest = ack.destination;
+                            self.spawn_send(connection, ack.request.into(), async move { dest });
                         }
                         return Ok(());
                     }
@@ -564,26 +567,36 @@ impl EndpointInner {
                                 resp.status_code.kind()
                             {
                                 // for ACK to 487, send it where it came from
-                                connection.send(last_message, Some(from)).await?;
+                                let dest = from.clone();
+                                self.spawn_send(
+                                    connection,
+                                    last_message,
+                                    async move { Some(dest) },
+                                );
                                 return Ok(());
                             }
 
                             let dest_uri = last_req.destination();
-                            let dest = match SipAddr::try_from(&dest_uri).ok() {
-                                Some(addr)
-                                    if matches!(addr.addr.host, crate::sip::Host::Domain(_)) =>
-                                {
-                                    self.transport_layer
-                                        .inner
-                                        .domain_resolver
-                                        .resolve(&addr)
-                                        .await
-                                        .ok()
+                            let endpoint = self.clone();
+                            self.spawn_send(connection, last_message, async move {
+                                match SipAddr::try_from(&dest_uri).ok() {
+                                    Some(addr)
+                                        if matches!(
+                                            addr.addr.host,
+                                            crate::sip::Host::Domain(_)
+                                        ) =>
+                                    {
+                                        endpoint
+                                            .transport_layer
+                                            .inner
+                                            .domain_resolver
+                                            .resolve(&addr)
+                                            .await
+                                            .ok()
+                                    }
+                                    addr => addr,
                                 }
-                                addr => addr,
-                            };
-
-                            connection.send(last_message, dest.as_ref()).await?;
+                            });
                         }
                     }
                     return Ok(());
@@ -628,7 +641,8 @@ impl EndpointInner {
         match request.method {
             crate::sip::Method::Cancel => {
                 let status = crate::sip::StatusCode::CallTransactionDoesNotExist;
-                return self.reply_cancel(&request, status, None, &connection).await;
+                self.reply_cancel(&request, status, None, connection);
+                return Ok(());
             }
             crate::sip::Method::Ack => return Ok(()),
             _ => {}
@@ -718,26 +732,53 @@ impl EndpointInner {
     }
 
     /// Answer a CANCEL that no live transaction handles.
-    async fn reply_cancel(
-        &self,
+    fn reply_cancel(
+        self: &Arc<Self>,
         req: &crate::sip::Request,
         status: crate::sip::StatusCode,
         invite_response: Option<&crate::sip::Response>,
-        connection: &SipConnection,
-    ) -> Result<()> {
+        connection: SipConnection,
+    ) {
         let resp = self.make_cancel_response(req, status, invite_response);
         let resp = if let Some(ref inspector) = self.message_inspector {
             inspector.before_send(resp.into(), None)
         } else {
             resp.into()
         };
-        let dest = if !connection.is_reliable() {
-            self.get_destination_from_request(req).await
-        } else {
-            None
-        };
         self.cache_cancel_response(req, &resp, connection.is_reliable());
-        connection.send(resp, dest.as_ref()).await
+        self.spawn_send_for_request(connection, resp, req);
+    }
+
+    /// Sends a message on a detached task: the receive loop serves every
+    /// connection, so it waits for no write and no name lookup. A reliable
+    /// connection has one peer and needs no destination.
+    fn spawn_send<F>(&self, connection: SipConnection, msg: SipMessage, destination: F)
+    where
+        F: core::future::Future<Output = Option<SipAddr>> + Send + 'static,
+    {
+        crate::platform::spawn_detached(async move {
+            let dest = if connection.is_reliable() {
+                None
+            } else {
+                destination.await
+            };
+            if let Err(e) = connection.send(msg, dest.as_ref()).await {
+                warn!(addr = %connection.get_addr(), error = %e, "background send failed");
+            }
+        });
+    }
+
+    fn spawn_send_for_request(
+        self: &Arc<Self>,
+        connection: SipConnection,
+        msg: SipMessage,
+        req: &crate::sip::Request,
+    ) {
+        let endpoint = self.clone();
+        let req = (!connection.is_reliable()).then(|| req.clone());
+        self.spawn_send(connection, msg, async move {
+            endpoint.get_destination_from_request(req.as_ref()?).await
+        });
     }
 
     pub fn attach_transaction(&self, key: &TransactionKey, tu_sender: TransactionEventSender) {
