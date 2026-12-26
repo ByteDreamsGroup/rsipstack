@@ -3,7 +3,7 @@ use crate::sip::SipMessage;
 use crate::transport::tcp_listener::accept_or_cancelled;
 use crate::{
     transport::{
-        connection::{TransportSender, KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE},
+        connection::{limit_write, TransportSender, KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE},
         sip_addr::SipAddr,
         stream::StreamConnection,
         transport_layer::TransportLayerInnerRef,
@@ -186,7 +186,7 @@ impl WebSocketListenerConnection {
                         inner: Arc::new(WebSocketInner {
                             local_addr,
                             remote_addr,
-                            ws_sink: Mutex::new(ws_sink),
+                            ws_sink: Mutex::new(Some(ws_sink)),
                             ws_read: Mutex::new(Some(ws_read)),
                         }),
                         cancel_token: Some(transport_layer_inner_ref.cancel_token.child_token()),
@@ -230,7 +230,8 @@ impl fmt::Debug for WebSocketListenerConnection {
 pub struct WebSocketInner {
     pub local_addr: SipAddr,
     pub remote_addr: SipAddr,
-    pub ws_sink: Mutex<WsSink>,
+    /// Empty during a write, and after one that did not finish.
+    pub ws_sink: Mutex<Option<WsSink>>,
     pub ws_read: Mutex<Option<WsRead>>,
 }
 
@@ -288,10 +289,10 @@ impl WebSocketConnection {
             inner: Arc::new(WebSocketInner {
                 local_addr,
                 remote_addr: remote.clone(),
-                ws_sink: Mutex::new(ws_sink),
+                ws_sink: Mutex::new(Some(ws_sink)),
                 ws_read: Mutex::new(Some(ws_stream)),
             }),
-            cancel_token,
+            cancel_token: Some(cancel_token.unwrap_or_default()),
         };
 
         debug!(
@@ -304,6 +305,25 @@ impl WebSocketConnection {
     }
     pub fn cancel_token(&self) -> Option<CancellationToken> {
         self.cancel_token.clone()
+    }
+
+    /// The sink goes back to its place only after a complete write, because no
+    /// message can follow a partial one. A write that ends early ends the
+    /// connection, also when its caller drops it.
+    async fn write(&self, message: Message) -> Result<()> {
+        let token = self.cancel_token.clone().unwrap_or_default();
+        let write = async {
+            let mut slot = self.inner.ws_sink.lock().await;
+            let mut sink = slot
+                .take()
+                .ok_or_else(|| crate::Error::Error("WebSocket connection closed".to_string()))?;
+            let unfinished = token.clone().drop_guard();
+            sink.send(message).await?;
+            unfinished.disarm();
+            *slot = Some(sink);
+            Ok(())
+        };
+        limit_write(&token, &self.inner.remote_addr, write).await
     }
 }
 
@@ -319,16 +339,12 @@ impl StreamConnection for WebSocketConnection {
 
     async fn send_message(&self, msg: SipMessage) -> Result<()> {
         let data = msg.to_string();
-        let mut sink = self.inner.ws_sink.lock().await;
         info!(dest = %self.inner.remote_addr, raw_message = ?data, "websocket send");
-        sink.send(Message::Text(data.into())).await?;
-        Ok(())
+        self.write(Message::Text(data.into())).await
     }
 
     async fn send_raw(&self, data: &[u8]) -> Result<()> {
-        let mut sink = self.inner.ws_sink.lock().await;
-        sink.send(Message::Binary(data.to_vec().into())).await?;
-        Ok(())
+        self.write(Message::Binary(data.to_vec().into())).await
     }
 
     async fn serve_loop(&self, sender: TransportSender, idle_timeout: Duration) -> Result<()> {
@@ -391,6 +407,7 @@ impl StreamConnection for WebSocketConnection {
                     if bin == *KEEPALIVE_REQUEST {
                         if let Err(e) = self.send_raw(KEEPALIVE_RESPONSE).await {
                             warn!(error = ?e, src = %remote_addr, "Error sending keepalive response");
+                            break;
                         }
                         continue;
                     }
@@ -412,8 +429,7 @@ impl StreamConnection for WebSocketConnection {
                     }
                 }
                 Ok(Message::Ping(data)) => {
-                    let mut sink = self.inner.ws_sink.lock().await;
-                    if let Err(e) = sink.send(Message::Pong(data)).await {
+                    if let Err(e) = self.write(Message::Pong(data)).await {
                         warn!(error = %e, src = %remote_addr, "Error sending pong");
                         break;
                     }
@@ -435,7 +451,9 @@ impl StreamConnection for WebSocketConnection {
     }
 
     async fn close(&self) -> Result<()> {
-        let mut sink = self.inner.ws_sink.lock().await;
+        let Some(mut sink) = self.inner.ws_sink.lock().await.take() else {
+            return Ok(());
+        };
         sink.send(Message::Close(None)).await?;
         Ok(())
     }

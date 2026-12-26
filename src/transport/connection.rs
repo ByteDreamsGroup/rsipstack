@@ -79,6 +79,40 @@ pub const KEEPALIVE_REQUEST: &[u8] = b"\r\n\r\n";
 pub const KEEPALIVE_RESPONSE: &[u8] = b"\r\n";
 pub const MAX_UDP_BUF_SIZE: usize = 8192;
 
+/// Maximum time a stream write may take, including the wait for the writer
+/// lock. RFC 5626 section 4.4.1 treats a flow as failed when a keep-alive pong
+/// takes longer than 10 seconds.
+pub(crate) const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs one write of a stream within [`STREAM_WRITE_TIMEOUT`]. A write that
+/// takes longer cancels the stream's own token, which ends the connection.
+pub(crate) async fn limit_write<F>(
+    token: &CancellationToken,
+    addr: &SipAddr,
+    write: F,
+) -> Result<()>
+where
+    F: core::future::Future<Output = Result<()>>,
+{
+    let mut cancel_f = core::pin::pin!(token.cancelled());
+    let mut timeout_f = core::pin::pin!(crate::platform::sleep(STREAM_WRITE_TIMEOUT));
+    let mut write_f = core::pin::pin!(write);
+    match crate::platform::select::select3(&mut cancel_f, &mut timeout_f, &mut write_f).await {
+        crate::platform::select::Which3::A(()) => Err(crate::Error::TransportLayerError(
+            "stream connection cancelled".into(),
+            addr.clone(),
+        )),
+        crate::platform::select::Which3::B(()) => {
+            token.cancel();
+            Err(crate::Error::TransportLayerError(
+                "stream write timed out".into(),
+                addr.clone(),
+            ))
+        }
+        crate::platform::select::Which3::C(result) => result,
+    }
+}
+
 /// SIP Connection
 ///
 /// `SipConnection` is an enum that abstracts different transport protocols

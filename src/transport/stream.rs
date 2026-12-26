@@ -1,8 +1,9 @@
+use crate::platform::CancellationToken;
 use crate::sip::prelude::{HasHeaders, HeadersExt};
 use crate::sip::SipMessage;
 use crate::{
     transport::{
-        connection::{TransportSender, KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE},
+        connection::{limit_write, TransportSender, KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE},
         SipAddr, SipConnection, TransportEvent,
     },
     Result,
@@ -113,7 +114,10 @@ where
     pub local_addr: SipAddr,
     pub remote_addr: SipAddr,
     pub read_half: Mutex<Option<R>>,
-    pub write_half: Mutex<W>,
+    /// Empty during a write, and after one that did not finish.
+    pub write_half: Mutex<Option<W>>,
+    /// The stream's own token. Cancelling it ends the connection.
+    pub cancel_token: CancellationToken,
 }
 
 impl<R, W> StreamConnectionInner<R, W>
@@ -121,12 +125,19 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    pub fn new(local_addr: SipAddr, remote_addr: SipAddr, read_half: R, write_half: W) -> Self {
+    pub fn new(
+        local_addr: SipAddr,
+        remote_addr: SipAddr,
+        read_half: R,
+        write_half: W,
+        cancel_token: CancellationToken,
+    ) -> Self {
         Self {
             local_addr,
             remote_addr,
             read_half: Mutex::new(Some(read_half)),
-            write_half: Mutex::new(write_half),
+            write_half: Mutex::new(Some(write_half)),
+            cancel_token,
         }
     }
 
@@ -142,11 +153,26 @@ where
             raw_message = ?msg.to_string(),
             "stream send"
         );
-        send_to_stream(&self.write_half, msg).await
+        self.send_raw(&msg.to_bytes()).await
     }
 
+    /// The writer goes back to its place only after a complete write, because
+    /// no message can follow a partial one. A write that ends early ends the
+    /// connection, also when its caller drops it.
     pub async fn send_raw(&self, data: &[u8]) -> Result<()> {
-        send_raw_to_stream(&self.write_half, data).await
+        let write = async {
+            let mut slot = self.write_half.lock().await;
+            let mut writer = slot
+                .take()
+                .ok_or_else(|| crate::Error::Error("stream connection closed".to_string()))?;
+            let unfinished = self.cancel_token.clone().drop_guard();
+            writer.write_all(data).await?;
+            writer.flush().await?;
+            unfinished.disarm();
+            *slot = Some(writer);
+            Ok(())
+        };
+        limit_write(&self.cancel_token, &self.remote_addr, write).await
     }
 
     pub async fn serve_loop(
@@ -224,7 +250,9 @@ where
     }
 
     pub async fn close(&self) -> Result<()> {
-        let mut write_half = self.write_half.lock().await;
+        let Some(mut write_half) = self.write_half.lock().await.take() else {
+            return Ok(());
+        };
         write_half
             .shutdown()
             .await
@@ -241,6 +269,7 @@ pub trait StreamConnection: Send + Sync + 'static {
     async fn send_raw(&self, data: &[u8]) -> Result<()>;
     /// Serve the connection until the peer closes, an error occurs, or no
     /// bytes arrive for `idle_timeout` (`Duration::ZERO` = wait forever).
+    /// `serve_connection` also ends it when the stream's token is cancelled.
     async fn serve_loop(&self, sender: TransportSender, idle_timeout: Duration) -> Result<()>;
     async fn close(&self) -> Result<()>;
 }
@@ -268,23 +297,6 @@ async fn read_stream_chunk<R: AsyncRead + Unpin>(
         Ok(res) => StreamRead::Data(res),
         Err(_) => StreamRead::Idle,
     }
-}
-
-pub async fn send_to_stream<W>(write_half: &Mutex<W>, msg: SipMessage) -> Result<()>
-where
-    W: AsyncWrite + Unpin + Send,
-{
-    send_raw_to_stream(write_half, &msg.to_bytes()).await
-}
-
-pub async fn send_raw_to_stream<W>(write_half: &Mutex<W>, data: &[u8]) -> Result<()>
-where
-    W: AsyncWrite + Unpin + Send,
-{
-    let mut lock = write_half.lock().await;
-    lock.write_all(data).await?;
-    lock.flush().await?;
-    Ok(())
 }
 
 #[cfg(test)]

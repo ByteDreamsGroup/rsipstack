@@ -236,7 +236,8 @@ impl TransportLayer {
     }
 
     /// Remove a specific stream connection **by identity** (pointer equality of
-    /// the underlying stream), cancelling its flow-affinity token.
+    /// the underlying stream), cancelling its token. That ends the connection
+    /// and takes it out of flow affinity.
     ///
     /// Unlike [`TransportLayer::del_connection`], this never touches sibling
     /// connections cached for the same remote address: several endpoints can
@@ -257,8 +258,8 @@ impl TransportLayer {
 
     /// Retire a stream connection that can no longer carry messages: the next
     /// lookup for its peer opens a new one (a newer connection cached for the
-    /// same peer is left alone), and its cancel token is cancelled so flow
-    /// affinity stops choosing it.
+    /// same peer is left alone), and its cancel token is cancelled so that it
+    /// ends and flow affinity stops choosing it.
     pub(crate) fn retire_connection(&self, connection: &SipConnection) {
         retire_connection(&self.inner.connections, connection)
     }
@@ -698,6 +699,10 @@ impl TransportLayerInner {
 
     pub fn serve_connection(&self, transport: SipConnection) {
         let sub_token = self.cancel_token.child_token();
+        let conn_token = transport
+            .is_stream()
+            .then(|| transport.cancel_token())
+            .flatten();
         let sender_clone = self.transport_tx.clone();
         let idle_timeout = self.stream_idle_timeout();
         let remote_addr = transport
@@ -717,25 +722,44 @@ impl TransportLayerInner {
                 }
             }
             let transport2 = transport.clone();
-            let mut cancel_f = core::pin::pin!(sub_token.cancelled());
-            let mut serve_f = core::pin::pin!(async {
-                transport2
-                    .serve_loop(sender_clone.clone(), idle_timeout)
-                    .await
+            let mut cancel_f = core::pin::pin!(async {
+                match conn_token.as_ref() {
+                    Some(token) => {
+                        let mut layer_f = core::pin::pin!(sub_token.cancelled());
+                        let mut conn_f = core::pin::pin!(token.cancelled());
+                        crate::platform::select::select2(&mut layer_f, &mut conn_f).await;
+                    }
+                    None => sub_token.cancelled().await,
+                }
             });
-            match crate::platform::select::select2(&mut cancel_f, &mut serve_f).await {
-                crate::platform::select::Either::A(()) => {}
-                crate::platform::select::Either::B(result) => {
-                    if let Err(e) = result {
-                        warn!(addr=%transport.get_addr(), remote=%remote_addr, error = %e, "serve_loop error");
+            {
+                // The read loop can hold the writer lock, so it ends before close().
+                let mut serve_f = core::pin::pin!(async {
+                    transport2
+                        .serve_loop(sender_clone.clone(), idle_timeout)
+                        .await
+                });
+                match crate::platform::select::select2(&mut cancel_f, &mut serve_f).await {
+                    crate::platform::select::Either::A(()) => {}
+                    crate::platform::select::Either::B(result) => {
+                        if let Err(e) = result {
+                            warn!(addr=%transport.get_addr(), remote=%remote_addr, error = %e, "serve_loop error");
+                        }
                     }
                 }
             }
             info!(addr=%transport.get_addr(), remote=%remote_addr, "transport serve_loop exited");
             // The connection is gone: lookup must not hand it out again.
             retire_connection(&connections, &transport);
-            transport.close().await.ok();
-            sender_clone.send(TransportEvent::Closed(transport)).ok();
+            sender_clone
+                .send(TransportEvent::Closed(transport.clone()))
+                .ok();
+            // A close frame is a write too, so the same limit applies.
+            let _ = crate::platform::timeout_opt(
+                super::connection::STREAM_WRITE_TIMEOUT,
+                transport.close(),
+            )
+            .await;
         });
     }
 }

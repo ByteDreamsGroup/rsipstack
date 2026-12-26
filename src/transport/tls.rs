@@ -698,14 +698,16 @@ impl TlsConnection {
             Box::new(write_half) as ClientWriteHalf,
         );
 
+        let cancel_token = cancel_token.unwrap_or_default();
         let connection = Self {
             inner: TlsConnectionInner::Client(Arc::new(StreamConnectionInner::new(
                 local_addr.clone(),
                 remote_addr.clone(),
                 read_half,
                 write_half,
+                cancel_token.clone(),
             ))),
-            cancel_token,
+            cancel_token: Some(cancel_token),
         };
         debug!(
             "Created TLS client connection: {} -> {}",
@@ -759,14 +761,16 @@ impl TlsConnection {
             Box::new(write_half) as ClientWriteHalf,
         );
 
+        let cancel_token = cancel_token.unwrap_or_default();
         let connection = Self {
             inner: TlsConnectionInner::Client(Arc::new(StreamConnectionInner::new(
                 local_addr.clone(),
                 remote_addr.clone(),
                 read_half,
                 write_half,
+                cancel_token.clone(),
             ))),
-            cancel_token,
+            cancel_token: Some(cancel_token),
         };
         debug!(
             "Created TLS client connection (platform seam): {} -> {}",
@@ -795,14 +799,16 @@ impl TlsConnection {
         );
 
         // Create TLS connection
+        let cancel_token = cancel_token.unwrap_or_default();
         let connection = Self {
             inner: TlsConnectionInner::Client(Arc::new(StreamConnectionInner::new(
                 local_addr,
                 remote_addr.clone(),
                 read_half,
                 write_half,
+                cancel_token.clone(),
             ))),
-            cancel_token,
+            cancel_token: Some(cancel_token),
         };
 
         debug!(
@@ -825,14 +831,16 @@ impl TlsConnection {
         let (read_half, write_half) = tokio::io::split(stream);
 
         // Create TLS connection
+        let cancel_token = cancel_token.unwrap_or_default();
         let connection = Self {
             inner: TlsConnectionInner::Server(Arc::new(StreamConnectionInner::new(
                 local_addr,
                 remote_addr.clone(),
                 read_half,
                 write_half,
+                cancel_token.clone(),
             ))),
-            cancel_token,
+            cancel_token: Some(cancel_token),
         };
 
         debug!(

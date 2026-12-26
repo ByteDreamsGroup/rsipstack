@@ -38,14 +38,16 @@ impl TcpConnection {
 
         let (read_half, write_half) = tokio::io::split(stream);
 
+        let cancel_token = cancel_token.unwrap_or_default();
         let connection = TcpConnection {
             inner: Arc::new(StreamConnectionInner::new(
                 local_addr.clone(),
                 remote.clone(),
                 read_half,
                 write_half,
+                cancel_token.clone(),
             )),
-            cancel_token,
+            cancel_token: Some(cancel_token),
         };
 
         debug!(
@@ -70,14 +72,16 @@ impl TcpConnection {
 
         let (read_half, write_half) = tokio::io::split(stream);
 
+        let cancel_token = cancel_token.unwrap_or_default();
         let connection = TcpConnection {
             inner: Arc::new(StreamConnectionInner::new(
                 local_addr,
                 remote_sip_addr,
                 read_half,
                 write_half,
+                cancel_token.clone(),
             )),
-            cancel_token,
+            cancel_token: Some(cancel_token),
         };
 
         debug!(

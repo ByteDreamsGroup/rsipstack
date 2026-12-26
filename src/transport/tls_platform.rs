@@ -15,7 +15,7 @@
 use crate::platform::CancellationToken;
 use crate::sip::HasHeaders;
 use crate::sip::{SipMessage, Transport};
-use crate::transport::connection::{TransportEvent, TransportSender};
+use crate::transport::connection::{limit_write, TransportEvent, TransportSender};
 use crate::transport::connection::{KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE};
 use crate::transport::{SipAddr, SipConnection};
 use crate::{Error, Result};
@@ -33,9 +33,12 @@ const MAX_SIP_MESSAGE_SIZE: usize = 65535;
 pub struct PlatformTlsConnection {
     transport: Transport,
     stream: Arc<dyn crate::platform::tls::TlsStream>,
+    /// Held for each write, so that no other one can follow a partial one.
+    writer: Arc<crate::platform::AsyncMutex<()>>,
     local_addr: SipAddr,
     remote_addr: SipAddr,
-    cancel_token: Option<CancellationToken>,
+    /// The stream's own token. Cancelling it ends the connection.
+    cancel_token: CancellationToken,
 }
 
 impl PlatformTlsConnection {
@@ -95,9 +98,10 @@ impl PlatformTlsConnection {
         Ok(Self {
             transport,
             stream: Arc::from(stream),
+            writer: Arc::new(crate::platform::AsyncMutex::new(())),
             local_addr: local,
             remote_addr: target.clone(),
-            cancel_token,
+            cancel_token: cancel_token.unwrap_or_default(),
         })
     }
 
@@ -115,7 +119,7 @@ impl PlatformTlsConnection {
     }
 
     pub fn cancel_token(&self) -> Option<CancellationToken> {
-        self.cancel_token.clone()
+        Some(self.cancel_token.clone())
     }
 
     /// Whether `self` and `other` wrap the same underlying stream.
@@ -124,11 +128,27 @@ impl PlatformTlsConnection {
     }
 
     pub async fn send_message(&self, msg: SipMessage) -> Result<()> {
-        self.stream.send_all(msg.to_bytes()).await
+        self.write(msg.to_bytes()).await
     }
 
     pub async fn send_raw(&self, data: &[u8]) -> Result<()> {
-        self.stream.send_all(data.to_vec()).await
+        self.write(data.to_vec()).await
+    }
+
+    /// The backend does not tell how much it has sent, so a write that ends
+    /// early ends the connection, also when its caller drops it.
+    async fn write(&self, data: Vec<u8>) -> Result<()> {
+        let write = async {
+            let _writer = self.writer.lock().await;
+            if self.cancel_token.is_cancelled() {
+                return Err(Error::Error("platform connection closed".to_string()));
+            }
+            let unfinished = self.cancel_token.clone().drop_guard();
+            self.stream.send_all(data).await?;
+            unfinished.disarm();
+            Ok(())
+        };
+        limit_write(&self.cancel_token, &self.remote_addr, write).await
     }
 
     /// Receives chunks from the stream, frames them into SIP messages and
