@@ -379,6 +379,14 @@ impl EndpointInner {
             }
             SipMessage::Response(resp) => {
                 let id = dialog.id();
+                let reinvite = dialog.inner.is_confirmed();
+                if reinvite
+                    && resp.status_code != StatusCode::Trying
+                    && !DialogId::try_from((resp, super::key::TransactionRole::Client))
+                        .is_ok_and(|received| received == id)
+                {
+                    return;
+                }
                 if resp.call_id_header().map(|h| h.value()).ok() != Some(id.call_id.as_str())
                     || !resp
                         .from_header()
@@ -396,6 +404,9 @@ impl EndpointInner {
                             invite.proceeding = true;
                         }
                     });
+                    if reinvite {
+                        return;
+                    }
                 } else if matches!(
                     resp.status_code,
                     StatusCode::Unauthorized | StatusCode::ProxyAuthenticationRequired
@@ -409,8 +420,14 @@ impl EndpointInner {
                         resp.session_id_header().and_then(|s| s.local_uuid()),
                     );
                     return;
-                } else if self.pending_invites.remove(key).is_none() {
-                    return;
+                } else {
+                    let Some(invite) = self.pending_invites.remove(key) else {
+                        return;
+                    };
+                    if reinvite {
+                        dialog.inner.reinvite_answered(resp.clone(), invite.claim);
+                        return;
+                    }
                 }
                 if let Err(e) = dialog.receive_invite_response(resp) {
                     warn!(%key, error = %e, "invalid INVITE response");
@@ -443,17 +460,27 @@ impl EndpointInner {
                         _ => None,
                     });
                     if let Some(invite) = pending {
-                        drop(invite.claim);
                         if let Some(dialog) = invite.dialog.upgrade() {
-                            let mut state = dialog.state.lock();
-                            let reason = if matches!(t, TransactionTimer::TimerL(_)) {
-                                state.waiting_ack().then_some(TerminatedReason::Timeout)
+                            if dialog.is_confirmed() && !matches!(t, TransactionTimer::TimerL(_)) {
+                                dialog.reinvite_answered(
+                                    crate::sip::Response {
+                                        status_code: StatusCode::RequestTimeout,
+                                        ..Default::default()
+                                    },
+                                    invite.claim,
+                                );
                             } else {
-                                Some(TerminatedReason::UasOther(StatusCode::RequestTimeout))
-                            };
-                            if let Some(reason) = reason {
-                                let end = DialogState::Terminated(state.id().clone(), reason);
-                                dialog.transition_locked(&mut state, end);
+                                drop(invite.claim);
+                                let mut state = dialog.state.lock();
+                                let reason = if matches!(t, TransactionTimer::TimerL(_)) {
+                                    state.waiting_ack().then_some(TerminatedReason::Timeout)
+                                } else {
+                                    Some(TerminatedReason::UasOther(StatusCode::RequestTimeout))
+                                };
+                                if let Some(reason) = reason {
+                                    let end = DialogState::Terminated(state.id().clone(), reason);
+                                    dialog.transition_locked(&mut state, end);
+                                }
                             }
                         }
                     }

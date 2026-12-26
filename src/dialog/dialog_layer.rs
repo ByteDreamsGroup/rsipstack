@@ -260,15 +260,7 @@ impl DialogLayer {
         dialog.inner.lifecycle.lock().sender = self.inner.lifecycle_sender.lock().clone();
         *tx.initial_dialog.lock() = Some(Arc::downgrade(&dialog.inner));
         dialog.inner.reserve_invite(tx)?;
-        self.endpoint.pending_invites.insert(
-            tx.key.clone(),
-            crate::transaction::endpoint::PendingInvite {
-                dialog: Arc::downgrade(&dialog.inner),
-                cseq: tx.original.cseq_header()?.seq()?,
-                proceeding: false,
-                claim: None,
-            },
-        );
+        tx.track_invite(&dialog.inner)?;
         dialog.inner.set_server_connection(tx.connection.clone());
         self.inner
             .dialogs

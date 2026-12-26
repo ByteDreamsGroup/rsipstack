@@ -395,16 +395,7 @@ impl InviteDialog {
             // A reliable provisional has to reserve its PRACK's place in
             // the sending order before the application sees Early.
             if !self.inner.supports_100rel {
-                let claim = tx.invite_reservation.lock().take();
-                self.inner.endpoint_inner.pending_invites.insert(
-                    tx.key.clone(),
-                    crate::transaction::endpoint::PendingInvite {
-                        dialog: Arc::downgrade(&self.inner),
-                        cseq: tx.original.cseq_header()?.seq()?,
-                        proceeding: false,
-                        claim,
-                    },
-                );
+                tx.track_invite(&self.inner)?;
             }
             tx.send().await?;
             self.inner.set_server_connection(tx.connection.clone());

@@ -292,3 +292,111 @@ async fn local_request_behind_confirmation_waits_for_ack() {
         }
     }
 }
+
+#[tokio::test]
+async fn answer_to_our_reinvite_precedes_the_next_request() {
+    for method in [Method::Refer, Method::Invite] {
+        let (mut uas, dialog, tag, mut states) =
+            super::test_invite_arrival_order::confirmed().await;
+        while states.try_recv().is_ok() {}
+        let offer = dialog.prepare_reinvite(None, Some(vec![1])).unwrap();
+        let mut sending = dialog.inner.do_reinvite(offer, Default::default()).boxed();
+        assert!(sending.as_mut().now_or_never().is_none());
+        let request = uas.next_request(Method::Invite);
+        uas.answer(&request, 200, &dialog.id().remote_tag).await;
+        uas.deliver(method.clone(), 2, "next", Some(&tag)).await;
+        assert!(
+            matches!(states.try_recv(), Ok(DialogState::ReinviteAnswered(_, r)) if r.status_code == StatusCode::OK)
+        );
+        assert!(dialog.state().is_confirmed());
+        let mut incoming = uas.next_transaction();
+        let mut handler = dialog.clone();
+        let mut serving = handler.handle(&mut incoming).boxed();
+        assert!(serving.as_mut().now_or_never().is_none());
+        assert!(
+            matches!(states.try_recv(),Ok(DialogState::Refer(_, r, _) | DialogState::Updated(_, r, _)) if r.method == method)
+        );
+    }
+}
+
+#[tokio::test]
+async fn next_reinvite_reserves_before_the_first_ack() {
+    let (mut uas, dialog, _, _states) = super::test_invite_arrival_order::confirmed().await;
+    let offer = dialog.prepare_reinvite(None, Some(vec![1])).unwrap();
+    let mut first = dialog.inner.do_reinvite(offer, Default::default()).boxed();
+    assert!(first.as_mut().now_or_never().is_none());
+    let request = uas.next_request(Method::Invite);
+    uas.answer(&request, 200, &dialog.id().remote_tag).await;
+    let offer = dialog.prepare_reinvite(None, Some(vec![2])).unwrap();
+    let mut second = dialog.inner.do_reinvite(offer, Default::default()).boxed();
+    assert!(second.as_mut().now_or_never().is_none());
+    assert!(uas.wire.try_recv().is_err());
+    assert!(first.await.unwrap().is_some());
+    uas.next_request(Method::Ack);
+    assert!(dialog.prepare_reinvite(None, None).is_err());
+    assert!(second.as_mut().now_or_never().is_none());
+    uas.next_request(Method::Invite);
+}
+
+#[tokio::test]
+async fn reinvite_answer_checks_dialog_and_contact() {
+    for wrong_tag in [true, false] {
+        let (mut uas, dialog, _, mut states) = super::test_invite_arrival_order::confirmed().await;
+        while states.try_recv().is_ok() {}
+        let offer = dialog.prepare_reinvite(None, Some(vec![1])).unwrap();
+        let mut sending = dialog.inner.do_reinvite(offer, Default::default()).boxed();
+        assert!(sending.as_mut().now_or_never().is_none());
+        let request = uas.next_request(Method::Invite);
+        let mut response = uas.endpoint.make_response(&request, StatusCode::OK, None);
+        if wrong_tag {
+            response
+                .to_header_mut()
+                .unwrap()
+                .mut_tag("other".into())
+                .unwrap();
+        } else {
+            response
+                .headers
+                .unique_push(Header::Contact("bad contact".into()));
+        }
+        uas.endpoint
+            .on_received_message(response.into(), uas.conn.clone(), uas.conn.get_addr())
+            .await
+            .unwrap();
+        assert!(states.try_recv().is_err());
+        assert_eq!(dialog.prepare_reinvite(None, None).is_err(), wrong_tag);
+        if wrong_tag {
+            uas.answer(&request, 200, &dialog.id().remote_tag).await;
+            assert!(matches!(
+                states.try_recv(),
+                Ok(DialogState::ReinviteAnswered(..))
+            ));
+        } else {
+            assert!(sending.await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn reinvite_timeout_reports_408() {
+    for proceeding in [true, false] {
+        let (mut uas, dialog, _, mut states) = super::test_invite_arrival_order::confirmed().await;
+        while states.try_recv().is_ok() {}
+        let offer = dialog.prepare_reinvite(None, Some(vec![1])).unwrap();
+        let mut sending = dialog.inner.do_reinvite(offer, Default::default()).boxed();
+        assert!(sending.as_mut().now_or_never().is_none());
+        let request = uas.next_request(Method::Invite);
+        let key = TransactionKey::from_request(&request, TransactionRole::Client).unwrap();
+        if proceeding {
+            uas.answer(&request, 180, &dialog.id().remote_tag).await;
+            uas.expire(TransactionTimer::TimerC(key));
+        } else {
+            uas.expire(TransactionTimer::TimerB(key));
+        }
+        assert!(
+            matches!(states.try_recv(),Ok(DialogState::ReinviteAnswered(_,r)) if r.status_code == StatusCode::RequestTimeout && r.headers.is_empty())
+        );
+        assert!(dialog.state().is_confirmed());
+        assert!(dialog.prepare_reinvite(None, None).is_ok());
+    }
+}

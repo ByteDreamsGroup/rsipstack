@@ -532,6 +532,7 @@ fn state_name(state: &DialogState) -> &'static str {
         DialogState::WaitAck(_, _) => "WaitAck",
         DialogState::Confirmed(_, _) => "Confirmed",
         DialogState::Updated(_, _, _) => "Updated",
+        DialogState::ReinviteAnswered(..) => "ReinviteAnswered",
         DialogState::Publish(_, _, _) => "Publish",
         DialogState::Notify(_, _, _) => "Notify",
         DialogState::Info(_, _, _) => "Info",

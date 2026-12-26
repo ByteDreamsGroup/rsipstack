@@ -207,7 +207,7 @@ pub struct Transaction {
     retransmission: bool,
     request_written: bool,
     is_cleaned_up: bool,
-    pub(crate) invite_reservation: Mutex<Option<InviteReservation>>,
+    invite_reservation: Mutex<Option<InviteReservation>>,
 }
 
 impl Transaction {
@@ -266,6 +266,28 @@ impl Transaction {
         tx.endpoint_inner
             .attach_transaction(&tx.key, tx.tu_sender.clone());
         tx
+    }
+
+    pub(crate) fn track_invite(
+        &self,
+        dialog: &Arc<crate::dialog::dialog::DialogInner>,
+    ) -> Result<()> {
+        // An offerless re-INVITE stays reserved until its ACK carries the answer.
+        let claim = if self.role() == TransactionRole::Client && !self.defer_success_ack {
+            self.invite_reservation.lock().take()
+        } else {
+            None
+        };
+        self.endpoint_inner.pending_invites.insert(
+            self.key.clone(),
+            super::endpoint::PendingInvite {
+                dialog: Arc::downgrade(dialog),
+                cseq: self.original.cseq_header()?.seq()?,
+                proceeding: false,
+                claim,
+            },
+        );
+        Ok(())
     }
 
     pub(crate) fn reserve_invite(

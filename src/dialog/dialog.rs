@@ -164,6 +164,8 @@ pub enum DialogState {
     Early(DialogId, crate::sip::Response),
     WaitAck(DialogId, crate::sip::Response),
     Confirmed(DialogId, crate::sip::Response),
+    /// Final response to a local offer, including a timeout.
+    ReinviteAnswered(DialogId, Response),
     Updated(DialogId, crate::sip::Request, TransactionHandle),
     Publish(DialogId, crate::sip::Request, TransactionHandle),
     Notify(DialogId, crate::sip::Request, TransactionHandle),
@@ -452,6 +454,7 @@ impl DialogState {
             | DialogState::Early(id, _)
             | DialogState::WaitAck(id, _)
             | DialogState::Confirmed(id, _)
+            | DialogState::ReinviteAnswered(id, _)
             | DialogState::Updated(id, _, _)
             | DialogState::Publish(id, _, _)
             | DialogState::Notify(id, _, _)
@@ -1431,13 +1434,31 @@ impl DialogInner {
         })
     }
 
+    pub(crate) fn reinvite_answered(&self, response: Response, claim: Option<InviteReservation>) {
+        let mut state = self.state.lock();
+        if !state.is_confirmed() {
+            return;
+        }
+        self.invite_ack.lock().replace(InviteAck::new());
+        drop(claim);
+        if response.status_code.kind() == StatusCodeKind::Successful
+            && self.refresh_target_from_response(&response).is_err()
+        {
+            return;
+        }
+        let answered = DialogState::ReinviteAnswered(state.id().clone(), response);
+        self.transition_locked(&mut state, answered);
+    }
+
     async fn send_dialog_request(
         &self,
         request: Request,
-        options: Option<super::reinvite::ReinviteOptions>,
+        reinvite: Option<(&Arc<Self>, super::reinvite::ReinviteOptions)>,
         mut send_guard: Option<AsyncMutexGuard<'_, ()>>,
         reservation: Option<InviteReservation>,
     ) -> Result<Option<Response>> {
+        let (dialog, options) = reinvite.unzip();
+        let gate = super::reinvite::AckGuard(dialog.map(Arc::as_ref));
         let method = request.method().to_owned();
         let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
         // RFC 5626 flow affinity: deliver in-dialog requests to the remote
@@ -1452,6 +1473,9 @@ impl DialogInner {
         tx.defer_success_ack = options.as_ref().is_some_and(|o| o.answer_handler.is_some());
         tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
         tx.set_invite_reservation(reservation);
+        if let Some(dialog) = dialog {
+            tx.track_invite(dialog)?;
+        }
 
         // A live flow supplies its actual peer address to before_send.
         if method == Method::Cancel && tx.connection.is_none() {
@@ -1658,26 +1682,12 @@ impl DialogInner {
                     if matches!(
                         status,
                         StatusCode::ProxyAuthenticationRequired | StatusCode::Unauthorized
-                    ) && !options
-                        .as_ref()
-                        .is_some_and(|o| o.cancellation.is_cancelled())
-                    {
-                        if !auth.should_answer(&resp) {
-                            debug!(
-                                id = self.id.lock().to_string(),
-                                "received {} response after auth sent", status
-                            );
-                            // A failed in-dialog request does not undo the
-                            // established session (RFC 3261 sections 12/14.1).
-                            if !self.terminate_unless_established() {
-                                if method != Method::PRack {
-                                    self.clear_remote_reliable();
-                                }
-                                return Ok(Some(resp));
-                            }
-                            break;
-                        }
-                        if let Some(cred) = &self.credential {
+                    ) {
+                        let retry = !options
+                            .as_ref()
+                            .is_some_and(|o| o.cancellation.is_cancelled())
+                            && auth.should_answer(&resp);
+                        if let Some(cred) = self.credential.as_ref().filter(|_| retry) {
                             let new_seq = if method == Method::Cancel {
                                 tx.original.cseq_header()?.seq()?
                             } else {
@@ -1689,6 +1699,9 @@ impl DialogInner {
                                 options.as_ref().is_some_and(|o| o.answer_handler.is_some());
                             tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
                             self.reserve_invite(&tx)?;
+                            if let Some(dialog) = dialog {
+                                tx.track_invite(dialog)?;
+                            }
                             tx.send().await?;
                             cancel_watch = options.as_ref().map(|o| {
                                 super::reinvite::RequestCancellation::new(
@@ -1697,21 +1710,14 @@ impl DialogInner {
                                 )
                             });
                             continue;
-                        } else {
-                            debug!(
-                                id = self.id.lock().to_string(),
-                                "received 407 response without auth option"
-                            );
-                            // Return the final challenge to the application;
-                            // the established dialog remains available for
-                            // another operation or normal call teardown.
-                            if !self.terminate_unless_established() {
-                                if method != Method::PRack {
-                                    self.clear_remote_reliable();
-                                }
-                                return Ok(Some(resp));
+                        }
+                        if dialog.is_some() && self.credential.is_some() {
+                            self.reinvite_answered(resp.clone(), None);
+                        } else if self.terminate_unless_established() {
+                            if retry {
+                                continue;
                             }
-                            continue;
+                            break;
                         }
                     }
 
@@ -1723,17 +1729,22 @@ impl DialogInner {
                     if Self::is_target_refresh(&method)
                         && status.kind() == StatusCodeKind::Successful
                     {
-                        self.refresh_target_from_response(&resp)?;
+                        if dialog.is_some() {
+                            // The endpoint already refreshed the target. Only
+                            // return the parse error, never undo a later refresh.
+                            if let Err(e) = Self::parse_target_refresh_contact(&resp) {
+                                gate.finish();
+                                return Err(e);
+                            }
+                        } else {
+                            self.refresh_target_from_response(&resp)?;
+                        }
                     }
                     if !matches!(method, Method::PRack) {
                         self.clear_remote_reliable();
                     }
                     if let Some(options) = &options {
                         if status.kind() == StatusCodeKind::Successful {
-                            let gate = options.answer_handler.as_ref().map(|_| {
-                                self.invite_ack.lock().replace(InviteAck::new());
-                                super::reinvite::AckGuard(Some(self))
-                            });
                             let answer = if let Some(handler) = &options.answer_handler {
                                 self.answer_reinvite(&mut tx, &resp, handler).await
                             } else {
@@ -1751,20 +1762,16 @@ impl DialogInner {
                                         id,
                                         TerminatedReason::UacOther(StatusCode::NotAcceptableHere),
                                     ));
-                                    if let Some(gate) = gate {
-                                        gate.finish();
-                                    }
+                                    gate.finish();
                                     self.send_request(Method::Bye, None, None).await.ok();
-                                } else if let Some(gate) = gate {
+                                } else {
                                     gate.finish();
                                 }
                                 return Err(error);
                             }
-                            if let Some(gate) = gate {
-                                gate.finish();
-                            }
                         }
                     }
+                    gate.finish();
                     return Ok(Some(resp));
                 }
                 _ => break,
@@ -1817,7 +1824,7 @@ impl DialogInner {
     }
 
     pub(super) async fn do_reinvite(
-        &self,
+        self: &Arc<Self>,
         mut request: Request,
         options: super::reinvite::ReinviteOptions,
     ) -> Result<Option<Response>> {
@@ -1834,9 +1841,14 @@ impl DialogInner {
         request
             .cseq_header_mut()?
             .mut_seq(self.increment_local_seq())?;
-        self.send_dialog_request(request, Some(options), Some(guard), Some(reservation))
-            .boxed()
-            .await
+        self.send_dialog_request(
+            request,
+            Some((self, options)),
+            Some(guard),
+            Some(reservation),
+        )
+        .boxed()
+        .await
     }
 
     /// Asked while holding `outgoing`, so that no BYE gets ahead of the INVITE.
@@ -1996,7 +2008,8 @@ impl DialogInner {
             DialogState::Confirmed(_, _) => DialogSnapshotState::Confirmed,
             DialogState::Terminated(_, _) => DialogSnapshotState::Terminated,
 
-            DialogState::Updated(_, _, _)
+            DialogState::ReinviteAnswered(_, _)
+            | DialogState::Updated(_, _, _)
             | DialogState::Publish(_, _, _)
             | DialogState::Notify(_, _, _)
             | DialogState::Refer(_, _, _)
@@ -2364,7 +2377,8 @@ impl DialogInner {
         }
         // In-dialog request events do not change the established lifecycle state.
         match state {
-            DialogState::Updated(_, _, _)
+            DialogState::ReinviteAnswered(_, _)
+            | DialogState::Updated(_, _, _)
             | DialogState::Notify(_, _, _)
             | DialogState::Info(_, _, _)
             | DialogState::Options(_, _, _)
@@ -2503,6 +2517,7 @@ impl core::fmt::Display for DialogState {
             DialogState::Early(id, _) => write!(f, "{}(Early)", id),
             DialogState::WaitAck(id, _) => write!(f, "{}(WaitAck)", id),
             DialogState::Confirmed(id, _) => write!(f, "{}(Confirmed)", id),
+            DialogState::ReinviteAnswered(id, _) => write!(f, "{}(ReinviteAnswered)", id),
             DialogState::Updated(id, _, _) => write!(f, "{}(Updated)", id),
             DialogState::Publish(id, _, _) => write!(f, "{}(Publish)", id),
             DialogState::Notify(id, _, _) => write!(f, "{}(Notify)", id),

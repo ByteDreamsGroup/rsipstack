@@ -14,7 +14,7 @@ use futures::FutureExt;
 use std::time::Duration;
 
 /// A UAS whose initial INVITE is answered and confirmed.
-async fn confirmed() -> (Uas, InviteDialog, String, DialogStateReceiver) {
+pub(super) async fn confirmed() -> (Uas, InviteDialog, String, DialogStateReceiver) {
     confirmed_with_option(Default::default()).await
 }
 
