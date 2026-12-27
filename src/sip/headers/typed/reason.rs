@@ -1,5 +1,5 @@
 use super::parse_helpers::{
-    is_token, split_generic_param, unescape_quoted_pairs, write_quoted_escaped,
+    is_token, next_generic_param, unescape_quoted_pairs, write_quoted_escaped,
 };
 use crate::prelude::*;
 use crate::sip::{Error, Header, Param};
@@ -91,8 +91,7 @@ impl Reason {
             text: None,
             ext: Vec::new(),
         };
-        while let Some((name, value, tail)) = split_generic_param(rest)? {
-            rest = tail;
+        while let Some((name, value)) = next_generic_param(&mut rest)? {
             match name.as_str() {
                 "cause" => {
                     let invalid = || Error::ParseError("Reason: invalid or repeated cause".into());

@@ -103,11 +103,14 @@ pub(super) fn is_token(s: &str) -> bool {
         })
 }
 
-/// Split the next `;name=value` (RFC 3261 generic-param) off `s`. The name
-/// comes back in lowercase, and a quoted value keeps its quotes so it can be
-/// written back verbatim. A comma ends the last parameter and stays in the rest.
-pub(super) fn split_generic_param(s: &str) -> Result<Option<(String, Option<&str>, &str)>, Error> {
-    let Some(param) = s.strip_prefix(';') else {
+/// Take the next `;name=value` (RFC 3261 generic-param) from the front of
+/// `rest`. The name comes back in lowercase, and a quoted value keeps its
+/// quotes so it can be written back verbatim. A comma ends the last parameter
+/// and stays in `rest`.
+pub(super) fn next_generic_param<'a>(
+    rest: &mut &'a str,
+) -> Result<Option<(String, Option<&'a str>)>, Error> {
+    let Some(param) = rest.strip_prefix(';') else {
         return Ok(None);
     };
     let (name, after) = param.split_at(param.find(['=', ';', ',']).unwrap_or(param.len()));
@@ -122,7 +125,8 @@ pub(super) fn split_generic_param(s: &str) -> Result<Option<(String, Option<&str
         }
         None => (None, after),
     };
-    Ok(Some((name, value, tail)))
+    *rest = tail;
+    Ok(Some((name, value)))
 }
 
 // A generic-param value is a token, a host or a quoted string. A quoted
@@ -160,10 +164,9 @@ pub(super) fn parse_delta_seconds(s: &str, header: &str) -> Result<(u32, Vec<Par
     }
     let seconds = digits.parse().map_err(|_| invalid())?;
     let mut params = Vec::new();
-    while let Some((name, value, tail)) = split_generic_param(rest)? {
+    while let Some((name, value)) = next_generic_param(&mut rest)? {
         // Extension names have no URI-specific meaning here.
         params.push(Param::Other(name.into(), value.map(Into::into)));
-        rest = tail;
     }
     if !rest.is_empty() {
         return Err(Error::ParseError(format!("{header}: expected one value")));
