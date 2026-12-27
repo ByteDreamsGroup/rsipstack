@@ -8,6 +8,7 @@ use crate::{
     },
     Result,
 };
+use alloc::collections::BTreeMap;
 use bytes::{Buf, BytesMut};
 use core::time::Duration;
 use memchr::memmem;
@@ -110,6 +111,40 @@ impl Encoder<SipMessage> for SipCodec {
     }
 }
 
+/// How far the peer's requests are ahead of the messages that wait to be written.
+#[derive(Default)]
+struct Unread {
+    /// Bytes of requests received so far.
+    received: u64,
+    /// `received` when each waiting message was handed over, oldest first.
+    waiting: BTreeMap<u64, u64>,
+    next_id: u64,
+}
+
+/// A message that waits to be written, until its send ends or is dropped.
+struct Waiting<'a> {
+    unread: &'a SyncMutex<Unread>,
+    id: u64,
+}
+
+impl<'a> Waiting<'a> {
+    fn new(unread: &'a SyncMutex<Unread>) -> Self {
+        let mut state = unread.lock();
+        let id = state.next_id;
+        state.next_id += 1;
+        let received = state.received;
+        state.waiting.insert(id, received);
+        drop(state);
+        Self { unread, id }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.unread.lock().waiting.remove(&self.id);
+    }
+}
+
 pub struct StreamConnectionInner<R, W>
 where
     R: AsyncRead + Unpin + Send,
@@ -119,8 +154,7 @@ where
     pub remote_addr: SipAddr,
     pub read_half: Mutex<Option<R>>,
     pub write_half: Mutex<Option<W>>,
-    received: SyncMutex<u64>,
-    writing_since: SyncMutex<Option<u64>>,
+    unread: SyncMutex<Unread>,
     too_slow: CancellationToken,
 }
 
@@ -135,8 +169,7 @@ where
             remote_addr,
             read_half: Mutex::new(Some(read_half)),
             write_half: Mutex::new(Some(write_half)),
-            received: SyncMutex::new(0),
-            writing_since: SyncMutex::new(None),
+            unread: SyncMutex::new(Unread::default()),
             too_slow: CancellationToken::new(),
         }
     }
@@ -157,27 +190,18 @@ where
     }
 
     pub async fn send_raw(&self, data: &[u8]) -> Result<()> {
-        // Clear the count before releasing the writer, even if the send is dropped.
-        struct Writing<'a>(&'a SyncMutex<Option<u64>>);
-        impl Drop for Writing<'_> {
-            fn drop(&mut self) {
-                *self.0.lock() = None;
-            }
-        }
-
-        let received = *self.received.lock();
-        let mut write_half = self.write_half.lock().await;
-        let writer = write_half
-            .as_mut()
-            .ok_or_else(|| crate::Error::Error("Connection closed".into()))?;
-        *self.writing_since.lock() = Some(received);
-        let _writing = Writing(&self.writing_since);
+        let _waiting = Waiting::new(&self.unread);
         let write = async {
+            let mut write_half = self.write_half.lock().await;
+            // The send before may have given up with half a message written.
+            let writer = match write_half.as_mut() {
+                Some(writer) if !self.too_slow.is_cancelled() => writer,
+                _ => return Err(crate::Error::Error("Connection closed".into())),
+            };
             writer.write_all(data).await?;
             writer.flush().await?;
             Ok(())
         };
-        // Asked with the writer in hand: the send before may have left half a message.
         tokio::select! {
             biased;
             _ = self.too_slow.cancelled() => Err(crate::Error::Error("Connection closed".into())),
@@ -187,11 +211,10 @@ where
 
     fn received_request(&self, len: usize) -> Result<()> {
         let too_slow = {
-            let mut received = self.received.lock();
-            *received += (len as u64).max(MIN_REQUEST_SIZE);
-            self.writing_since
-                .lock()
-                .is_some_and(|since| *received - since > MAX_UNREAD_REQUEST_BYTES)
+            let mut unread = self.unread.lock();
+            unread.received += (len as u64).max(MIN_REQUEST_SIZE);
+            let oldest = unread.waiting.values().next();
+            oldest.is_some_and(|since| unread.received - since > MAX_UNREAD_REQUEST_BYTES)
         };
         if too_slow {
             self.too_slow.cancel();

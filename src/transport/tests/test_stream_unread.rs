@@ -42,8 +42,13 @@ async fn only_a_pending_write_limits_incoming_requests() -> Result<()> {
         let (writer, mut peer) = tokio::io::duplex(1);
         let stream = StreamConnectionInner::new(addr.clone(), addr, requests.as_bytes(), writer);
         let (sender, events) = unbounded_channel();
-        let mut send = Box::pin(stream.send_raw(b"ab"));
-        assert!(futures::poll!(send.as_mut()).is_pending());
+        let mut first = Box::pin(stream.send_raw(b"ab"));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let mut next = Box::pin(stream.send_raw(b"c"));
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        // The first message is out. The next one waits and has not taken the writer yet.
+        assert_eq!(peer.read_u8().await?, b'a');
+        first.await?;
         if pending {
             // The ACK headers put the last request over 2 MiB.
             assert!(stream
@@ -51,15 +56,15 @@ async fn only_a_pending_write_limits_incoming_requests() -> Result<()> {
                 .await
                 .is_err());
             assert_eq!(events.len(), 63);
-            assert!(timeout(Duration::from_secs(1), send)
+            assert!(timeout(Duration::from_secs(1), next)
                 .await
                 .unwrap()
                 .is_err());
             // The writer is ready again, but the connection has ended.
-            assert_eq!(peer.read_u8().await?, b'a');
-            assert!(stream.send_raw(b"c").await.is_err());
+            assert_eq!(peer.read_u8().await?, b'b');
+            assert!(stream.send_raw(b"d").await.is_err());
         } else {
-            drop(send);
+            drop(next);
             stream.serve_loop(sender, conn, Duration::ZERO).await?;
             assert_eq!(events.len(), 64);
         }
@@ -199,13 +204,14 @@ mod tls {
         assert!(futures::poll!(&mut waiting).is_pending());
         peer.write_all(OPTIONS.repeat(2049).as_bytes()).await?;
         peer.flush().await?;
-        assert!(timeout(limit, writing)
-            .await
-            .expect("write still blocked")
-            .is_err());
+        // The queued reply ends although the first send still holds the writer.
         assert!(timeout(limit, waiting)
             .await
             .expect("reply still queued")
+            .is_err());
+        assert!(timeout(limit, writing)
+            .await
+            .expect("write still blocked")
             .is_err());
         timeout(limit, closed.cancelled())
             .await
