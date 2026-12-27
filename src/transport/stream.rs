@@ -1,3 +1,4 @@
+use crate::platform::{sync::Mutex as SyncMutex, CancellationToken};
 use crate::sip::prelude::{HasHeaders, HeadersExt};
 use crate::sip::SipMessage;
 use crate::{
@@ -15,7 +16,10 @@ use tokio::{
     sync::Mutex,
 };
 use tokio_util::codec::{Decoder, Encoder};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
+
+const MIN_REQUEST_SIZE: u64 = 1024;
+const MAX_UNREAD_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) const MAX_SIP_MESSAGE_SIZE: usize = 65535;
 
@@ -113,7 +117,10 @@ where
     pub local_addr: SipAddr,
     pub remote_addr: SipAddr,
     pub read_half: Mutex<Option<R>>,
-    pub write_half: Mutex<W>,
+    pub write_half: Mutex<Option<W>>,
+    received: SyncMutex<u64>,
+    writing_since: SyncMutex<Option<u64>>,
+    too_slow: CancellationToken,
 }
 
 impl<R, W> StreamConnectionInner<R, W>
@@ -126,7 +133,10 @@ where
             local_addr,
             remote_addr,
             read_half: Mutex::new(Some(read_half)),
-            write_half: Mutex::new(write_half),
+            write_half: Mutex::new(Some(write_half)),
+            received: SyncMutex::new(0),
+            writing_since: SyncMutex::new(None),
+            too_slow: CancellationToken::new(),
         }
     }
 
@@ -142,11 +152,51 @@ where
             raw_message = ?msg.to_string(),
             "stream send"
         );
-        send_to_stream(&self.write_half, msg).await
+        self.send_raw(&msg.to_bytes()).await
     }
 
     pub async fn send_raw(&self, data: &[u8]) -> Result<()> {
-        send_raw_to_stream(&self.write_half, data).await
+        // Clear the count before releasing the writer, even if the send is dropped.
+        struct Writing<'a>(&'a SyncMutex<Option<u64>>);
+        impl Drop for Writing<'_> {
+            fn drop(&mut self) {
+                *self.0.lock() = None;
+            }
+        }
+
+        let received = *self.received.lock();
+        let write = async {
+            let mut lock = self.write_half.lock().await;
+            let writer = lock
+                .as_mut()
+                .ok_or_else(|| crate::Error::Error("Connection closed".into()))?;
+            *self.writing_since.lock() = Some(received);
+            let _writing = Writing(&self.writing_since);
+            writer.write_all(data).await?;
+            writer.flush().await?;
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            _ = self.too_slow.cancelled() => Err(crate::Error::Error("Connection closed".into())),
+            result = write => result,
+        }
+    }
+
+    fn received_request(&self, len: usize) -> Result<()> {
+        let too_slow = {
+            let mut received = self.received.lock();
+            *received += (len as u64).max(MIN_REQUEST_SIZE);
+            self.writing_since
+                .lock()
+                .is_some_and(|since| *received - since > MAX_UNREAD_REQUEST_BYTES)
+        };
+        if too_slow {
+            self.too_slow.cancel();
+            error!(remote = %self.remote_addr, "Closing connection: peer keeps sending requests without reading");
+            return Err(crate::Error::Error("Peer is not reading".into()));
+        }
+        Ok(())
     }
 
     pub async fn serve_loop(
@@ -187,9 +237,15 @@ where
                 StreamRead::Data(Ok(n)) => {
                     buffer.extend_from_slice(&read_buf[0..n]);
 
+                    let mut remaining = buffer.len();
                     while let Some(msg) = codec.decode(&mut buffer)? {
+                        let len = remaining - buffer.len();
+                        remaining = buffer.len();
                         match msg {
                             SipCodecType::Message(sip_msg) => {
+                                if matches!(sip_msg, SipMessage::Request(_)) {
+                                    self.received_request(len)?;
+                                }
                                 info!(src = %remote_addr, raw_message = ?sip_msg.to_string(), "received message");
                                 let remote_socket_addr = remote_addr.get_socketaddr()?;
                                 let sip_msg = SipConnection::update_msg_received(
@@ -224,7 +280,13 @@ where
     }
 
     pub async fn close(&self) -> Result<()> {
-        let mut write_half = self.write_half.lock().await;
+        let Some(mut write_half) = self.write_half.lock().await.take() else {
+            return Ok(());
+        };
+        // TLS shutdown would wait for the peer to read the buffered data.
+        if self.too_slow.is_cancelled() {
+            return Ok(());
+        }
         write_half
             .shutdown()
             .await

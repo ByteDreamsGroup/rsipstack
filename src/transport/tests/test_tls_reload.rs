@@ -45,6 +45,8 @@ pub(super) fn generate_test_cert(
             &format!("/CN={}", subject_cn),
             "-addext",
             "subjectAltName=DNS:localhost",
+            "-addext",
+            "basicConstraints=CA:FALSE",
         ])
         .output()?;
 
