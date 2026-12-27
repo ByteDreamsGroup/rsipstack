@@ -198,6 +198,7 @@ mod tls {
         let mut waiting = std::pin::pin!(tx.reply(StatusCode::OK));
         assert!(futures::poll!(&mut waiting).is_pending());
         peer.write_all(OPTIONS.repeat(2049).as_bytes()).await?;
+        peer.flush().await?;
         assert!(timeout(limit, writing)
             .await
             .expect("write still blocked")
@@ -209,6 +210,10 @@ mod tls {
         timeout(limit, closed.cancelled())
             .await
             .expect("TLS close waited for the peer to read");
+        // The socket is released although a handle of the connection is left.
+        let _ = timeout(limit, tokio::io::copy(&mut peer, &mut tokio::io::sink()))
+            .await
+            .expect("socket still open");
         assert!(conn.send_raw(b"late").await.is_err());
 
         other

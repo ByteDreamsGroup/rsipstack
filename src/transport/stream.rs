@@ -18,6 +18,7 @@ use tokio::{
 use tokio_util::codec::{Decoder, Encoder};
 use tracing::{debug, error, info, warn};
 
+// The least that a request counts: a waiting answer costs memory at any length.
 const MIN_REQUEST_SIZE: u64 = 1024;
 const MAX_UNREAD_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -165,17 +166,18 @@ where
         }
 
         let received = *self.received.lock();
+        let mut write_half = self.write_half.lock().await;
+        let writer = write_half
+            .as_mut()
+            .ok_or_else(|| crate::Error::Error("Connection closed".into()))?;
+        *self.writing_since.lock() = Some(received);
+        let _writing = Writing(&self.writing_since);
         let write = async {
-            let mut lock = self.write_half.lock().await;
-            let writer = lock
-                .as_mut()
-                .ok_or_else(|| crate::Error::Error("Connection closed".into()))?;
-            *self.writing_since.lock() = Some(received);
-            let _writing = Writing(&self.writing_since);
             writer.write_all(data).await?;
             writer.flush().await?;
             Ok(())
         };
+        // Asked with the writer in hand: the send before may have left half a message.
         tokio::select! {
             biased;
             _ = self.too_slow.cancelled() => Err(crate::Error::Error("Connection closed".into())),
@@ -280,17 +282,16 @@ where
     }
 
     pub async fn close(&self) -> Result<()> {
-        let Some(mut write_half) = self.write_half.lock().await.take() else {
-            return Ok(());
-        };
+        let mut write_half = self.write_half.lock().await;
         // TLS shutdown would wait for the peer to read the buffered data.
         if self.too_slow.is_cancelled() {
-            return Ok(());
+            *write_half = None;
         }
-        write_half
-            .shutdown()
-            .await
-            .map_err(|e| crate::Error::Error(format!("Failed to shutdown write half: {}", e)))?;
+        if let Some(writer) = write_half.as_mut() {
+            writer.shutdown().await.map_err(|e| {
+                crate::Error::Error(format!("Failed to shutdown write half: {}", e))
+            })?;
+        }
         Ok(())
     }
 }
