@@ -7,3 +7,4 @@ pub mod test_udp;
 pub mod test_via_received;
 
 pub mod test_message_framing;
+pub mod test_stream_unread;
