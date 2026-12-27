@@ -5,10 +5,7 @@ use super::DialogId;
 use crate::platform::CancellationToken;
 use crate::prelude::*;
 use crate::sip::{Header, Request};
-use crate::{
-    transaction::transaction::{Transaction, TransactionEvent},
-    Result,
-};
+use crate::{transaction::transaction::Transaction, Result};
 use tracing::{debug, warn};
 
 /// Server-side INVITE Dialog (UAS)
@@ -240,14 +237,8 @@ impl ServerInviteDialog {
 
     /// Reject the incoming INVITE request
     ///
-    /// Sends a reject response to reject the incoming INVITE request.
-    /// Sends a 603 Decline by default, or a custom status code if provided.
-    /// This terminates the dialog creation process.
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(())` - Response sent successfully
-    /// * `Err(Error)` - Failed to send response or transaction terminated
+    /// Defaults to 603 Decline. Once a final response has been queued,
+    /// a later rejection leaves the dialog unchanged.
     ///
     /// # Examples
     ///
@@ -265,33 +256,7 @@ impl ServerInviteDialog {
         code: Option<crate::sip::StatusCode>,
         reason: Option<String>,
     ) -> Result<()> {
-        if self.inner.is_terminated() || self.inner.is_confirmed() {
-            return Ok(());
-        }
-        {
-            let state = self.inner.state.lock();
-            if state.is_terminated() || state.is_confirmed() {
-                return Ok(());
-            }
-            self.inner.record_local_termination();
-        }
-        debug!(id=%self.id(), ?code, ?reason, "rejecting dialog");
-        let headers = reason.map(|reason| vec![crate::sip::Header::Reason(reason.into())]);
-        let resp = self.inner.make_response(
-            &self.initial_request(),
-            code.unwrap_or(crate::sip::StatusCode::Decline),
-            headers,
-            None,
-        );
-        self.inner
-            .tu_sender
-            .send(TransactionEvent::Respond(resp))
-            .ok();
-        self.inner.transition(DialogState::Terminated(
-            self.id(),
-            TerminatedReason::UasDecline,
-        ));
-        Ok(())
+        InviteDialog::from(self.clone()).reject(code, reason)
     }
 
     /// Send a BYE request to terminate the dialog.
@@ -428,7 +393,7 @@ impl ServerInviteDialog {
     /// # Returns
     ///
     /// * `Ok(Some(Response))` - Response to the UPDATE
-    /// * `Ok(None)` - Dialog not confirmed, no request sent
+    /// * `Ok(None)` - Dialog not confirmed, or its BYE was already sent; no request sent
     /// * `Err(Error)` - Failed to send UPDATE
     ///
     /// # Examples
@@ -474,7 +439,7 @@ impl ServerInviteDialog {
     /// # Returns
     ///
     /// * `Ok(Some(Response))` - Response to the INFO
-    /// * `Ok(None)` - Dialog not confirmed, no request sent
+    /// * `Ok(None)` - Dialog not confirmed, or its BYE was already sent; no request sent
     /// * `Err(Error)` - Failed to send INFO
     ///
     /// # Examples

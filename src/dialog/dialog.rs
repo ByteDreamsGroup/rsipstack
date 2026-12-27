@@ -1692,6 +1692,9 @@ impl DialogInner {
                                 tx.original.cseq_header()?.seq()?
                             } else {
                                 send_guard = Some(self.outgoing.lock().await);
+                                if !self.can_send(&method) {
+                                    return Ok(Some(resp));
+                                }
                                 self.increment_local_seq()
                             };
                             tx = handle_client_authenticate(new_seq, &tx, resp, cred).await?;
@@ -1813,7 +1816,7 @@ impl DialogInner {
             } else {
                 Some(self.outgoing.lock().await)
             };
-            if method == Method::Invite && !self.can_send_invite() {
+            if !self.can_send(&method) {
                 return Ok(None);
             }
             let request = self.make_request(method.clone(), None, None, None, headers, body)?;
@@ -1834,7 +1837,7 @@ impl DialogInner {
         let reservation = InviteReservation::acquire(&self.invite_usage, TransactionRole::Client)
             .map_err(|_| self.invite_pending_error())?;
         let guard = self.outgoing.lock().await;
-        if !self.can_send_invite() {
+        if !self.can_send(&Method::Invite) {
             return Err(crate::Error::Error(
                 "re-INVITE requires a session that has not ended".into(),
             ));
@@ -1848,9 +1851,25 @@ impl DialogInner {
             .await
     }
 
-    /// Asked while holding `outgoing`, so that no BYE gets ahead of the INVITE.
-    fn can_send_invite(&self) -> bool {
-        !self.is_terminated() && !self.bye_sent.load(Ordering::SeqCst)
+    /// Asked while holding `outgoing`, so that no BYE gets ahead of the request.
+    /// NOTIFY and SUBSCRIBE can belong to a subscription that outlives the
+    /// session (RFC 5057 §5.5).
+    fn can_send(&self, method: &Method) -> bool {
+        !matches!(
+            method,
+            Method::Invite
+                | Method::Update
+                | Method::Info
+                | Method::Options
+                | Method::Refer
+                | Method::Message
+        ) || !self.is_session_over()
+    }
+
+    /// Whether either side has ended the session. Our BYE does so once it is
+    /// sent, although the dialog is confirmed until its answer (RFC 5407 §2).
+    pub(super) fn is_session_over(&self) -> bool {
+        self.is_terminated() || self.bye_sent.load(Ordering::SeqCst)
     }
 
     pub(super) fn invite_pending_error(&self) -> crate::Error {
@@ -2258,7 +2277,29 @@ impl DialogInner {
                 .unwrap_or_else(super::lifecycle::LifecycleTime::now),
             super::lifecycle::DialogLifecycleKind::RemoteByeReceived,
         );
-        self.transition_locked(&mut state, DialogState::Terminated(id, reason));
+        self.terminate_with_pending_invite(&mut state, id, reason);
+    }
+
+    // A BYE or a failed in-dialog request may end the call before its
+    // initial INVITE has an answer. A dropped transaction cannot receive
+    // the 487, but must not prevent teardown or the response to the BYE.
+    pub(super) fn terminate_with_pending_invite(
+        &self,
+        state: &mut DialogState,
+        id: DialogId,
+        reason: TerminatedReason,
+    ) {
+        if self.role == TransactionRole::Server && state.can_cancel() {
+            let initial = self.initial_request.lock().clone();
+            if initial.method == Method::Invite {
+                let response =
+                    self.make_response(&initial, StatusCode::RequestTerminated, None, None);
+                self.tu_sender
+                    .send(TransactionEvent::Respond(response))
+                    .ok();
+            }
+        }
+        self.transition_locked(state, DialogState::Terminated(id, reason));
     }
 
     /// Queue a provisional response or the initial 200 and publish its state
@@ -2307,6 +2348,22 @@ impl DialogInner {
         }
     }
 
+    pub(super) fn reject_initial_invite(&self, response: Response) {
+        let id = self.id.lock().clone();
+        let mut state = self.state.lock();
+        if !state.can_cancel() {
+            return;
+        }
+        self.record_local_termination();
+        self.tu_sender
+            .send(TransactionEvent::Respond(response))
+            .ok();
+        self.transition_locked(
+            &mut state,
+            DialogState::Terminated(id, TerminatedReason::UasDecline),
+        );
+    }
+
     /// Only the initial INVITE transaction can supply this ACK. Publish the
     /// answer before notifying observers, preserving the INVITE response.
     pub(super) fn confirm_initial_ack(&self, ack: Request) {
@@ -2322,8 +2379,7 @@ impl DialogInner {
     /// application has accepted (RFC 3261 §9.2). Decided under the state lock
     /// `accept()` takes, so a racing `accept()` is either seen here or sees
     /// `Terminated` and queues no 200. Returns whether the INVITE is answered
-    /// with 487. That includes a dialog that has already ended, such as by an
-    /// early BYE, which stays as it is.
+    /// with 487.
     pub(super) fn terminate_from_remote_cancel(
         &self,
         id: DialogId,
@@ -2331,11 +2387,8 @@ impl DialogInner {
         source: Option<SipAddr>,
     ) -> bool {
         let mut state = self.state.lock();
-        if state.waiting_ack() || state.is_confirmed() {
+        if !state.can_cancel() {
             return false;
-        }
-        if state.is_terminated() {
-            return true;
         }
 
         *self.remote_termination_request.lock() = Some(Box::new((request, source)));
@@ -2378,10 +2431,7 @@ impl DialogInner {
         if state.is_confirmed() || state.waiting_ack() {
             return false;
         }
-        self.transition_locked(
-            &mut state,
-            DialogState::Terminated(id, TerminatedReason::ProxyAuthRequired),
-        );
+        self.terminate_with_pending_invite(&mut state, id, TerminatedReason::ProxyAuthRequired);
         true
     }
 
@@ -2427,6 +2477,16 @@ impl DialogInner {
         // the INVITE's 487, or a second Terminated from a racing teardown)
         // are neither applied nor broadcast: observers already saw Terminated.
         if let DialogState::Terminated(id, _) = &*old_state {
+            // A REFER subscription can outlive the call (RFC 5057 §5.5).
+            if let DialogState::Notify(_, request, _) | DialogState::Updated(_, request, _) = &state
+            {
+                if matches!(request.method, Method::Notify | Method::Subscribe)
+                    && self.initial_request.lock().method == Method::Invite
+                {
+                    self.state_sender.send(state).ok();
+                    return;
+                }
+            }
             debug!(id = %id, target = %state, "dialog already terminated, ignoring late transition");
             return;
         }
@@ -2478,6 +2538,17 @@ impl DialogInner {
         let id = self.id.lock().clone();
         self.transition(event(id, tx.original.clone(), handle));
         self.process_transaction_commands(tx, rx, target).await
+    }
+
+    pub(super) fn unanswered_request_status(&self, method: &Method) -> StatusCode {
+        if !matches!(method, Method::Notify | Method::Subscribe)
+            && self.is_session_over()
+            && self.initial_request.lock().method == Method::Invite
+        {
+            StatusCode::RequestTerminated
+        } else {
+            StatusCode::NotImplemented
+        }
     }
 
     pub async fn process_transaction_handle(
@@ -2552,12 +2623,13 @@ impl DialogInner {
             Some(Ok(())) => Ok(()),
             Some(Err(_)) | None => {
                 let id = self.id.lock().to_string();
+                let status = self.unanswered_request_status(&tx.original.method);
                 warn!(
                     id,
-                    "{} handle dropped or timed out without final reply, returning 501",
+                    "{} handle dropped or timed out without final reply, returning {status}",
                     tx.original.method,
                 );
-                tx.reply(StatusCode::NotImplemented).await
+                tx.reply(status).await
             }
         }
     }

@@ -132,6 +132,7 @@ async fn test_invite_dialog_accept_before_handle_stays_wait_ack() -> crate::Resu
     let (dialog, mut tx, mut states, peer) = incoming_invite(&token).await?;
 
     dialog.accept(None, None)?;
+    dialog.reject(None, None)?;
     let mut handler = dialog.clone();
     tokio::spawn(async move {
         let _ = handler.handle(&mut tx).await;
@@ -159,6 +160,7 @@ async fn test_server_invite_dialog_accept_before_handle_stays_wait_ack() -> crat
     let server = ServerInviteDialog::try_from(&Dialog::Invite(dialog))?;
 
     server.accept(None, None)?;
+    server.reject(None, None)?;
     let mut handler = server.clone();
     tokio::spawn(async move {
         let _ = handler.handle(&mut tx).await;
@@ -246,6 +248,14 @@ async fn lifecycle_local_rejection_has_no_answer_fact() -> crate::Result<()> {
     assert!(events.try_recv().is_err());
     dialog.reject(None, None)?;
     assert!(events.try_recv().is_err());
+
+    let (dialog, tx, _, _peer) = incoming_invite(&token).await?;
+    drop(tx);
+    dialog.reject(None, None)?;
+    assert!(matches!(
+        dialog.state(),
+        DialogState::Terminated(_, TerminatedReason::UasDecline)
+    ));
     token.cancel();
     Ok(())
 }
@@ -753,19 +763,27 @@ async fn response_while_the_487_is_sent_finds_the_dialog_cancelled() -> crate::R
     Ok(())
 }
 
-/// An early BYE ends the dialog without a final response to the INVITE. A
-/// CANCEL that follows still gets the INVITE its 487, and leaves the dialog as
-/// the BYE ended it.
 #[tokio::test]
-async fn cancel_after_early_bye_answers_the_invite() -> crate::Result<()> {
-    use crate::sip::Request;
+async fn early_bye_answers_the_invite_before_cancel() -> crate::Result<()> {
+    use crate::sip::{Request, StatusCode};
     use crate::transaction::key::{TransactionKey, TransactionRole};
     let token = CancellationToken::new();
     let _guard = token.clone().drop_guard();
-    let (dialog, mut tx, _states, peer) = incoming_invite(&token).await?;
+    // The 487 is not repeated before its ACK, however slow the test runs.
+    let option = EndpointOption {
+        t1: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let (dialog, mut tx, _states, peer) = incoming_with_socket(&token, None, option).await?;
     let connection = tx.connection.clone();
     let uas = connection.as_ref().unwrap().get_addr().get_socketaddr()?;
     let cancel = tx.endpoint_inner.make_cancel(&tx.original)?;
+    let ack = tx.make_ack(&dialog.inner.make_response(
+        &tx.original,
+        StatusCode::RequestTerminated,
+        None,
+        None,
+    ))?;
     dialog.ringing(None, None)?;
     let mut handler = dialog.clone();
     let handling = tokio::spawn(async move { handler.handle(&mut tx).await });
@@ -793,10 +811,17 @@ async fn cancel_after_early_bye_answers_the_invite() -> crate::Result<()> {
         connection,
     );
     dialog.clone().handle(&mut tx).await?;
-    assert_eq!(responses(&peer).await?, ["200 2 BYE"]);
+    let mut answers = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while answers.len() < 2 && tokio::time::Instant::now() < deadline {
+        answers.extend(responses(&peer).await?);
+    }
+    answers.sort();
+    assert_eq!(answers, ["200 2 BYE", "487 1 INVITE"]);
 
     peer.send_to(&cancel.to_bytes(), uas).await?;
-    assert_eq!(responses(&peer).await?, ["200 1 CANCEL", "487 1 INVITE"]);
+    assert_eq!(responses(&peer).await?, ["200 1 CANCEL"]);
+    peer.send_to(&ack.to_bytes(), uas).await?;
     let handled = tokio::time::timeout(Duration::from_secs(1), handling).await;
     handled.expect("handle() must return").unwrap()?;
     let state = dialog.state();
@@ -806,5 +831,18 @@ async fn cancel_after_early_bye_answers_the_invite() -> crate::Result<()> {
     );
     let (request, _) = dialog.remote_termination_request().unwrap();
     assert_eq!(request.method, Method::Bye);
+
+    // The application may already have dropped the INVITE transaction.
+    let mut uas = super::test_request_after_ack::Uas::new().await;
+    let (mut dialog, invite, _states) = uas.invite().await;
+    dialog.ringing(None, None)?;
+    drop(invite);
+    uas.deliver(Method::Bye, 2, "bye", Some(&dialog.id().local_tag))
+        .await;
+    let mut bye = uas.next_transaction();
+    dialog.handle(&mut bye).await?;
+    let response = uas.next_final().expect("BYE response");
+    assert_eq!(response.cseq_header()?.method()?, Method::Bye);
+    assert_eq!(response.status_code, StatusCode::OK);
     Ok(())
 }

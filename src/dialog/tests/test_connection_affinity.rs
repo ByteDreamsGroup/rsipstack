@@ -833,17 +833,22 @@ async fn test_in_dialog_cseq_follows_transport_order_without_waiting_for_respons
             Response::default(),
         ));
         let dialog = InviteDialog::from_inner(inner);
-        let mut bye = Box::pin(async {
+        let mut first = Box::pin(async {
             if automatic_bye {
                 dialog.info(None, None).await.map(|_| ())
             } else {
-                dialog.bye().await
+                dialog.update(None, None).await.map(|_| ())
             }
         });
-        assert!(futures::poll!(bye.as_mut()).is_pending());
+        assert!(futures::poll!(first.as_mut()).is_pending());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let mut info = Box::pin(dialog.info(None, None));
-        assert!(futures::poll!(info.as_mut()).is_pending());
+        let method = if automatic_bye {
+            Method::Notify
+        } else {
+            Method::Info
+        };
+        let mut second = Box::pin(dialog.request(method, None, None));
+        assert!(futures::poll!(second.as_mut()).is_pending());
         let key = TransactionKey::from_request(&invite, TransactionRole::Server).unwrap();
         let mut expired = Transaction::new_server(key, invite, endpoint.inner.clone(), None);
         expired.state = crate::transaction::TransactionState::Terminated;
@@ -856,8 +861,8 @@ async fn test_in_dialog_cseq_follows_transport_order_without_waiting_for_respons
             assert!(futures::poll!(timeout_bye.as_mut()).is_pending());
         }
         release.notify_one();
-        assert!(futures::poll!(bye.as_mut()).is_pending());
-        assert!(futures::poll!(info.as_mut()).is_pending());
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
 
         // No response has been injected. Both requests must already be on the wire.
         let mut requests = Vec::new();
@@ -882,9 +887,9 @@ async fn test_in_dialog_cseq_follows_transport_order_without_waiting_for_respons
                 .map(|request| request.method.clone())
                 .collect::<Vec<_>>(),
             if automatic_bye {
-                vec![Method::Info, Method::Info, Method::Bye]
+                vec![Method::Info, Method::Notify, Method::Bye]
             } else {
-                vec![Method::Bye, Method::Info]
+                vec![Method::Update, Method::Info]
             }
         );
         assert_eq!(
@@ -922,14 +927,14 @@ async fn test_in_dialog_cseq_follows_transport_order_without_waiting_for_respons
                 ))
                 .unwrap();
         }
-        let (bye_result, info_result) = tokio::time::timeout(Duration::from_secs(2), async {
-            let (bye, info, _) = tokio::join!(bye, info, timeout_bye);
-            (bye, info)
+        let (first_result, second_result) = tokio::time::timeout(Duration::from_secs(2), async {
+            let (first, second, _) = tokio::join!(first, second, timeout_bye);
+            (first, second)
         })
         .await
         .unwrap();
-        bye_result.unwrap();
-        assert_eq!(info_result.unwrap().unwrap().status_code, StatusCode::OK);
+        first_result.unwrap();
+        assert_eq!(second_result.unwrap().unwrap().status_code, StatusCode::OK);
         endpoint_task.abort();
     }
 }

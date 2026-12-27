@@ -398,7 +398,11 @@ impl DialogInner {
                     }
                     send_res?;
                 }
-                Which3::A(None) => return tx.reply(StatusCode::NotImplemented).await,
+                Which3::A(None) => {
+                    return tx
+                        .reply(self.unanswered_request_status(&tx.original.method))
+                        .await
+                }
                 Which3::B(Some(event)) => match tx.dispatch_event(event).await {
                     Some(Some(SipMessage::Request(request)))
                         if request.method == Method::Cancel =>
