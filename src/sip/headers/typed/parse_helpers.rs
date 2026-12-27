@@ -1,3 +1,4 @@
+use super::tokenizers::scan_quoted;
 use crate::prelude::*;
 use crate::sip::{
     uri::{parse_params, parse_uri, Param, Uri},
@@ -100,6 +101,77 @@ pub(super) fn is_token(s: &str) -> bool {
                     b'-' | b'.' | b'!' | b'%' | b'*' | b'_' | b'+' | b'`' | b'\'' | b'~'
                 )
         })
+}
+
+/// Take the next `;name=value` (RFC 3261 generic-param) from the front of
+/// `rest`. The name comes back in lowercase, and a quoted value keeps its
+/// quotes so it can be written back verbatim. A comma ends the last parameter
+/// and stays in `rest`.
+pub(super) fn next_generic_param<'a>(
+    rest: &mut &'a str,
+) -> Result<Option<(String, Option<&'a str>)>, Error> {
+    let Some(param) = rest.strip_prefix(';') else {
+        return Ok(None);
+    };
+    let (name, after) = param.split_at(param.find(['=', ';', ',']).unwrap_or(param.len()));
+    let name = name.trim().to_ascii_lowercase();
+    if !is_token(&name) {
+        return Err(Error::ParseError("invalid parameter name".into()));
+    }
+    let (value, tail) = match after.strip_prefix('=') {
+        Some(raw) => {
+            let (v, tail) = parse_param_value(raw.trim_start())?;
+            (Some(v), tail)
+        }
+        None => (None, after),
+    };
+    *rest = tail;
+    Ok(Some((name, value)))
+}
+
+// A generic-param value is a token, a host or a quoted string. A quoted
+// value consumes its own delimiters, including escaped quotes.
+fn parse_param_value(s: &str) -> Result<(&str, &str), Error> {
+    let invalid = || Error::ParseError("invalid parameter value".into());
+    if let Some(inner) = s.strip_prefix('"') {
+        let (quoted, tail) = scan_quoted(inner).map_err(|_| invalid())?;
+        if quoted.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(invalid());
+        }
+        return Ok((&s[..s.len() - tail.len()], tail.trim_start()));
+    }
+
+    let (value, tail) = s.split_at(s.find([';', ',']).unwrap_or(s.len()));
+    let value = value.trim_end();
+    let ipv6 = value
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .is_some_and(|v| v.parse::<core::net::Ipv6Addr>().is_ok());
+    if !is_token(value) && !ipv6 {
+        return Err(invalid());
+    }
+    Ok((value, tail))
+}
+
+/// Read delta-seconds and the generic-params behind it, the form that
+/// Session-Expires and Min-SE share (RFC 4028 §4, §5).
+pub(super) fn parse_delta_seconds(s: &str, header: &str) -> Result<(u32, Vec<Param>), Error> {
+    let (digits, mut rest) = s.split_at(s.find(';').unwrap_or(s.len()));
+    let digits = digits.trim();
+    let invalid = || Error::ParseError(format!("{header}: invalid value"));
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let seconds = digits.parse().map_err(|_| invalid())?;
+    let mut params = Vec::new();
+    while let Some((name, value)) = next_generic_param(&mut rest)? {
+        // Extension names have no URI-specific meaning here.
+        params.push(Param::Other(name.into(), value.map(Into::into)));
+    }
+    if !rest.is_empty() {
+        return Err(Error::ParseError(format!("{header}: expected one value")));
+    }
+    Ok((seconds, params))
 }
 
 pub(crate) fn validate_display_name(display_raw: &str) -> Result<Option<String>, Error> {

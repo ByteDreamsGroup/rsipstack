@@ -34,9 +34,10 @@ pub mod typed {
     pub use super::headers::typed::{
         Allow, AllowEvents, Authorization, CSeq, Contact, Diversion, DiversionEntry,
         DiversionReason, Event, EventType, Expires, From, HistoryInfo, HistoryInfoEntry, Identity,
-        MaxForwards, PAssertedIdentity, PAssertedIdentityEntry, ProxyAuthenticate,
-        ProxyAuthorization, Reason, ReasonProtocol, RecordRoute, ReferTo, Replaces, Require, Route,
-        ServiceRoute, To, Tokenize, TypedHeader, Unsupported, Via, Warning, WwwAuthenticate,
+        MaxForwards, MinSE, PAssertedIdentity, PAssertedIdentityEntry, ProxyAuthenticate,
+        ProxyAuthorization, Reason, ReasonProtocol, RecordRoute, ReferTo, Refresher, Replaces,
+        Require, Route, ServiceRoute, SessionExpires, To, Tokenize, TypedHeader, Unsupported, Via,
+        Warning, WwwAuthenticate,
     };
     pub mod tokenizers {
         pub use crate::sip::headers::typed::tokenizers::{AuthTokenizer, CseqTokenizer};

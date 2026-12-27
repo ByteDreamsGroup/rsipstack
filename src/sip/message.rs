@@ -318,6 +318,9 @@ pub trait HeadersExt: HasHeaders {
     fn session_expires_header(&self) -> Option<&crate::sip::headers::untyped::SessionExpires> {
         header_opt!(self.headers().iter(), Header::SessionExpires)
     }
+    fn min_se_header(&self) -> Option<&crate::sip::headers::untyped::MinSE> {
+        header_opt!(self.headers().iter(), Header::MinSE)
+    }
     fn p_asserted_identity_header(
         &self,
     ) -> Option<&crate::sip::headers::untyped::PAssertedIdentity> {
