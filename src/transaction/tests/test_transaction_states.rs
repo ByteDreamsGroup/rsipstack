@@ -540,3 +540,37 @@ async fn test_server_non_invite_timer_j_is_zero_on_reliable_transport() -> crate
 
     Ok(())
 }
+
+#[tokio::test]
+async fn trying_carries_the_timestamp_of_the_request_once() -> crate::Result<()> {
+    use crate::sip::{Method, StatusCode};
+    let endpoint = create_test_endpoint(None).await?;
+    let mut request = create_test_request(Method::Invite, "z9hG4bK-timestamp");
+    request
+        .headers
+        .push(Header::Timestamp("0123.450 0.25".into()));
+    let key = TransactionKey::from_request(&request, TransactionRole::Server)?;
+    let conn = mock_udp_connection().await?;
+    let mut tx = Transaction::new_server(key, request, endpoint.inner, Some(conn));
+    tx.destination = Some("127.0.0.1:1".parse::<std::net::SocketAddr>()?.into());
+
+    for repeated in [false, true] {
+        if repeated {
+            // A repeated request sends the stored 100 this way.
+            tx.respond(tx.last_response.clone().expect("first 100"))
+                .await?;
+        } else {
+            let given = Header::Other("timestamp".into(), "999".into());
+            tx.reply_with(StatusCode::Trying, vec![given], None).await?;
+        }
+        let trying = tx.last_response.clone().expect("stored 100");
+        let values: Vec<_> = trying
+            .headers
+            .iter()
+            .filter(|h| h.name().eq_ignore_ascii_case("Timestamp"))
+            .map(|h| h.value())
+            .collect();
+        assert_eq!(values, ["0123.450 0.25"]);
+    }
+    Ok(())
+}

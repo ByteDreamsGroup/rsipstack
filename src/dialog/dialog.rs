@@ -597,7 +597,10 @@ impl DialogInner {
             outgoing: AsyncMutex::new(()),
             remote_uri: Mutex::new(remote_uri),
             remote_target_cseq: Mutex::new(None),
-            remote_seq: AtomicU32::new(0),
+            remote_seq: AtomicU32::new(match role {
+                TransactionRole::Server => cseq,
+                TransactionRole::Client => 0,
+            }),
             credential,
             route_set: Mutex::new(route_set),
             endpoint_inner,

@@ -564,7 +564,7 @@ impl Transaction {
     /// inside `tokio::select!` / `tokio::time::timeout` unless this hazard
     /// is acceptable. Prefer the `TransactionEvent::Respond` channel for
     /// cancellation-aware integration.
-    pub async fn respond(&mut self, response: Response) -> Result<()> {
+    pub async fn respond(&mut self, mut response: Response) -> Result<()> {
         match self.transaction_type {
             TransactionType::ServerInvite | TransactionType::ServerNonInvite => {}
             _ => {
@@ -606,6 +606,16 @@ impl Transaction {
             "no connection found".to_string(),
             self.key.clone(),
         ))?;
+
+        // RFC 3261 §8.2.6.1: a 100 carries the request's Timestamp, and only that.
+        if response.status_code.code() == StatusCode::Trying.code() {
+            if let Some(timestamp) = self.original.header_value("Timestamp") {
+                response
+                    .headers
+                    .retain(|h| !h.name().eq_ignore_ascii_case("Timestamp"));
+                response.headers.push(Header::Timestamp(timestamp.into()));
+            }
+        }
 
         let response = if let Some(ref inspector) = self.endpoint_inner.message_inspector {
             inspector.before_send(
