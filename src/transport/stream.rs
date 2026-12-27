@@ -332,23 +332,6 @@ async fn read_stream_chunk<R: AsyncRead + Unpin>(
     }
 }
 
-pub async fn send_to_stream<W>(write_half: &Mutex<W>, msg: SipMessage) -> Result<()>
-where
-    W: AsyncWrite + Unpin + Send,
-{
-    send_raw_to_stream(write_half, &msg.to_bytes()).await
-}
-
-pub async fn send_raw_to_stream<W>(write_half: &Mutex<W>, data: &[u8]) -> Result<()>
-where
-    W: AsyncWrite + Unpin + Send,
-{
-    let mut lock = write_half.lock().await;
-    lock.write_all(data).await?;
-    lock.flush().await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
