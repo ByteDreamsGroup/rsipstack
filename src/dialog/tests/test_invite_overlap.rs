@@ -1,6 +1,6 @@
 use super::test_dialog_states::create_invite_request;
 use crate::dialog::{
-    dialog::{DialogInner, DialogState, InviteAck, TerminatedReason, TransactionHandle},
+    dialog::{Dialog, DialogInner, DialogState, InviteAck, TerminatedReason, TransactionHandle},
     invite_dialog::InviteDialog,
     reinvite::ReinviteOptions,
     subscription::ClientSubscriptionDialog,
@@ -540,6 +540,57 @@ async fn non_invite_requests_and_bye_remain_available_while_invite_pending() {
 }
 
 #[tokio::test]
+async fn bye_ends_pending_and_later_requests() {
+    for role in [TransactionRole::Client, TransactionRole::Server] {
+        for method in [Method::Update, Method::Invite] {
+            let mut f = Fixture::new(role).await;
+            let mut pending = f.transaction(method, 2);
+            let mut handler = f.dialog.clone();
+            let mut serving = Box::pin(handler.handle(&mut pending));
+            assert!(serving.as_mut().now_or_never().is_none());
+            let handle = f.update_handle();
+            let mut bye = f.transaction(Method::Bye, 3);
+            f.dialog.handle(&mut bye).await.unwrap();
+            drop(handle);
+            let _ = serving.now_or_never();
+            assert_eq!(
+                pending.last_response.as_ref().unwrap().status_code,
+                StatusCode::RequestTerminated
+            );
+
+            let mut info = f.transaction(Method::Info, 4);
+            f.dialog.handle(&mut info).await.unwrap();
+            assert_eq!(
+                info.last_response.as_ref().unwrap().status_code,
+                StatusCode::RequestTerminated
+            );
+
+            assert!(matches!(
+                f.states.try_recv(),
+                Ok(DialogState::Terminated(..))
+            ));
+            for (method, seq) in [(Method::Notify, 5), (Method::Subscribe, 6)] {
+                let mut tx = f.transaction(method.clone(), seq);
+                let mut serving = Box::pin(f.dialog.handle(&mut tx));
+                assert!(serving.as_mut().now_or_never().is_none());
+                let handle = match f.states.try_recv().unwrap() {
+                    DialogState::Notify(_, _, handle) if method == Method::Notify => handle,
+                    DialogState::Updated(_, _, handle) if method == Method::Subscribe => handle,
+                    state => panic!("unexpected {state} for {method}"),
+                };
+                handle.reply(StatusCode::OK).await.unwrap();
+                serving.await.unwrap();
+                assert_eq!(
+                    tx.last_response.as_ref().unwrap().status_code,
+                    StatusCode::OK
+                );
+                assert!(f.dialog.state().is_terminated());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn simultaneous_clones_start_only_one_outgoing_invite() {
     let mut f = Fixture::new(TransactionRole::Client).await;
     let barrier = std::sync::Barrier::new(8);
@@ -645,6 +696,31 @@ async fn no_invite_is_sent_behind_our_unanswered_bye() {
     let refused = tokio::time::timeout(std::time::Duration::from_secs(1), sending).await;
     assert!(matches!(refused, Ok(Err(_))), "{refused:?}");
     assert!(f.wire.try_recv().is_err());
+
+    // A request that crossed our BYE does not reach the application.
+    let mut crossing = f.transaction(Method::Invite, 2);
+    f.dialog.handle(&mut crossing).await.unwrap();
+    assert_eq!(
+        crossing.last_response.as_ref().unwrap().status_code,
+        StatusCode::CallTransactionDoesNotExist
+    );
+    assert!(f.states.try_recv().is_err());
+
+    // A server dialog can send its BYE before the ACK for its 200 has come.
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let waiting = DialogState::WaitAck(f.dialog.id(), Default::default());
+    *f.dialog.inner.state.lock() = waiting;
+    let dialog = f.dialog.clone();
+    let mut bye = Box::pin(dialog.bye());
+    assert!(bye.as_mut().now_or_never().is_none());
+    f.next_request(Method::Bye);
+    let mut crossing = f.transaction(Method::Update, 2);
+    f.dialog.handle(&mut crossing).await.unwrap();
+    assert_eq!(
+        crossing.last_response.as_ref().unwrap().status_code,
+        StatusCode::CallTransactionDoesNotExist
+    );
+    assert!(f.states.try_recv().is_err());
 }
 
 /// Only our BYE or the end of the dialog stops an INVITE. A subscription can
@@ -665,7 +741,15 @@ async fn invite_of_an_unconfirmed_subscription_is_sent() {
 
 #[tokio::test]
 async fn invite_that_waits_behind_our_bye_is_not_sent() {
-    for prepared in [false, true] {
+    for (method, prepared) in [
+        (Method::Invite, false),
+        (Method::Invite, true),
+        (Method::Update, false),
+        (Method::Info, false),
+        (Method::Options, false),
+        (Method::Refer, false),
+        (Method::Message, false),
+    ] {
         let mut f = Fixture::new(TransactionRole::Client).await;
         let request = f.dialog.prepare_reinvite(None, Some(b"offer".to_vec()));
         let inner = f.dialog.inner.clone();
@@ -677,7 +761,7 @@ async fn invite_that_waits_behind_our_bye_is_not_sent() {
         let mut sending = if prepared {
             inner.do_reinvite(request.unwrap(), options).boxed()
         } else {
-            dialog.reinvite(None, None).boxed()
+            dialog.request(method, None, None).boxed()
         };
         assert!(sending.as_mut().now_or_never().is_none());
         drop(queue);
@@ -692,6 +776,57 @@ async fn invite_that_waits_behind_our_bye_is_not_sent() {
         assert!(f.wire.try_recv().is_err());
         assert_eq!(inner.get_local_seq(), sent.unwrap());
     }
+}
+
+/// The retry after a challenge is a new request too (RFC 5407 §2).
+#[tokio::test]
+async fn challenged_update_is_not_repeated_behind_our_bye() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    Arc::get_mut(&mut f.dialog.inner).unwrap().credential =
+        Some(crate::dialog::authenticate::Credential {
+            username: "alice".into(),
+            password: "secret".into(),
+            ..Default::default()
+        });
+    let dialog = f.dialog.clone();
+    let mut update = Box::pin(dialog.update(None, None));
+    assert!(update.as_mut().now_or_never().is_none());
+    let request = f.next_request(Method::Update);
+    let mut bye = Box::pin(dialog.bye());
+    assert!(bye.as_mut().now_or_never().is_none());
+    f.next_request(Method::Bye);
+
+    let challenge = "Digest realm=\"test\", nonce=\"challenge\", algorithm=MD5";
+    f.respond(
+        &request,
+        StatusCode::Unauthorized,
+        vec![Header::WwwAuthenticate(challenge.into())],
+    );
+    let Some(Ok(Some(response))) = update.as_mut().now_or_never() else {
+        panic!("the challenge is the result");
+    };
+    assert_eq!(response.status_code, StatusCode::Unauthorized);
+    assert!(f.wire.try_recv().is_err());
+}
+
+/// The subscription view shares the state of the call. Ending an unanswered
+/// call through it answers the INVITE as well.
+#[tokio::test]
+async fn unsubscribing_an_unanswered_call_answers_its_invite() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let (sender, mut invite) = unbounded_channel();
+    Arc::get_mut(&mut f.dialog.inner).unwrap().tu_sender = sender;
+    let early = DialogState::Early(f.dialog.id(), Default::default());
+    *f.dialog.inner.state.lock() = early;
+    let Dialog::ServerSubscription(subscription) = f.dialog.as_subscription() else {
+        panic!("a server dialog has a server subscription");
+    };
+    subscription.unsubscribe().await.unwrap();
+    let Ok(TransactionEvent::Respond(response)) = invite.try_recv() else {
+        panic!("the INVITE gets a final response");
+    };
+    assert_eq!(response.status_code, StatusCode::RequestTerminated);
+    assert!(f.dialog.state().is_terminated());
 }
 
 #[tokio::test]
@@ -1059,7 +1194,10 @@ async fn challenge_to_an_early_update_keeps_an_accepted_dialog() {
     ] {
         let row = format!("accepted: {accepted}, credential: {}", credential.is_some());
         let mut fixture = Fixture::new(TransactionRole::Server).await;
-        Arc::get_mut(&mut fixture.dialog.inner).unwrap().credential = credential.cloned();
+        let (sender, mut invite) = unbounded_channel();
+        let inner = Arc::get_mut(&mut fixture.dialog.inner).unwrap();
+        inner.credential = credential.cloned();
+        inner.tu_sender = sender;
         let id = fixture.dialog.id();
         *fixture.dialog.inner.state.lock() = DialogState::Early(id.clone(), Default::default());
         let dialog = fixture.dialog.clone();
@@ -1099,7 +1237,19 @@ async fn challenge_to_an_early_update_keeps_an_accepted_dialog() {
             };
             assert!(is_ended(&state), "{row}: {state}");
             assert!(is_ended(&fixture.states.try_recv().unwrap()), "{row}");
+            let TransactionEvent::Respond(response) =
+                invite.try_recv().expect("final INVITE response")
+            else {
+                panic!("expected INVITE response");
+            };
+            assert_eq!(
+                response.cseq_header().unwrap().method().unwrap(),
+                Method::Invite
+            );
+            assert_eq!(response.status_code, StatusCode::RequestTerminated);
+            dialog.reject(None, None).unwrap();
         }
+        assert!(invite.try_recv().is_err(), "{row}");
     }
 }
 

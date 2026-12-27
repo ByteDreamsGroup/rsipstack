@@ -571,7 +571,7 @@ impl EndpointInner {
                                     return Ok(());
                                 }
                                 crate::sip::StatusCodeKind::Successful
-                                    if last_req.to_header()?.tag().ok().is_none() =>
+                                    if last_req.to_header()?.tag().ok().flatten().is_none() =>
                                 {
                                     // don't ack 2xx response when ack is placeholder
                                     return Ok(());

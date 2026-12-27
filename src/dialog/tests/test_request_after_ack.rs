@@ -223,7 +223,14 @@ async fn request_behind_an_ack_after_timer_l_does_not_wait_for_the_bye() {
     assert!(serving.as_mut().now_or_never().is_none());
     assert!(answering.as_mut().now_or_never().is_none());
     assert!(dialog.state().is_terminated());
-    uas.assert_refused(serving, 2);
+    assert!(matches!(serving.now_or_never(), Some(Ok(()))));
+    let response = uas.next_final().expect("a final response");
+    // It crossed our BYE (RFC 5407 §3.2.2).
+    assert_eq!(
+        response.status_code,
+        StatusCode::CallTransactionDoesNotExist
+    );
+    assert_eq!(response.cseq_header().unwrap().seq().unwrap(), 2);
 }
 
 /// An application that receives on the INVITE's transaction itself runs no

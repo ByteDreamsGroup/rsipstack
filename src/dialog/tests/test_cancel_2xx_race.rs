@@ -862,6 +862,66 @@ async fn test_cancel_in_calling_without_response_times_out() -> crate::Result<()
     Ok(())
 }
 
+/// A peer that never answers a cancelled INVITE holds the caller for 64*T1
+/// (RFC 3261 §9.1), not until Timer C. A 2xx after that gets no ACK: it would
+/// keep a session alive at the peer that nobody ends.
+#[tokio::test]
+async fn cancelled_invite_without_a_final_response_ends_after_64_t1() -> crate::Result<()> {
+    use crate::transaction::{transaction::TransactionEvent, TransactionTimer};
+
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let Uac {
+        dialog_layer,
+        option,
+        peer,
+    } = setup(&token).await?;
+    let wait = Duration::from_secs(2);
+    let (sender, mut states) = unbounded_channel();
+    let (dialog, join) = dialog_layer.do_invite_async(option, sender)?;
+    let (invite, uac) = recv_request(&peer, Method::Invite, wait).await;
+    reply(&peer, uac, &invite, 180, "Ringing").await;
+    wait_for_state(&mut states, "Early", wait, |s| {
+        matches!(s, DialogState::Early(..))
+    })
+    .await;
+    let canceller = dialog.clone();
+    let cancel = tokio::spawn(async move { canceller.cancel().await });
+    let (request, _) = recv_request(&peer, Method::Cancel, wait).await;
+    // Advance the timer queue before the CANCEL has its answer. Its own
+    // transaction can take the whole 64*T1.
+    let endpoint = &dialog.inner.endpoint_inner;
+    let t1x64 = endpoint.option.t1x64;
+    let deadline = crate::platform::Instant::now() + t1x64;
+    let ends_invite = |timer: &TransactionTimer| matches!(timer, TransactionTimer::TimerC(_));
+    let early = endpoint.timers.poll(deadline - t1x64 / 2);
+    assert!(!early.iter().any(ends_invite));
+    let timer = endpoint
+        .timers
+        .poll(deadline)
+        .into_iter()
+        .find(ends_invite)
+        .expect("INVITE deadline at 64*T1");
+    endpoint
+        .transactions
+        .get(timer.key())
+        .unwrap()
+        .send(TransactionEvent::Timer(timer))?;
+    let (_, response) = tokio::time::timeout(wait, join)
+        .await
+        .expect("INVITE must finish before the CANCEL response")
+        .unwrap()?;
+    assert_eq!(response.unwrap().status_code, StatusCode::RequestTimeout);
+    assert!(dialog.state().is_terminated());
+    assert!(dialog_layer.is_empty());
+
+    reply(&peer, uac, &invite, 200, "OK").await;
+    reply(&peer, uac, &request, 200, "OK").await;
+    cancel.await.unwrap()?;
+    assert_no_request(&peer, Method::Ack, Duration::from_millis(100), "late 2xx").await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_aborted_invite_before_first_poll_removes_dialog_without_sending() -> crate::Result<()>
 {

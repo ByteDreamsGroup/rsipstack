@@ -154,8 +154,10 @@ impl ServerSubscriptionDialog {
         let mut headers = headers.unwrap_or_default();
         headers.push(Header::Expires(0.into()));
         self.request(Method::Subscribe, Some(headers), None).await?;
+        let id = self.id();
+        let mut state = self.inner.state.lock();
         self.inner
-            .transition(DialogState::Terminated(self.id(), TerminatedReason::UasBye));
+            .terminate_with_pending_invite(&mut state, id, TerminatedReason::UasBye);
         Ok(())
     }
 

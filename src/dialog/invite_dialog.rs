@@ -24,8 +24,9 @@ use crate::prelude::*;
 use crate::sip::headers::subscription_state::ReferSubscriptionState;
 use crate::sip::prelude::HeadersExt;
 use crate::sip::{Header, Method, Request, Response, SipMessage, StatusCode, StatusCodeKind};
-use crate::transaction::key::TransactionRole;
+use crate::transaction::key::{TransactionKey, TransactionRole};
 use crate::transaction::transaction::{Transaction, TransactionEvent};
+use crate::transaction::TransactionTimer;
 use crate::Result;
 use core::sync::atomic::Ordering;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -170,14 +171,14 @@ impl InviteDialog {
     }
 
     /// Reject the incoming INVITE (default `603 Decline`).
-    /// No-op for UAC dialogs.
+    /// No-op for UAC dialogs or once a final response has been queued.
     pub fn reject(&self, code: Option<StatusCode>, reason: Option<String>) -> Result<()> {
         let headers = reason.map(|reason| vec![Header::Reason(reason.into())]);
         self.reject_with_headers(code, headers)
     }
 
     /// Reject the incoming INVITE with additional headers (default `603 Decline`).
-    /// No-op for UAC dialogs and for confirmed or terminated dialogs.
+    /// No-op for UAC dialogs or once a final response has been queued.
     pub fn reject_with_headers(
         &self,
         code: Option<StatusCode>,
@@ -186,31 +187,13 @@ impl InviteDialog {
         if self.role() != TransactionRole::Server {
             return Ok(());
         }
-        if self.inner.is_terminated() || self.inner.is_confirmed() {
-            return Ok(());
-        }
-        {
-            let state = self.inner.state.lock();
-            if state.is_terminated() || state.is_confirmed() {
-                return Ok(());
-            }
-            self.inner.record_local_termination();
-        }
-        debug!(id = %self.id(), ?code, "rejecting dialog");
         let resp = self.inner.make_response(
             &self.initial_request(),
             code.unwrap_or(StatusCode::Decline),
             headers,
             None,
         );
-        self.inner
-            .tu_sender
-            .send(TransactionEvent::Respond(resp))
-            .ok();
-        self.inner.transition(DialogState::Terminated(
-            self.id(),
-            TerminatedReason::UasDecline,
-        ));
+        self.inner.reject_initial_invite(resp);
         Ok(())
     }
 
@@ -269,6 +252,8 @@ impl InviteDialog {
     /// (with `auto_ack_2xx` off the ACK stays the caller's), the dialog
     /// reports `Terminated(UacCancel)`, never `Confirmed`, and is not
     /// registered in the dialog layer. A challenge (401/407) is final.
+    /// Without a final response within 64*T1 of the CANCEL, the INVITE ends
+    /// with a local 408 (RFC 3261 §9.1).
     /// Once a final response arrived there is nothing to cancel: `Ok(())`.
     /// A UAS cannot send CANCEL: an error; end the INVITE with `reject()`.
     pub async fn cancel_with_headers(&self, headers: Option<Vec<Header>>) -> Result<()> {
@@ -356,6 +341,16 @@ impl InviteDialog {
                 }
             }
         }
+        // RFC 3261 §9.1: without a final response the INVITE ends 64*T1 after
+        // its CANCEL. Armed first, because the CANCEL can itself take that long.
+        let endpoint = &self.inner.endpoint_inner;
+        let key = TransactionKey::from_request(
+            &self.inner.initial_request.lock(),
+            TransactionRole::Client,
+        )?;
+        endpoint
+            .timers
+            .timeout(endpoint.option.t1x64, TransactionTimer::TimerC(key));
         let Some(response) = self.inner.do_request(cancel_request).await? else {
             return Ok(());
         };
@@ -1023,6 +1018,7 @@ impl InviteDialog {
         // RFC 3311: UPDATE is valid before the initial INVITE is accepted.
         // Dispatch it without changing the INVITE lifecycle state.
         if tx.original.method == Method::Update
+            && !self.inner.is_session_over()
             && matches!(
                 self.state(),
                 DialogState::Early(..) | DialogState::WaitAck(..)
@@ -1035,7 +1031,7 @@ impl InviteDialog {
             return self.handle_update(tx).await;
         }
 
-        if self.inner.is_confirmed() {
+        if self.inner.is_confirmed() && !self.inner.is_session_over() {
             // Validate before the application can change its media state or
             // accept the request. Receiving a Contact alone does not commit it.
             if DialogInner::is_target_refresh(&tx.original.method)
@@ -1095,6 +1091,32 @@ impl InviteDialog {
                         self.id(),
                         StatusCode::MethodNotAllowed,
                     ));
+                }
+            }
+        }
+
+        // Asked last: a session that ends beside this task is then seen here.
+        if self.inner.is_session_over() {
+            match tx.original.method {
+                Method::Bye => return self.handle_bye(tx).await,
+                Method::Notify => return self.handle_notify(tx).await,
+                Method::Subscribe => return self.handle_subscribe(tx).await,
+                // It can cross our final response (RFC 3262 §3).
+                Method::PRack => return self.handle_prack(tx).await,
+                Method::Ack => {}
+                _ => {
+                    // A request that crossed our own BYE finds no dialog
+                    // (RFC 5407 §3.2.2), and a stray CANCEL no transaction
+                    // (RFC 3261 §9.2). Any other request that the peer sent
+                    // before its BYE was still pending (§15.1.2).
+                    let status = if tx.original.method != Method::Cancel
+                        && self.remote_termination_request().is_some()
+                    {
+                        StatusCode::RequestTerminated
+                    } else {
+                        StatusCode::CallTransactionDoesNotExist
+                    };
+                    return tx.reply(status).await;
                 }
             }
         }
