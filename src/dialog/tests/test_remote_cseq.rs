@@ -1,5 +1,9 @@
 use super::test_dialog_states::create_invite_request;
-use crate::dialog::{dialog::DialogInner, invite_dialog::InviteDialog, DialogId};
+use crate::dialog::{
+    dialog::{DialogInner, DialogState},
+    invite_dialog::InviteDialog,
+    DialogId,
+};
 use crate::sip::{Header, Method, Request};
 use crate::transaction::{
     key::{TransactionKey, TransactionRole},
@@ -153,4 +157,28 @@ async fn remote_cseq_accepts_gaps_and_repeated_values_without_regressing() {
         handle(&inner, Method::Options, seq);
         assert_eq!(inner.remote_seq.load(Ordering::Relaxed), previous.max(seq));
     }
+}
+
+#[tokio::test]
+async fn first_request_below_the_invite_cseq_is_rejected() {
+    use super::test_request_after_ack::Uas;
+    use crate::sip::{HeadersExt, StatusCode};
+
+    let mut uas = Uas::new().await;
+    uas.deliver(Method::Invite, 42, "initial", None).await;
+    let invite = uas.next_transaction();
+    let (sender, _states) = unbounded_channel();
+    let mut dialog = uas
+        .layer
+        .get_or_create_server_invite(&invite, sender, None, None)
+        .unwrap();
+    dialog.ringing(None, None).unwrap();
+    uas.deliver(Method::Bye, 41, "old", Some(&dialog.id().local_tag))
+        .await;
+    let mut bye = uas.next_transaction();
+    dialog.handle(&mut bye).await.unwrap();
+    let response = uas.next_final().expect("response to BYE");
+    assert_eq!(response.cseq_header().unwrap().seq().unwrap(), 41);
+    assert_eq!(response.status_code, StatusCode::ServerInternalError);
+    assert!(matches!(dialog.state(), DialogState::Early(..)));
 }
