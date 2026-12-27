@@ -740,6 +740,26 @@ impl core::convert::TryInto<typed::Expires> for Expires {
     }
 }
 
+impl<'a> ToTypedHeader<'a> for SessionExpires {
+    type Typed = typed::SessionExpires;
+}
+impl core::convert::TryInto<typed::SessionExpires> for SessionExpires {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::SessionExpires, Error> {
+        typed::SessionExpires::parse(self.0.trim())
+    }
+}
+
+impl<'a> ToTypedHeader<'a> for MinSE {
+    type Typed = typed::MinSE;
+}
+impl core::convert::TryInto<typed::MinSE> for MinSE {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::MinSE, Error> {
+        typed::MinSE::parse(self.0.trim())
+    }
+}
+
 impl core::convert::From<u32> for MaxForwards {
     fn from(n: u32) -> Self {
         Self(n.to_string())
@@ -865,6 +885,16 @@ impl core::convert::From<typed::Event> for Event {
 impl core::convert::From<typed::Expires> for Expires {
     fn from(e: typed::Expires) -> Self {
         Self(e.to_string())
+    }
+}
+impl core::convert::From<typed::SessionExpires> for SessionExpires {
+    fn from(e: typed::SessionExpires) -> Self {
+        Self(e.to_string())
+    }
+}
+impl core::convert::From<typed::MinSE> for MinSE {
+    fn from(m: typed::MinSE) -> Self {
+        Self(m.to_string())
     }
 }
 impl core::convert::From<typed::MaxForwards> for MaxForwards {

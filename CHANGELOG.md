@@ -2,6 +2,8 @@
 
 ## 0.8.13
 
+- Typed `Session-Expires` and `Min-SE` headers (RFC 4028) expose the session
+  interval, the optional refresher on `Session-Expires` and other parameters.
 - Reliable provisional responses (100rel): PRACK is sent in the background
   without blocking or aborting the INVITE, 100rel state and provisional
   dedup are reset on a To-tag change, and reliable provisionals are no
