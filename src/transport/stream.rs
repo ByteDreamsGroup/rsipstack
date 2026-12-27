@@ -190,9 +190,11 @@ where
     }
 
     pub async fn send_raw(&self, data: &[u8]) -> Result<()> {
-        let _waiting = Waiting::new(&self.unread);
-        let write = async {
+        let waiting = Waiting::new(&self.unread);
+        let write = async move {
             let mut write_half = self.write_half.lock().await;
+            // Dropped before the writer is free for the next message.
+            let _waiting = waiting;
             // The send before may have given up with half a message written.
             let writer = match write_half.as_mut() {
                 Some(writer) if !self.too_slow.is_cancelled() => writer,
@@ -354,6 +356,23 @@ async fn read_stream_chunk<R: AsyncRead + Unpin>(
         Ok(res) => StreamRead::Data(res),
         Err(_) => StreamRead::Idle,
     }
+}
+
+pub async fn send_to_stream<W>(write_half: &Mutex<W>, msg: SipMessage) -> Result<()>
+where
+    W: AsyncWrite + Unpin + Send,
+{
+    send_raw_to_stream(write_half, &msg.to_bytes()).await
+}
+
+pub async fn send_raw_to_stream<W>(write_half: &Mutex<W>, data: &[u8]) -> Result<()>
+where
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut lock = write_half.lock().await;
+    lock.write_all(data).await?;
+    lock.flush().await?;
+    Ok(())
 }
 
 #[cfg(test)]
