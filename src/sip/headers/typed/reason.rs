@@ -1,5 +1,6 @@
-use super::parse_helpers::{is_token, unescape_quoted_pairs, write_quoted_escaped};
-use super::tokenizers::scan_quoted;
+use super::parse_helpers::{
+    is_token, split_generic_param, unescape_quoted_pairs, write_quoted_escaped,
+};
 use crate::prelude::*;
 use crate::sip::{Error, Header, Param};
 
@@ -90,20 +91,7 @@ impl Reason {
             text: None,
             ext: Vec::new(),
         };
-        while let Some(param) = rest.strip_prefix(';') {
-            let (name, after) = param.split_at(param.find(['=', ';', ',']).unwrap_or(param.len()));
-            let name = name.trim().to_ascii_lowercase();
-            if !is_token(&name) {
-                return Err(Error::ParseError("Reason: invalid parameter name".into()));
-            }
-            let (value, tail) = match after.strip_prefix('=') {
-                Some(raw) => {
-                    let (v, tail) = parse_param_value(raw.trim_start())?;
-                    (Some(v), tail)
-                }
-                None => (None, after),
-            };
-
+        while let Some((name, value, tail)) = split_generic_param(rest)? {
             rest = tail;
             match name.as_str() {
                 "cause" => {
@@ -134,30 +122,6 @@ impl Reason {
         }
         Ok((reason, rest))
     }
-}
-
-// RFC 3261 generic-param values are tokens, hosts or quoted strings.
-// Keep the quotes on extension values so they can be written back verbatim.
-fn parse_param_value(s: &str) -> Result<(&str, &str), Error> {
-    let invalid = || Error::ParseError("Reason: invalid parameter value".into());
-    if let Some(inner) = s.strip_prefix('"') {
-        let (quoted, tail) = scan_quoted(inner).map_err(|_| invalid())?;
-        if quoted.chars().any(|c| c.is_control() && c != '\t') {
-            return Err(invalid());
-        }
-        return Ok((&s[..s.len() - tail.len()], tail.trim_start()));
-    }
-
-    let (value, tail) = s.split_at(s.find([';', ',']).unwrap_or(s.len()));
-    let value = value.trim_end();
-    let ipv6 = value
-        .strip_prefix('[')
-        .and_then(|v| v.strip_suffix(']'))
-        .is_some_and(|v| v.parse::<core::net::Ipv6Addr>().is_ok());
-    if !is_token(value) && !ipv6 {
-        return Err(invalid());
-    }
-    Ok((value, tail))
 }
 
 impl core::fmt::Display for Reason {

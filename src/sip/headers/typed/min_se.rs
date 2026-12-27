@@ -1,4 +1,4 @@
-use super::session_expires::parse_interval;
+use super::parse_helpers::parse_delta_seconds;
 use crate::prelude::*;
 use crate::sip::{Error, Header, Param};
 
@@ -11,7 +11,7 @@ pub struct MinSE {
 
 impl MinSE {
     pub fn parse(s: &str) -> Result<Self, Error> {
-        let (seconds, params) = parse_interval(s, "Min-SE")?;
+        let (seconds, params) = parse_delta_seconds(s, "Min-SE")?;
         Ok(MinSE { seconds, params })
     }
 }

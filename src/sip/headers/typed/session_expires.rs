@@ -1,6 +1,6 @@
-use super::parse_helpers::split_comma_entries;
+use super::parse_helpers::parse_delta_seconds;
 use crate::prelude::*;
-use crate::sip::{parse_params, Error, Header, Param};
+use crate::sip::{Error, Header, Param};
 
 /// The party responsible for refreshing the session (RFC 4028 §4).
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -26,32 +26,9 @@ pub struct SessionExpires {
     pub params: Vec<Param>,
 }
 
-// Session-Expires and Min-SE both take delta-seconds followed by parameters.
-pub(super) fn parse_interval(s: &str, name: &str) -> Result<(u32, Vec<Param>), Error> {
-    if split_comma_entries(s).len() != 1 {
-        return Err(Error::ParseError(format!(
-            "{name} must be a single value: {s}"
-        )));
-    }
-    let (seconds, params) = match s.split_once(';') {
-        Some((seconds, params)) => {
-            if params.trim().is_empty() {
-                return Err(Error::ParseError(format!("{name} empty parameter: {s}")));
-            }
-            (seconds, parse_params(params)?)
-        }
-        None => (s, vec![]),
-    };
-    let seconds = seconds
-        .trim()
-        .parse()
-        .map_err(|_| Error::ParseError(format!("{name}: invalid value")))?;
-    Ok((seconds, params))
-}
-
 impl SessionExpires {
     pub fn parse(s: &str) -> Result<Self, Error> {
-        let (seconds, params) = parse_interval(s, "Session-Expires")?;
+        let (seconds, params) = parse_delta_seconds(s, "Session-Expires")?;
         let mut expires = SessionExpires {
             seconds,
             refresher: None,
@@ -59,7 +36,7 @@ impl SessionExpires {
         };
         for p in params {
             match p {
-                Param::Other(name, value) if name.value().eq_ignore_ascii_case("refresher") => {
+                Param::Other(name, value) if name.value() == "refresher" => {
                     if expires.refresher.is_some() {
                         return Err(Error::ParseError(
                             "Session-Expires: repeated refresher".into(),
@@ -120,13 +97,14 @@ mod tests {
     #[test]
     fn parse_reads_refresher_and_preserves_other_params() {
         let expires =
-            SessionExpires::parse(r#"1800 ;x-flag ;Refresher = UaS;x-note="a; b, c""#).unwrap();
+            SessionExpires::parse(r#"1800 ;expires=soon ;Refresher = UaS;x-note="a; b, c""#)
+                .unwrap();
         assert_eq!(expires.seconds, 1800);
         assert_eq!(expires.refresher, Some(Refresher::Uas));
         assert_eq!(expires.params.len(), 2);
         assert_eq!(
             expires.to_string(),
-            r#"1800;refresher=uas;x-flag;x-note="a; b, c""#
+            r#"1800;refresher=uas;expires=soon;x-note="a; b, c""#
         );
         assert_eq!(
             SessionExpires::parse(&expires.to_string()).unwrap(),
@@ -146,7 +124,7 @@ mod tests {
     #[test]
     fn parse_rejects_invalid_seconds_or_refresher() {
         for value in [
-            "-1",
+            "+1800",
             "4294967296;refresher=uac",
             "1800;x=1, 900",
             "1800;refresher",
@@ -154,6 +132,8 @@ mod tests {
             "1800;refresher=other",
             r#"1800;refresher="uac""#,
             "1800;refresher=uac;REFRESHER=uas",
+            "1800;refresher=uac;",
+            "1800;refresher=uac,",
         ] {
             assert!(SessionExpires::parse(value).is_err(), "{value}");
         }
