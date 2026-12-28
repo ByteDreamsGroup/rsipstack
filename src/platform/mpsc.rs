@@ -142,16 +142,21 @@ pub fn unbounded_channel<T>() -> (Sender<T>, Receiver<T>) {
 pub mod bounded {
     use super::error;
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::future::poll_fn;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use core::task::Poll;
 
     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
     use embassy_sync::channel::Channel;
+    use embassy_sync::waitqueue::AtomicWaker;
 
     const CAPACITY: usize = 64;
 
     pub(crate) struct Inner<T> {
         pub(crate) channel: Channel<CriticalSectionRawMutex, T, CAPACITY>,
-        pub(crate) closed: AtomicBool,
+        closed: AtomicBool,
+        senders: AtomicUsize,
+        receiver: AtomicWaker,
     }
 
     /// Bounded channel pair (`cap` ignored: embassy `Channel` capacity is
@@ -160,6 +165,8 @@ pub mod bounded {
         let inner = Arc::new(Inner {
             channel: Channel::new(),
             closed: AtomicBool::new(false),
+            senders: AtomicUsize::new(1),
+            receiver: AtomicWaker::new(),
         });
         (
             Sender {
@@ -179,6 +186,7 @@ pub mod bounded {
 
     impl<T> Clone for Sender<T> {
         fn clone(&self) -> Self {
+            self.inner.senders.fetch_add(1, Ordering::Relaxed);
             Self {
                 inner: self.inner.clone(),
             }
@@ -197,33 +205,68 @@ pub mod bounded {
         }
     }
 
-    impl<T> Sender<T> {
-        /// Bounded semantics: waits when full (matches tokio bounded
-        /// `send().await`).
-        pub async fn send(&self, value: T) -> Result<(), error::SendError<T>> {
-            if self.inner.closed.load(Ordering::Acquire) {
-                return Err(error::SendError(value));
+    impl<T> Drop for Sender<T> {
+        fn drop(&mut self) {
+            if self.inner.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.inner.receiver.wake();
             }
-            self.inner.channel.send(value).await;
-            Ok(())
+        }
+    }
+
+    impl<T> Sender<T> {
+        pub fn is_closed(&self) -> bool {
+            self.inner.closed.load(Ordering::Acquire)
+        }
+
+        pub async fn send(&self, value: T) -> Result<(), error::SendError<T>> {
+            let mut value = Some(value);
+            poll_fn(|cx| {
+                critical_section::with(|_| match self.try_send(value.take().unwrap()) {
+                    Ok(()) => Poll::Ready(Ok(())),
+                    Err(error::TrySendError::Closed(v)) => Poll::Ready(Err(error::SendError(v))),
+                    Err(error::TrySendError::Full(v)) => {
+                        value = Some(v);
+                        let _ = self.inner.channel.poll_ready_to_send(cx);
+                        Poll::Pending
+                    }
+                })
+            })
+            .await
         }
 
         pub fn try_send(&self, value: T) -> Result<(), error::TrySendError<T>> {
-            if self.inner.closed.load(Ordering::Acquire) {
-                return Err(error::TrySendError::Closed(value));
-            }
-            self.inner.channel.try_send(value).map_err(|e| match e {
-                embassy_sync::channel::TrySendError::Full(v) => error::TrySendError::Full(v),
+            critical_section::with(|_| {
+                if self.is_closed() {
+                    return Err(error::TrySendError::Closed(value));
+                }
+                self.inner.channel.try_send(value).map_err(|e| match e {
+                    embassy_sync::channel::TrySendError::Full(v) => error::TrySendError::Full(v),
+                })
             })
         }
     }
 
     impl<T> Receiver<T> {
         pub async fn recv(&self) -> Option<T> {
-            if self.inner.closed.load(Ordering::Acquire) {
-                return None;
-            }
-            Some(self.inner.channel.receive().await)
+            poll_fn(|cx| {
+                // Register before checking the count so the last sender
+                // cannot disappear between the check and the wait.
+                self.inner.receiver.register(cx.waker());
+                if self.inner.senders.load(Ordering::Acquire) == 0 {
+                    return Poll::Ready(self.inner.channel.try_receive().ok());
+                }
+                self.inner.channel.poll_receive(cx).map(Some)
+            })
+            .await
+        }
+    }
+
+    impl<T> Drop for Receiver<T> {
+        fn drop(&mut self) {
+            // Exclude a concurrent enqueue, then drop queued values outside
+            // the critical section even if senders still hold the channel.
+            critical_section::with(|_| self.inner.closed.store(true, Ordering::Release));
+            while self.inner.channel.try_receive().is_ok() {}
         }
     }
 }
@@ -240,4 +283,39 @@ pub fn channel<T>(_capacity: usize) -> (bounded::Sender<T>, bounded::Receiver<T>
 pub fn close<T>(rx: &Receiver<T>) {
     rx.inner.closed.store(true, Ordering::Release);
     rx.inner.notify.signal(());
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_receiver_drains_then_closes_with_the_last_sender() {
+    use alloc::task::Wake;
+    use core::future::Future;
+    use core::task::Context;
+    use futures::FutureExt;
+
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let (tx, rx) = channel(1);
+    let last = tx.clone();
+    drop(tx);
+    assert!(rx.recv().now_or_never().is_none());
+    last.try_send(42).unwrap();
+    drop(last);
+    assert_eq!(rx.recv().now_or_never(), Some(Some(42)));
+    assert_eq!(rx.recv().now_or_never(), Some(None));
+
+    let (tx, rx) = channel::<()>(1);
+    let mut waiting = core::pin::pin!(rx.recv());
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = woken.clone().into();
+    let mut cx = Context::from_waker(&waker);
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    drop(tx);
+    assert!(woken.0.load(Ordering::SeqCst));
+    assert_eq!(waiting.now_or_never(), Some(None));
 }

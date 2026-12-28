@@ -40,7 +40,7 @@ pub enum TransactionCommand {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
         /// Notifies the caller once `tx.respond(...)` has handed the response
-        /// to the transport or failed, preventing follow-up in-dialog requests (e.g.
+        /// to the transport, preventing follow-up in-dialog requests (e.g.
         /// REFER `NOTIFY`) from racing ahead of `202 Accepted` on the wire.
         flushed: Option<crate::platform::BoundedSender<()>>,
     },
@@ -62,6 +62,13 @@ impl TransactionHandle {
             },
             rx,
         )
+    }
+
+    /// Once true, the dialog accepts no more replies through this handle.
+    /// False is only a snapshot. Use [`Self::respond_and_wait`] to find out
+    /// whether the response was sent.
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
     }
 
     pub async fn reply(
@@ -88,27 +95,25 @@ impl TransactionHandle {
     }
 
     /// Send a status reply and wait until the server transaction has handed
-    /// the response to the transport or given up on it. Use this before
-    /// sending a follow-up in-dialog request (e.g. `NOTIFY` after `REFER`
-    /// `202 Accepted`) so the follow-up cannot race ahead of the reply on the
-    /// wire.
-    pub async fn reply_and_wait(
-        &self,
-        status: StatusCode,
-    ) -> core::result::Result<(), mpsc::error::SendError<TransactionCommand>> {
+    /// the response to the transport. A dropped or failed reply returns an
+    /// error. Use this before sending a follow-up in-dialog request (e.g.
+    /// `NOTIFY` after `REFER` `202 Accepted`) so the follow-up cannot race
+    /// ahead of the reply on the wire.
+    pub async fn reply_and_wait(&self, status: StatusCode) -> Result<()> {
         self.respond_and_wait(status, None, None).await
     }
 
     /// Send a response with optional headers/body and wait until the server
-    /// transaction has handed it to the transport or given up on it. When this
-    /// returns, any target refresh accepted by the response is already in
-    /// effect for the next in-dialog request.
+    /// transaction has handed it to the transport. On success, any target
+    /// refresh accepted by the response is already in effect for the next
+    /// in-dialog request. A dropped or failed response returns an error.
     pub async fn respond_and_wait(
         &self,
         status: StatusCode,
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
-    ) -> core::result::Result<(), mpsc::error::SendError<TransactionCommand>> {
+    ) -> Result<()> {
+        #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
         let (flushed_tx, mut flushed_rx) = mpsc::channel(1);
         self.sender
             .send(TransactionCommand::Respond {
@@ -118,8 +123,10 @@ impl TransactionHandle {
                 flushed: Some(flushed_tx),
             })
             .await?;
-        let _ = flushed_rx.recv().await;
-        Ok(())
+        flushed_rx
+            .recv()
+            .await
+            .ok_or_else(|| crate::Error::Error("the response was dropped".into()))
     }
 }
 
@@ -433,8 +440,8 @@ pub struct DialogInner {
     pub(super) cancel_headers: Mutex<Option<Vec<Header>>>,
     pub(super) initial_ack: Mutex<Option<Arc<InviteAck>>>,
     pub(super) reinvite_ack: Mutex<Option<Arc<InviteAck>>>,
-    /// Our BYE was handed to its transaction, which ends the session (RFC 3261
-    /// §15.1.1). The dialog stays `Confirmed` until the BYE is answered.
+    /// Local teardown has claimed the BYE, possibly before the transaction
+    /// starts. The guard ends the dialog when the attempt finishes.
     bye_sent: AtomicBool,
 }
 
@@ -442,6 +449,45 @@ pub type DialogStateReceiver = UnboundedReceiver<DialogState>;
 pub type DialogStateSender = UnboundedSender<DialogState>;
 
 pub(super) type DialogInnerRef = Arc<DialogInner>;
+
+enum Bye {
+    Hangup(TerminatedReason),
+    Request(TerminatedReason),
+    // The session already ended. Its cleanup must survive the queue too.
+    Cleanup(ByeGuard),
+}
+
+struct ByeGuard {
+    dialog: DialogInnerRef,
+    reason: TerminatedReason,
+}
+
+impl ByeGuard {
+    // Called under the state lock. A claimed BYE ends the dialog even if
+    // the executor drops its task before the transaction returns.
+    fn claim(dialog: &DialogInnerRef, reason: TerminatedReason) -> Self {
+        dialog.bye_sent.store(true, Ordering::SeqCst);
+        dialog.record_local_termination();
+        Self {
+            dialog: dialog.clone(),
+            reason,
+        }
+    }
+}
+
+impl Drop for ByeGuard {
+    fn drop(&mut self) {
+        let mut state = self.dialog.state.lock();
+        if state.is_terminated() {
+            // Timer L publishes Timeout before queuing the BYE.
+            self.dialog.abort_active_client_txs();
+        } else {
+            let id = state.id().clone();
+            self.dialog
+                .transition_locked(&mut state, DialogState::Terminated(id, self.reason.clone()));
+        }
+    }
+}
 
 /// Outgoing teardown waits for an ACK attempt; incoming BYE does not.
 pub(super) struct InviteAck {
@@ -1498,13 +1544,15 @@ impl DialogInner {
     }
 
     async fn send_dialog_request(
-        &self,
+        self: &Arc<Self>,
         request: Request,
         options: Option<super::reinvite::ReinviteOptions>,
-        mut send_guard: Option<AsyncMutexGuard<'_, ()>>,
+        send_guard: Option<AsyncMutexGuard<'_, ()>>,
         reservation: Option<InviteReservation>,
     ) -> Result<Option<Response>> {
-        let method = request.method().to_owned();
+        use crate::platform::{select2, Either};
+
+        let method = &request.method;
         let answer_in_ack = options.as_ref().is_some_and(|o| o.answer_handler.is_some());
         // NOTIFY and SUBSCRIBE can belong to a subscription that outlives the
         // session (RFC 5057 §5.5). A re-INVITE without an offer keeps its
@@ -1528,7 +1576,7 @@ impl DialogInner {
             self.endpoint_inner.clone(),
             affinity_connection,
         );
-        let mut _active_tx_guard = if abort_on_terminated {
+        let active_tx = if abort_on_terminated {
             match self.register_active_client_tx(&tx) {
                 Some(guard) => Some(guard),
                 None => return Ok(None),
@@ -1540,6 +1588,37 @@ impl DialogInner {
         tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
         tx.set_invite_reservation(reservation);
 
+        // A BYE on a forked dialog does not use this dialog's queue.
+        let queued_bye = tx.original.method == Method::Bye && send_guard.is_some();
+        let exchange = self.exchange_dialog_request(tx, options, send_guard, active_tx);
+        let exchange = core::pin::pin!(exchange);
+        let stopped = if abort_on_terminated {
+            "endpoint shut down during request"
+        } else if queued_bye {
+            "endpoint shut down during BYE"
+        } else {
+            return exchange.await;
+        };
+
+        // Timers stop with the endpoint. A retry inside receive() can block
+        // on a connect or write, so poll the whole exchange before shutdown.
+        let shutdown = self.endpoint_inner.cancel_token.cancelled();
+        match select2(exchange, core::pin::pin!(shutdown)).await {
+            Either::A(result) => result,
+            Either::B(()) => Err(crate::Error::Error(stopped.into())),
+        }
+    }
+
+    async fn exchange_dialog_request<'a>(
+        self: &'a Arc<Self>,
+        mut tx: Transaction,
+        options: Option<super::reinvite::ReinviteOptions>,
+        mut send_guard: Option<AsyncMutexGuard<'_, ()>>,
+        mut active_tx: Option<ActiveClientTxGuard<'a>>,
+    ) -> Result<Option<Response>> {
+        let method = tx.original.method().to_owned();
+        let answer_in_ack = tx.defer_success_ack;
+        let abort_on_terminated = active_tx.is_some();
         // A live flow supplies its actual peer address to before_send.
         if tx.connection.is_none() {
             tx.destination = if method == Method::Cancel {
@@ -1781,11 +1860,11 @@ impl DialogInner {
                                 }
                                 self.increment_local_seq()
                             };
-                            _active_tx_guard = None;
+                            drop(active_tx.take());
                             tx = handle_client_authenticate(new_seq, &tx, resp, cred).await?;
                             if abort_on_terminated {
                                 match self.register_active_client_tx(&tx) {
-                                    Some(guard) => _active_tx_guard = Some(guard),
+                                    Some(guard) => active_tx = Some(guard),
                                     None => break,
                                 }
                             }
@@ -1858,7 +1937,7 @@ impl DialogInner {
                                     if let Some(gate) = &gate {
                                         gate.0.finish();
                                     }
-                                    self.send_request(Method::Bye, None, None).await.ok();
+                                    self.send_cleanup_bye().await.ok();
                                 } else if let Some(gate) = &gate {
                                     gate.0.finish();
                                 }
@@ -1900,7 +1979,7 @@ impl DialogInner {
     }
 
     pub(super) fn do_request(
-        &self,
+        self: &Arc<Self>,
         request: Request,
     ) -> futures::future::BoxFuture<'_, Result<Option<Response>>> {
         // CANCEL and BYEs on separate forked dialogs do not use this dialog's
@@ -1909,11 +1988,16 @@ impl DialogInner {
     }
 
     pub(super) fn send_request(
-        &self,
+        self: &Arc<Self>,
         method: Method,
         headers: Option<Vec<Header>>,
         body: Option<Vec<u8>>,
     ) -> futures::future::BoxFuture<'_, Result<Option<Response>>> {
+        if method == Method::Bye {
+            return self
+                .send_bye_request(headers, body, Bye::Request(self.local_bye_reason()))
+                .boxed();
+        }
         async move {
             let reservation = if method == Method::Invite {
                 Some(
@@ -1931,10 +2015,7 @@ impl DialogInner {
             if !self.can_send(&method) {
                 return Ok(None);
             }
-            let request = self.make_request(method.clone(), None, None, None, headers, body)?;
-            if method == Method::Bye {
-                self.bye_sent.store(true, Ordering::SeqCst);
-            }
+            let request = self.make_request(method, None, None, None, headers, body)?;
             self.send_dialog_request(request, None, guard, reservation)
                 .await
         }
@@ -1942,7 +2023,7 @@ impl DialogInner {
     }
 
     pub(super) async fn do_reinvite(
-        &self,
+        self: &Arc<Self>,
         mut request: Request,
         options: super::reinvite::ReinviteOptions,
     ) -> Result<Option<Response>> {
@@ -1953,6 +2034,9 @@ impl DialogInner {
             return Err(crate::Error::Error(
                 "re-INVITE requires a session that has not ended".into(),
             ));
+        }
+        if options.superseded.is_cancelled() {
+            return Err(crate::Error::Error("re-INVITE was superseded".into()));
         }
         // Other requests can have been sent since this one was prepared.
         request
@@ -2008,13 +2092,13 @@ impl DialogInner {
     /// response ends the dialog. So whatever the transaction returns, the
     /// dialog is `Terminated(reason)`; a failure is still returned.
     pub(super) async fn send_bye(
-        &self,
+        self: &Arc<Self>,
         headers: Option<Vec<Header>>,
         reason: TerminatedReason,
     ) -> Result<()> {
         {
             let state = self.state.lock();
-            if state.is_terminated() {
+            if state.is_terminated() || self.bye_sent.load(Ordering::SeqCst) {
                 return Ok(());
             }
             self.record_local_termination();
@@ -2031,10 +2115,100 @@ impl DialogInner {
                 return Err(crate::Error::Error("INVITE ACK was interrupted".into()));
             }
         }
-        let result = self.send_request(Method::Bye, headers, None).await;
-        let id = self.id.lock().clone();
-        self.transition(DialogState::Terminated(id, reason));
-        result.map(|_| ())
+        self.send_bye_request(headers, None, Bye::Hangup(reason))
+            .await
+            .map(|_| ())
+    }
+
+    fn local_bye_reason(&self) -> TerminatedReason {
+        match self.role {
+            TransactionRole::Client => TerminatedReason::UacBye,
+            TransactionRole::Server => TerminatedReason::UasBye,
+        }
+    }
+
+    // The caller owns teardown even if another event ended the dialog first.
+    // Keep that event's reason and suppress only a duplicate local BYE.
+    pub(super) fn send_cleanup_bye(
+        self: &Arc<Self>,
+    ) -> futures::future::BoxFuture<'_, Result<Option<Response>>> {
+        async move {
+            let claim = {
+                let state = self.state.lock();
+                if self.bye_sent.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                let reason = match &*state {
+                    DialogState::Terminated(_, reason) => reason.clone(),
+                    _ => self.local_bye_reason(),
+                };
+                ByeGuard::claim(self, reason)
+            };
+            self.send_bye_request(None, None, Bye::Cleanup(claim)).await
+        }
+        .boxed()
+    }
+
+    async fn send_bye_request(
+        self: &Arc<Self>,
+        headers: Option<Vec<Header>>,
+        body: Option<Vec<u8>>,
+        bye: Bye,
+    ) -> Result<Option<Response>> {
+        // Take our place in the send queue on the first poll. Hand off any
+        // unfinished work before the caller can drop its future, including
+        // the wait for the queue after Timer L.
+        let inner = self.clone();
+        let mut sending = async move { inner.do_bye(headers, body, bye).await }.boxed();
+        if let core::task::Poll::Ready(result) = futures::poll!(&mut sending) {
+            return result;
+        }
+        #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
+        let (tx, mut rx) = mpsc::channel(1);
+        crate::platform::spawn_detached(async move {
+            let _ = tx.try_send(sending.await);
+        });
+        rx.recv()
+            .await
+            .ok_or_else(|| crate::Error::Error("BYE task ended without a result".into()))?
+    }
+
+    async fn do_bye(
+        self: &Arc<Self>,
+        headers: Option<Vec<Header>>,
+        body: Option<Vec<u8>>,
+        bye: Bye,
+    ) -> Result<Option<Response>> {
+        use crate::platform::{select2, Either};
+
+        // Poll the queue and send first so shutdown still allows an immediate
+        // BYE, but never waits for the queue or a response once timers stop.
+        let shutdown = core::pin::pin!(self.endpoint_inner.cancel_token.cancelled());
+        let guard = match select2(core::pin::pin!(self.outgoing.lock()), shutdown).await {
+            Either::A(guard) => Some(guard),
+            Either::B(()) => None,
+        };
+        let (_claim, request) = {
+            let state = self.state.lock();
+            if !matches!(bye, Bye::Cleanup(_))
+                && (state.is_terminated() || self.bye_sent.load(Ordering::SeqCst))
+            {
+                return Ok(None);
+            }
+            let request = match &guard {
+                Some(_) => self.make_request(Method::Bye, None, None, None, headers, body),
+                None => Err(crate::Error::Error("endpoint shut down during BYE".into())),
+            };
+            match (bye, request) {
+                (Bye::Cleanup(claim), request) => (claim, request),
+                // A generic request that could not be built leaves the session open.
+                (Bye::Request(_), Err(e)) if guard.is_some() => return Err(e),
+                (Bye::Request(reason) | Bye::Hangup(reason), request) => {
+                    (ByeGuard::claim(self, reason), request)
+                }
+            }
+        };
+        self.send_dialog_request(request?, None, guard, None).await
     }
 
     /// End a dialog a forked 2xx established (RFC 3261 §13.2.2.4).
@@ -2045,7 +2219,7 @@ impl DialogInner {
     /// the extra branch. The BYE is built from that response's own remote
     /// target (Contact) and route set (Record-Route); the confirmed dialog's
     /// state is not touched and no dialog is registered for the branch.
-    pub(super) async fn bye_forked_branch(&self, resp: &Response) -> Result<()> {
+    pub(super) async fn bye_forked_branch(self: &Arc<Self>, resp: &Response) -> Result<()> {
         let contact_uri = resp
             .typed_contact_headers()?
             .first()
@@ -2101,23 +2275,29 @@ impl DialogInner {
     /// retransmitted our 2xx (`answered_2xx`) for 64*T1 and ended without an
     /// ACK. The dialog is terminated with [`TerminatedReason::Timeout`] and the
     /// session is ended with a BYE.
-    pub(super) async fn end_session_without_ack(&self, tx: &Transaction, answered_2xx: bool) {
-        if !answered_2xx
-            || tx.state != crate::transaction::TransactionState::Terminated
-            || self.is_terminated()
-        {
+    pub(super) async fn end_session_without_ack(
+        self: &Arc<Self>,
+        tx: &Transaction,
+        answered_2xx: bool,
+    ) {
+        if !answered_2xx || tx.state != crate::transaction::TransactionState::Terminated {
             return;
         }
         let id = self.id.lock().clone();
-        warn!(%id, "no ACK for the 2xx within 64*T1, ending the session");
-        self.transition(DialogState::Terminated(
-            id.clone(),
-            TerminatedReason::Timeout,
-        ));
-        if let Err(e) = self.send_request(Method::Bye, None, None).await {
+        {
+            let mut state = self.state.lock();
+            if state.is_terminated() || self.bye_sent.load(Ordering::SeqCst) {
+                return;
+            }
+            warn!(%id, "no ACK for the 2xx within 64*T1, ending the session");
+            self.transition_locked(
+                &mut state,
+                DialogState::Terminated(id.clone(), TerminatedReason::Timeout),
+            );
+        }
+        if let Err(e) = self.send_cleanup_bye().await {
             warn!(%id, error = %e, "BYE after missing ACK failed");
         }
-        self.abort_active_client_txs();
     }
 
     pub fn snapshot(&self) -> DialogSnapshot {
@@ -2617,6 +2797,7 @@ impl DialogInner {
         }
         debug!(from = %old_state, to = %state, "transitioning state");
         if let DialogState::Terminated(id, reason) = &state {
+            self.cancel_token.cancel();
             // `end_session_without_ack` announces `Timeout` before queuing its
             // own BYE behind already-queued mid-dialog requests on the ordered
             // CSeq lane, then aborts active client transactions once that BYE finishes.
@@ -2672,7 +2853,10 @@ impl DialogInner {
         let target = if Self::is_target_refresh(&tx.original.method) {
             match Self::parse_target_refresh_contact(&tx.original) {
                 Ok(target) => target,
-                Err(_) => return tx.reply(StatusCode::BadRequest).await,
+                Err(_) => {
+                    drop(rx);
+                    return tx.reply(StatusCode::BadRequest).await;
+                }
             }
         } else {
             None
@@ -2680,7 +2864,6 @@ impl DialogInner {
         self.process_transaction_commands(tx, rx, target).await
     }
 
-    #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
     async fn process_transaction_commands(
         &self,
         tx: &mut Transaction,
@@ -2702,7 +2885,11 @@ impl DialogInner {
                         let response = self.make_response(&tx.original, status, headers, body);
                         let accepts_refresh =
                             Self::accepts_target_refresh(&tx.original.method, &response);
-                        let send_res = tx.respond(response).await;
+                        if is_final {
+                            // Drop queued replies and wake blocked senders before the write.
+                            rx = mpsc::channel(1).1;
+                        }
+                        tx.respond(response).await?;
 
                         // Commit only once the accepting response was sent.
                         // An error (including a later 488 after reliable 183)
@@ -2710,14 +2897,13 @@ impl DialogInner {
                         // Non-INVITE respond() can terminate the transaction
                         // and move last_response into the finished cache.
                         if let Some(target) = &target {
-                            if accepts_refresh && send_res.is_ok() {
+                            if accepts_refresh {
                                 self.accept_target_refresh(cseq, target);
                             }
                         }
                         if let Some(flushed_tx) = flushed {
                             let _ = flushed_tx.try_send(());
                         }
-                        send_res?;
 
                         if is_final {
                             return Ok(());
@@ -2731,6 +2917,7 @@ impl DialogInner {
             ))
         })
         .await;
+        drop(rx);
 
         match result {
             Some(Ok(())) => Ok(()),

@@ -9,6 +9,7 @@ use crate::dialog::{
 };
 use crate::sip::{Header, HeadersExt, Method, Request, SipMessage, StatusCode};
 use crate::transaction::{
+    endpoint::EndpointInnerRef,
     key::{TransactionKey, TransactionRole},
     transaction::{Transaction, TransactionEvent},
     TransactionState, TransactionTimer,
@@ -41,6 +42,20 @@ impl Fixture {
                 .unwrap()
                 .into();
         endpoint.inner.transport_layer.add_transport(conn.clone());
+        let (dialog, states) = Self::new_dialog(role, endpoint.inner, &conn);
+        Self {
+            dialog,
+            states,
+            conn,
+            wire,
+        }
+    }
+
+    fn new_dialog(
+        role: TransactionRole,
+        endpoint: EndpointInnerRef,
+        conn: &SipConnection,
+    ) -> (InviteDialog, UnboundedReceiver<DialogState>) {
         let (sender, states) = unbounded_channel();
         let (tu, _) = unbounded_channel();
         let id = DialogId {
@@ -63,7 +78,7 @@ impl Fixture {
                 role,
                 id.clone(),
                 request(Method::Invite, 1),
-                endpoint.inner,
+                endpoint,
                 sender,
                 None,
                 Some("sip:bob@127.0.0.1:5060".try_into().unwrap()),
@@ -74,12 +89,7 @@ impl Fixture {
         inner.set_remote_target("sip:peer@127.0.0.1:5060".try_into().unwrap(), None);
         inner.set_server_connection(Some(conn.clone()));
         *inner.state.lock() = DialogState::Confirmed(id, Default::default());
-        Self {
-            dialog: InviteDialog::from_inner(inner),
-            states,
-            conn,
-            wire,
-        }
+        (InviteDialog::from_inner(inner), states)
     }
 
     fn transaction(&self, method: Method, cseq: u32) -> Transaction {
@@ -645,7 +655,7 @@ async fn non_invite_requests_and_bye_remain_available_while_invite_pending() {
     assert!(bye.as_mut().now_or_never().is_none());
     let wire_bye = f.next_request(Method::Bye);
     f.respond(&wire_bye, StatusCode::OK, vec![]);
-    assert!(matches!(bye.as_mut().now_or_never(), Some(Ok(()))));
+    bye.await.unwrap();
     assert!(dialog.inner.is_terminated());
     f.respond(&invite, StatusCode::NotAcceptableHere, vec![]);
     // BYE already terminated the dialog and aborted the in-flight re-INVITE
@@ -788,6 +798,304 @@ async fn client_accepted_retransmission_window_does_not_block_next_invite() {
     f.assert_local_blocked();
 }
 
+#[tokio::test]
+async fn dialog_token_is_cancelled_when_terminated_is_published() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    struct CheckToken(crate::platform::CancellationToken);
+    impl std::task::Wake for CheckToken {
+        fn wake(self: Arc<Self>) {
+            assert!(self.0.is_cancelled());
+        }
+    }
+    let token = f.dialog.cancel_token().clone();
+    assert!(!token.is_cancelled());
+    let waker = std::task::Waker::from(Arc::new(CheckToken(token.clone())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(f.states.poll_recv(&mut cx).is_pending());
+    let mut bye = f.transaction(Method::Bye, 2);
+    f.dialog.handle(&mut bye).await.unwrap();
+    assert!(matches!(
+        f.states.try_recv(),
+        Ok(DialogState::Terminated(..))
+    ));
+    assert!(token.is_cancelled());
+}
+
+#[tokio::test]
+async fn dropping_bye_before_or_after_the_write_still_ends_the_dialog() {
+    for before_write in [true, false] {
+        let mut f = Fixture::new(TransactionRole::Client).await;
+        let (_, incoming) = unbounded_channel();
+        let (outgoing, mut wire) = tokio::sync::mpsc::channel(1);
+        let permit = if before_write {
+            Some(outgoing.reserve().await.unwrap())
+        } else {
+            None
+        };
+        let conn = ChannelConnection::create_connection_bounded(
+            incoming,
+            outgoing.clone(),
+            f.conn.get_addr().clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        f.dialog.inner.set_server_connection(Some(conn.into()));
+
+        let before = f.dialog.inner.get_local_seq();
+        assert!(f.dialog.bye().now_or_never().is_none());
+        assert_eq!(f.dialog.inner.get_local_seq(), before + 1);
+        assert_eq!(wire.is_empty(), before_write);
+        drop(permit);
+        let TransportEvent::Incoming(SipMessage::Request(bye), _, _) = wire.recv().await.unwrap()
+        else {
+            panic!("expected BYE");
+        };
+        assert_eq!(bye.method, Method::Bye);
+        f.dialog.bye().await.unwrap();
+        f.respond(&bye, StatusCode::OK, vec![]);
+        assert!(matches!(
+            f.states.recv().await,
+            Some(DialogState::Terminated(_, TerminatedReason::UacBye))
+        ));
+        assert!(wire.is_empty());
+        assert_eq!(f.dialog.inner.get_local_seq(), before + 1);
+    }
+}
+
+#[tokio::test]
+async fn bye_through_request_returns_481_and_ends_the_dialog() {
+    for role in [TransactionRole::Client, TransactionRole::Server] {
+        let mut f = Fixture::new(role).await;
+        let dialog = f.dialog.clone();
+        let mut sending = std::pin::pin!(dialog.request(Method::Bye, None, None));
+        assert!(sending.as_mut().now_or_never().is_none());
+        let bye = f.next_request(Method::Bye);
+        assert!(dialog.inner.is_confirmed());
+        f.respond(&bye, StatusCode::CallTransactionDoesNotExist, vec![]);
+        let response = sending.await.unwrap().unwrap();
+        assert_eq!(
+            response.status_code,
+            StatusCode::CallTransactionDoesNotExist
+        );
+        assert!(matches!(
+            (role, dialog.state()),
+            (
+                TransactionRole::Client,
+                DialogState::Terminated(_, TerminatedReason::UacBye)
+            ) | (
+                TransactionRole::Server,
+                DialogState::Terminated(_, TerminatedReason::UasBye)
+            )
+        ));
+    }
+}
+
+#[tokio::test]
+async fn bye_writes_after_shutdown_when_the_send_queue_is_free() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    f.dialog.inner.endpoint_inner.cancel_token.cancel();
+    assert!(f.dialog.bye().await.is_err());
+    f.next_request(Method::Bye);
+    assert!(f.wire.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_bye_waiting_in_the_send_queue() {
+    let f = Fixture::new(TransactionRole::Client).await;
+    let (outgoing, wire) = tokio::sync::mpsc::channel(1);
+    let _permit = outgoing.reserve().await.unwrap();
+    let conn = ChannelConnection::create_connection_bounded(
+        unbounded_channel().1,
+        outgoing.clone(),
+        f.conn.get_addr().clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    let dialog = f.dialog;
+    dialog.inner.set_server_connection(Some(conn.into()));
+    let mut update = std::pin::pin!(dialog.update(None, None));
+    assert!(update.as_mut().now_or_never().is_none());
+    let mut bye = std::pin::pin!(dialog.bye());
+    assert!(bye.as_mut().now_or_never().is_none());
+    dialog.inner.endpoint_inner.cancel_token.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), bye).await;
+    assert!(matches!(result, Ok(Err(_))), "{result:?}");
+    assert!(matches!(
+        dialog.state(),
+        DialogState::Terminated(_, TerminatedReason::UacBye)
+    ));
+    assert!(matches!(
+        update.now_or_never(),
+        Some(Err(crate::Error::Error(message))) if message == "endpoint shut down during request"
+    ));
+    assert!(wire.is_empty());
+}
+
+#[tokio::test]
+async fn queued_bye_through_request_is_skipped_after_the_peers_bye() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let dialog = f.dialog.clone();
+    let before = dialog.inner.get_local_seq();
+    let queue = dialog.inner.outgoing.lock().await;
+    let mut sending = std::pin::pin!(dialog.request(Method::Bye, None, None));
+    assert!(sending.as_mut().now_or_never().is_none());
+    let mut bye = f.transaction(Method::Bye, 2);
+    f.dialog.handle(&mut bye).await.unwrap();
+    assert!(matches!(
+        f.wire.try_recv(),
+        Ok(TransportEvent::Incoming(SipMessage::Response(_), _, _))
+    ));
+    drop(queue);
+    tokio::select! {
+        result = &mut sending => assert!(matches!(result, Ok(None))),
+        event = f.wire.recv() => panic!("unexpected outgoing BYE: {event:?}"),
+    }
+    assert_eq!(dialog.inner.get_local_seq(), before);
+    assert!(f.wire.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn simultaneous_byes_send_one_request() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let dialog = f.dialog.clone();
+    let queue = dialog.inner.outgoing.lock().await;
+    let mut first = Box::pin(dialog.bye());
+    assert!(first.as_mut().now_or_never().is_none());
+    let mut second = Box::pin(dialog.bye());
+    assert!(second.as_mut().now_or_never().is_none());
+    drop(queue);
+    second.await.unwrap();
+    let bye = f.next_request(Method::Bye);
+    assert_eq!(
+        dialog.inner.get_local_seq(),
+        bye.cseq_header().unwrap().seq().unwrap()
+    );
+    assert!(f.wire.try_recv().is_err());
+    assert!(f.states.try_recv().is_err());
+    f.respond(&bye, StatusCode::OK, vec![]);
+    first.await.unwrap();
+    assert!(matches!(
+        f.states.try_recv(),
+        Ok(DialogState::Terminated(_, TerminatedReason::UacBye))
+    ));
+}
+
+#[tokio::test]
+async fn timer_l_does_not_send_a_second_bye() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let dialog = f.dialog.clone();
+    let mut update = Box::pin(dialog.update(None, None));
+    assert!(update.as_mut().now_or_never().is_none());
+    f.next_request(Method::Update);
+    let mut sending = Box::pin(dialog.bye());
+    assert!(sending.as_mut().now_or_never().is_none());
+    let bye = f.next_request(Method::Bye);
+    let mut expired = f.transaction(Method::Invite, 2);
+    expired.state = TransactionState::Terminated;
+    assert!(dialog
+        .inner
+        .end_session_without_ack(&expired, true)
+        .now_or_never()
+        .is_some());
+    assert!(f.wire.try_recv().is_err());
+    assert!(f.states.try_recv().is_err());
+    assert!(update.as_mut().now_or_never().is_none());
+    f.respond(&bye, StatusCode::OK, vec![]);
+    sending.await.unwrap();
+    assert!(matches!(update.now_or_never(), Some(Ok(None))));
+    assert!(matches!(
+        f.states.try_recv(),
+        Ok(DialogState::Terminated(_, TerminatedReason::UasBye))
+    ));
+}
+
+#[tokio::test]
+async fn queued_ok_fails_when_487_answers_the_reinvite() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let (outgoing, mut wire) = tokio::sync::mpsc::channel(1);
+    let permit = outgoing.clone().reserve_owned().await.unwrap();
+    let addr = f.conn.get_addr().clone();
+    f.conn =
+        ChannelConnection::create_connection_bounded(unbounded_channel().1, outgoing, addr, None)
+            .await
+            .unwrap()
+            .into();
+    let mut invite = f.transaction(Method::Invite, 2);
+    let mut dialog = f.dialog.clone();
+    let mut handling = std::pin::pin!(dialog.handle(&mut invite));
+    assert!(handling.as_mut().now_or_never().is_none());
+    let handle = f.update_handle();
+    handle.reply(StatusCode::RequestTerminated).await.unwrap();
+    let mut ok = Box::pin(handle.reply_and_wait(StatusCode::OK));
+    assert!(ok.as_mut().now_or_never().is_none());
+    assert!(handling.as_mut().now_or_never().is_none());
+    assert!(handle.is_closed());
+    assert!(
+        matches!(ok.now_or_never(), Some(Err(crate::Error::Error(message))) if message == "the response was dropped")
+    );
+
+    drop(permit);
+    let _ = handling.as_mut().now_or_never();
+    let Ok(TransportEvent::Incoming(SipMessage::Response(response), _, _)) = wire.try_recv() else {
+        panic!("expected re-INVITE response");
+    };
+    assert_eq!(response.status_code, StatusCode::RequestTerminated);
+}
+
+#[tokio::test]
+async fn respond_and_wait_reports_a_failed_final_write() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let mut invite = f.transaction(Method::Invite, 2);
+    let mut dialog = f.dialog.clone();
+    let mut handling = std::pin::pin!(dialog.handle(&mut invite));
+    assert!(handling.as_mut().now_or_never().is_none());
+    let handle = f.update_handle();
+    drop(f.wire);
+    let (sent, handled) = tokio::join!(
+        handle.respond_and_wait(StatusCode::OK, None, None),
+        handling
+    );
+    assert!(handled.is_err());
+    assert!(
+        matches!(sent, Err(crate::Error::Error(message)) if message == "the response was dropped")
+    );
+}
+
+#[tokio::test]
+async fn superseded_reinvite_leaves_the_next_cseq_available() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let before = f.dialog.inner.get_local_seq();
+    let options = ReinviteOptions::default();
+    let request = f
+        .dialog
+        .prepare_reinvite(None, Some(b"offer".to_vec()))
+        .unwrap();
+    let inner = f.dialog.inner.clone();
+    let queue = inner.outgoing.lock().await;
+    let superseded = options.superseded.clone();
+    let mut sending = std::pin::pin!(inner.do_reinvite(request, options));
+    assert!(sending.as_mut().now_or_never().is_none());
+    f.assert_local_blocked();
+    superseded.cancel();
+    drop(queue);
+    tokio::select! {
+        result = &mut sending => assert!(matches!(result, Err(crate::Error::Error(message)) if message == "re-INVITE was superseded")),
+        event = f.wire.recv() => panic!("unexpected request: {event:?}"),
+    }
+    assert!(f.wire.try_recv().is_err());
+    assert_eq!(f.dialog.inner.get_local_seq(), before);
+
+    let dialog = f.dialog.clone();
+    let mut next = Box::pin(dialog.reinvite(None, Some(b"new offer".to_vec())));
+    assert!(next.as_mut().now_or_never().is_none());
+    let invite = f.next_request(Method::Invite);
+    assert_eq!(invite.cseq_header().unwrap().seq().unwrap(), before + 1);
+    f.respond(&invite, StatusCode::OK, vec![]);
+    assert_eq!(next.await.unwrap().unwrap().status_code, StatusCode::OK);
+}
+
 /// RFC 3261 §15.1.1: the session is over once our BYE is handed to its
 /// transaction, although the dialog is confirmed until the BYE is answered.
 #[tokio::test]
@@ -885,8 +1193,12 @@ async fn invite_that_waits_behind_our_bye_is_not_sent() {
         assert!(sending.as_mut().now_or_never().is_none());
         drop(queue);
 
-        assert!(bye.as_mut().now_or_never().is_none());
-        let sent = f.next_request(Method::Bye).cseq_header().unwrap().seq();
+        let Some(TransportEvent::Incoming(SipMessage::Request(bye), _, _)) = f.wire.recv().await
+        else {
+            panic!("expected BYE");
+        };
+        assert_eq!(bye.method, Method::Bye);
+        let sent = bye.cseq_header().unwrap().seq();
         let refused = sending.as_mut().now_or_never();
         assert!(
             matches!(refused, Some(Ok(None) | Err(crate::Error::Error(_)))),
@@ -1459,10 +1771,12 @@ async fn early_update_registry_lookup_requires_the_learned_remote_tag() {
 #[tokio::test]
 async fn hangup_racing_a_2xx_sends_cancel_or_bye() {
     let mut fixture = Fixture::new(TransactionRole::Client).await;
-    let id = fixture.dialog.id();
-    let inner = fixture.dialog.inner.clone();
+    let endpoint = fixture.dialog.inner.endpoint_inner.clone();
     for round in 0..20_000 {
-        inner.cancel_requested.store(false, Ordering::SeqCst);
+        (fixture.dialog, fixture.states) =
+            Fixture::new_dialog(TransactionRole::Client, endpoint.clone(), &fixture.conn);
+        let id = fixture.dialog.id();
+        let inner = fixture.dialog.inner.clone();
         *inner.state.lock() = DialogState::Early(id.clone(), Default::default());
         let start = Barrier::new(2);
         std::thread::scope(|scope| {
@@ -1474,13 +1788,19 @@ async fn hangup_racing_a_2xx_sends_cancel_or_bye() {
                 }
             });
             start.wait();
-            // Polling sends the request; dropping the future drops its transaction.
+            // A BYE can outlive this poll, so each round needs its own dialog.
             let _ = tokio::task::unconstrained(fixture.dialog.hangup()).now_or_never();
         });
-        assert!(
-            fixture.wire.try_recv().is_ok(),
-            "round {round}: hangup() sent neither CANCEL nor BYE"
-        );
-        while fixture.wire.try_recv().is_ok() {}
+        let Ok(TransportEvent::Incoming(SipMessage::Request(request), _, _)) =
+            fixture.wire.try_recv()
+        else {
+            panic!("round {round}: hangup() sent neither CANCEL nor BYE");
+        };
+        if request.method == Method::Bye {
+            fixture.respond(&request, StatusCode::OK, vec![]);
+            fixture.dialog.cancel_token().cancelled().await;
+        } else {
+            assert_eq!(request.method, Method::Cancel);
+        }
     }
 }

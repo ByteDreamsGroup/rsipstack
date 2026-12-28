@@ -48,7 +48,11 @@ use super::dialog::{
 };
 use super::invite_dialog::InviteDialog;
 use super::DialogId;
-use crate::platform::{mpsc::UnboundedSender, sync::Mutex, CancellationToken};
+use crate::platform::{
+    mpsc::{self, UnboundedSender},
+    sync::Mutex,
+    CancellationToken,
+};
 use crate::prelude::*;
 use crate::sip::{
     prelude::HeadersExt, Header, Method, Request, Response, SipMessage, StatusCode, StatusCodeKind,
@@ -90,11 +94,16 @@ pub trait InviteAnswerHandler: Send + Sync {
     fn fallback_answer(&self, response: &Response) -> AckBody;
 }
 
-/// Controls for one prepared re-INVITE. Cancellation sends CANCEL after the
-/// first provisional response and still waits for the final INVITE response.
+/// Controls for one prepared re-INVITE.
 #[derive(Clone, Default)]
 pub struct ReinviteOptions {
+    /// Send CANCEL after the first provisional response and still wait for
+    /// the final INVITE response.
     pub cancellation: CancellationToken,
+    /// Cancel when a later offer or answer has replaced this one. Checked once,
+    /// just before taking a CSeq. After that the exchange proceeds, including
+    /// any authentication retry. This token never sends CANCEL.
+    pub superseded: CancellationToken,
     pub answer_handler: Option<Arc<dyn InviteAnswerHandler>>,
     /// Validated 101..199 responses, before the final result. A closed observer
     /// does not cancel the SIP transaction.
@@ -156,7 +165,7 @@ impl InviteDialog {
         }
         let inner = self.inner.clone();
         #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
-        let (tx, mut rx) = crate::platform::mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(1);
         crate::platform::spawn_detached(async move {
             let _ = tx.try_send(inner.do_reinvite(request, options).await);
         });
@@ -312,7 +321,7 @@ impl RequestCancellation {
 
 impl DialogInner {
     pub(super) async fn process_reinvite(
-        &self,
+        self: &Arc<Self>,
         tx: &mut Transaction,
         notify_confirmed: bool,
     ) -> Result<()> {
@@ -364,7 +373,6 @@ impl DialogInner {
         Ok(())
     }
 
-    #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
     async fn process_reinvite_commands(
         &self,
         tx: &mut Transaction,
@@ -374,12 +382,15 @@ impl DialogInner {
         use crate::platform::{select3, Which3};
         let target = match Self::parse_target_refresh_contact(&tx.original) {
             Ok(target) => target,
-            Err(_) => return tx.reply(StatusCode::BadRequest).await,
+            Err(_) => {
+                drop(commands);
+                return tx.reply(StatusCode::BadRequest).await;
+            }
         };
         let cseq = tx.original.cseq_header()?.seq()?;
         let mut deadline =
             core::pin::pin!(crate::platform::sleep(self.endpoint_inner.option.t1x64));
-        loop {
+        let fallback = loop {
             let selected = {
                 let command = commands.recv().boxed();
                 let event = core::pin::pin!(tx.tu_receiver.recv());
@@ -392,10 +403,15 @@ impl DialogInner {
                     body,
                     flushed,
                 })) => {
+                    let is_final = status.kind() != StatusCodeKind::Provisional;
                     let response = self.make_response(&tx.original, status, headers, body);
                     let refresh = Self::accepts_target_refresh(&tx.original.method, &response);
-                    let send_res = tx.respond(response).await;
-                    if refresh && send_res.is_ok() {
+                    if is_final {
+                        // Drop queued replies and wake blocked senders before the write.
+                        commands = mpsc::channel(1).1;
+                    }
+                    tx.respond(response).await?;
+                    if refresh {
                         if let Some(target) = &target {
                             self.accept_target_refresh(cseq, target);
                         }
@@ -403,27 +419,28 @@ impl DialogInner {
                     if let Some(flushed_tx) = flushed {
                         let _ = flushed_tx.try_send(());
                     }
-                    send_res?;
+                    if is_final {
+                        return Ok(());
+                    }
                 }
-                Which3::A(None) => {
-                    return tx
-                        .reply(self.unanswered_request_status(&tx.original.method))
-                        .await
+                Which3::A(None) if control.cancellation.is_cancelled() => {
+                    break StatusCode::RequestTerminated
                 }
+                Which3::A(None) => break self.unanswered_request_status(&tx.original.method),
                 Which3::B(Some(event)) => match tx.dispatch_event(event).await {
                     Some(Some(SipMessage::Request(request)))
                         if request.method == Method::Cancel =>
                     {
                         control.cancellation.cancel();
                         if !control.observed.load(Ordering::SeqCst) {
-                            return tx.reply(StatusCode::RequestTerminated).await;
+                            break StatusCode::RequestTerminated;
                         }
                     }
                     Some(None) => return Ok(()),
                     _ => {}
                 },
                 Which3::B(None) => return Ok(()),
-                Which3::C(_) => return tx.reply(StatusCode::ServerTimeOut).await,
+                Which3::C(_) => break StatusCode::ServerTimeOut,
             }
             if tx
                 .last_response
@@ -432,7 +449,9 @@ impl DialogInner {
             {
                 return Ok(());
             }
-        }
+        };
+        drop(commands);
+        tx.reply(fallback).await
     }
 
     pub(super) async fn answer_reinvite(
