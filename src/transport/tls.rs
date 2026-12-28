@@ -130,10 +130,14 @@ impl ReloadableCertResolver {
     ) -> std::result::Result<Self, Error> {
         let certified_key = Self::create_certified_key(cert_data, key_data, &provider)?;
 
-        Ok(Self {
+        Ok(Self::from_certified_key(certified_key, provider))
+    }
+
+    fn from_certified_key(certified_key: Arc<CertifiedKey>, provider: Arc<CryptoProvider>) -> Self {
+        Self {
             key_and_cert: crate::platform::sync::RwLock::new(TlsKeyAndCert { certified_key }),
             provider,
-        })
+        }
     }
 
     fn create_certified_key(
@@ -310,6 +314,26 @@ impl TlsListenerConnection {
         })
     }
 
+    /// Like [`Self::new`], for an application that has already loaded its
+    /// certificate chain and private key into rustls's own type.
+    ///
+    /// The handshakes and a later [`Self::reload_tls_config`] use rustls's
+    /// process-wide crypto provider, as described at [`TlsConfig`]. If rustls has none,
+    /// this call panics. A reload still takes PEM with a PKCS#8 or PKCS#1 key.
+    pub async fn with_certified_key(
+        local_addr: SocketAddr,
+        external: Option<SocketAddr>,
+        certified_key: Arc<CertifiedKey>,
+    ) -> Result<Self> {
+        let listener = Self::new(local_addr, external, TlsConfig::default()).await?;
+        let resolver = ReloadableCertResolver::from_certified_key(
+            certified_key,
+            ServerConfig::builder().crypto_provider().clone(),
+        );
+        *listener.inner.cert_resolver.lock() = Some(Arc::new(resolver));
+        Ok(listener)
+    }
+
     pub async fn serve_listener(
         &self,
         transport_layer_inner: TransportLayerInnerRef,
@@ -323,8 +347,7 @@ impl TlsListenerConnection {
         socket.bind(&local.into())?;
         socket.listen(128)?;
         let listener = TcpListener::from_std(socket.into())?;
-        let (acceptor, resolver) = Self::create_acceptor(&self.inner.config).await?;
-        *self.inner.cert_resolver.lock() = Some(resolver);
+        let acceptor = self.create_acceptor()?;
         let listener_local_addr = self.get_addr().clone();
 
         crate::platform::spawn(async move {
@@ -403,10 +426,30 @@ impl TlsListenerConnection {
         Ok(())
     }
 
-    async fn create_acceptor(
-        config: &TlsConfig,
-    ) -> Result<(TlsAcceptor, Arc<ReloadableCertResolver>)> {
-        let resolver = ReloadableCertResolver::new(
+    fn create_acceptor(&self) -> Result<TlsAcceptor> {
+        // The acceptor and the handle kept for `reload_tls_config` must share
+        // one resolver: a clone has its own lock and certificate, and a
+        // reload of the clone would never reach a handshake.
+        let resolver = {
+            let mut guard = self.inner.cert_resolver.lock();
+            match &*guard {
+                Some(resolver) => resolver.clone(),
+                None => {
+                    let resolver = Arc::new(Self::load_resolver(&self.inner.config)?);
+                    *guard = Some(resolver.clone());
+                    resolver
+                }
+            }
+        };
+        let server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+
+        Ok(TlsAcceptor::from(Arc::new(server_config)))
+    }
+
+    fn load_resolver(config: &TlsConfig) -> Result<ReloadableCertResolver> {
+        ReloadableCertResolver::new(
             config
                 .cert
                 .as_ref()
@@ -416,17 +459,7 @@ impl TlsListenerConnection {
                 .as_ref()
                 .ok_or_else(|| Error::Error("No private key provided".to_string()))?,
             ServerConfig::builder().crypto_provider().clone(),
-        )?;
-        // The acceptor and the handle kept for `reload_tls_config` must share
-        // one resolver: a clone has its own lock and certificate, and a
-        // reload of the clone would never reach a handshake.
-        let resolver = Arc::new(resolver);
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(resolver.clone());
-
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
-        Ok((acceptor, resolver))
+        )
     }
 
     pub async fn reload_tls_config(&self, cert: Vec<u8>, key: Vec<u8>) -> Result<()> {
