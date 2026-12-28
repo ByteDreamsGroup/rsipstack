@@ -236,7 +236,7 @@ fn validate_via_header(s: &str) -> Result<(), Error> {
 }
 
 fn validate_replacements(start_line: &str, headers: &Headers) -> Result<(), Error> {
-    use crate::sip::headers::typed::parse_helpers::find_unquoted_lt;
+    use crate::sip::headers::typed::parse_helpers::{find_unquoted_lt, split_comma_entries};
     use core::char::REPLACEMENT_CHARACTER;
 
     if !start_line.starts_with("SIP/") && start_line.contains(REPLACEMENT_CHARACTER) {
@@ -254,17 +254,33 @@ fn validate_replacements(start_line: &str, headers: &Headers) -> Result<(), Erro
             | Header::UserAgent(_)
             | Header::Warning(_)
             | Header::Reason(_)
-            | Header::Other(..) => continue,
+            | Header::ContentLength(_) => continue,
+            Header::Other(name, _)
+                if !name.eq_ignore_ascii_case("SIP-ETag")
+                    && !name.eq_ignore_ascii_case("SIP-If-Match") =>
+            {
+                continue
+            }
             Header::From(_)
             | Header::To(_)
             | Header::Contact(_)
             | Header::ReplyTo(_)
             | Header::PAssertedIdentity(_)
             | Header::PPreferredIdentity(_)
-                if find_unquoted_lt(value)?
-                    .is_some_and(|lt| !value[lt..].contains(REPLACEMENT_CHARACTER)) =>
-            {
-                continue
+            | Header::ReferTo(_)
+            | Header::ReferredBy(_)
+            | Header::Diversion(_)
+            | Header::HistoryInfo(_) => {
+                for entry in split_comma_entries(value) {
+                    if !entry.contains(REPLACEMENT_CHARACTER) {
+                        continue;
+                    }
+                    let start = find_unquoted_lt(&entry)?.unwrap_or(0);
+                    if entry[start..].contains(REPLACEMENT_CHARACTER) {
+                        return Err(Error::ParseError("invalid UTF-8 in SIP address".into()));
+                    }
+                }
+                continue;
             }
             _ => {}
         }
@@ -470,6 +486,8 @@ mod tests {
         for line in [
             b"Subject: M\xfcller".as_slice(),
             b"From: \"M\xfcller\" <sip:a@a>;tag=a",
+            b"Contact: <sip:a@a>, \"M\xfcller\" <sip:b@b>",
+            b"Referred-By: \"M\xfcller\" <sip:a@a>",
             b"SIP/2.0 180 f\xfcr",
             "Via: SIP/2.0/TCP a;branch=z9hG4bK2;x=\"�\"".as_bytes(),
         ] {
@@ -490,6 +508,8 @@ mod tests {
             b"From: <sip:a@a>;tag=a\xfc",
             b"Via: SIP/2.0/TCP a;branch=z9hG4bK\xfc",
             b"Contact: <sip:a\xfc@a>",
+            b"Contact: sip:a\xfc@a, <sip:b@b>",
+            b"SIP-ETag: a\xfc",
             b"Record-Route: <sip:a\xfc@a;lr>",
             b"WWW-Authenticate: Digest realm=\"a\", nonce=\"n\", opaque=\"x\xfc\"",
             b"INVITE sip:b\xfc@b SIP/2.0",

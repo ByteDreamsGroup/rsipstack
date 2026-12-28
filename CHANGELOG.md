@@ -3,7 +3,8 @@
 ## 0.8.13
 
 - Invalid UTF-8 in display names, reason phrases, descriptive fields and unknown
-  headers becomes U+FFFD in replies and forwarded messages. UDP now checks later
+  headers becomes U+FFFD in replies and forwarded messages. SIP-ETag and
+  SIP-If-Match reject invalid UTF-8. UDP now checks later
   headers too, rejecting malformed messages and answering eligible requests with
   400 for an invalid Content-Length.
 - Stream readers skip a refused SIP message when they can read its header block
