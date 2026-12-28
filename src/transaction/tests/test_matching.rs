@@ -32,7 +32,7 @@ fn client(req: &Request) -> TransactionKey {
 fn via(req: &mut Request, value: &str) {
     req.headers.unique_push(headers::Via::new(value).into());
 }
-async fn channel() -> (SipConnection, SipAddr, UnboundedReceiver<TransportEvent>) {
+pub(super) async fn channel() -> (SipConnection, SipAddr, UnboundedReceiver<TransportEvent>) {
     let (sender, receiver) = unbounded_channel();
     let addr = SipAddr::new(
         crate::sip::Transport::Udp,

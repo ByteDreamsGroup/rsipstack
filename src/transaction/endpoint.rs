@@ -571,9 +571,7 @@ impl EndpointInner {
                                 _ => {}
                             }
 
-                            if let Ok(Some(tag)) = resp.to_header().and_then(|h| h.tag()) {
-                                last_req.to_header_mut().and_then(|h| h.mut_tag(tag)).ok();
-                            }
+                            *last_req.to_header_mut()? = resp.to_header()?.clone();
 
                             return connection.send(last_message, Some(from)).await;
                         }

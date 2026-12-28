@@ -342,3 +342,137 @@ async fn test_server_invite_ack_during_final_response_send() {
         assert_eq!(endpoint.inner.waiting_ack_cseq.len(), 0);
     }
 }
+
+/// RFC 4475 §3.4.1: the caller omits its From tag throughout the dialog.
+#[tokio::test]
+async fn peer_ack_uses_the_first_answered_dialog() -> crate::Result<()> {
+    use crate::sip::Header;
+    use crate::transaction::{
+        key::{TransactionKey, TransactionRole},
+        transaction::Transaction,
+    };
+    use futures::FutureExt;
+    for (same_branch, legacy, second) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (true, false, Some(";tag=other")),
+        (false, false, Some(";tag=x;tag=y")),
+    ] {
+        let endpoint = EndpointBuilder::new().build();
+        let (conn, addr, _out) = super::test_matching::channel().await;
+        let mut transactions = Vec::new();
+        for seq in [1, 2] {
+            let mut invite = make_reinvite("UDP", seq);
+            invite
+                .headers
+                .unique_push(Header::From("<sip:alice@example.com>".into()));
+            if legacy {
+                invite.headers.unique_push(Header::Via(
+                    format!("SIP/2.0/UDP 127.0.0.1:5060;branch=old-{seq}").into(),
+                ));
+            }
+            let key = TransactionKey::from_request(&invite, TransactionRole::Server)?;
+            let mut tx = Transaction::new_server(
+                key,
+                invite.clone(),
+                endpoint.inner.clone(),
+                Some(conn.clone()),
+            );
+            tx.reply(StatusCode::OK).await?;
+            if let Some(tag) = second {
+                let mut other = tx.last_response.clone().unwrap();
+                other
+                    .headers
+                    .unique_push(Header::To(format!("<sip:bob@example.com>{tag}").into()));
+                tx.respond(other).await?;
+            }
+            let mut ack = make_2xx_ack(&invite, seq);
+            ack.headers
+                .unique_push(Header::Via(invite.via_header()?.clone()));
+            let mut wrong = ack.clone();
+            wrong
+                .headers
+                .unique_push(Header::To("<sip:bob@example.com>;tag=other".into()));
+            endpoint
+                .inner
+                .on_received_message(wrong.into(), conn.clone(), &addr)
+                .await?;
+            assert!(tx.receive().now_or_never().is_none());
+            assert_eq!(tx.state, TransactionState::Accepted);
+            if legacy {
+                ack.headers.unique_push(Header::Via(
+                    "SIP/2.0/UDP 127.0.0.1:5060;branch=old-ack".into(),
+                ));
+            } else if !same_branch {
+                ack = make_2xx_ack(&invite, seq);
+            }
+            transactions.push((tx, ack));
+        }
+        assert_eq!(endpoint.inner.waiting_ack_cseq.len(), 2);
+        for (mut tx, ack) in transactions.into_iter().rev() {
+            endpoint
+                .inner
+                .on_received_message(ack.into(), conn.clone(), &addr)
+                .await?;
+            assert!(matches!(
+                tx.receive().now_or_never(),
+                Some(Some(SipMessage::Request(_)))
+            ));
+            assert_eq!(tx.state, TransactionState::Terminated);
+        }
+        assert_eq!(endpoint.inner.waiting_ack_cseq.len(), 0);
+        assert_eq!(endpoint.inner.waiting_ack.len(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_placeholder_ack_copies_final_to() -> crate::Result<()> {
+    use crate::sip::Header;
+    use crate::transaction::{
+        key::{TransactionKey, TransactionRole},
+        transaction::{Transaction, TransactionEvent},
+    };
+    use crate::transport::TransportEvent;
+    let endpoint = EndpointBuilder::new().build();
+    let (conn, addr, mut out) = super::test_matching::channel().await;
+    let mut invite = make_reinvite("UDP", 1);
+    invite
+        .headers
+        .unique_push(Header::To("<sip:bob@example.com>".into()));
+    let key = TransactionKey::from_request(&invite, TransactionRole::Client)?;
+    let mut tx = Transaction::new_client(
+        key,
+        invite.clone(),
+        endpoint.inner.clone(),
+        Some(conn.clone()),
+    );
+    tx.send().await?;
+    out.try_recv().unwrap();
+    let mut ringing = endpoint
+        .inner
+        .make_response(&invite, StatusCode::Ringing, None);
+    ringing
+        .headers
+        .unique_push(Header::To("<sip:bob@example.com>;tag=t".into()));
+    tx.tu_sender
+        .send(TransactionEvent::Received(ringing.into(), None))?;
+    tx.receive().await.unwrap();
+    drop(tx);
+    let mut ok = endpoint.inner.make_response(&invite, StatusCode::OK, None);
+    ok.headers
+        .unique_push(Header::To(invite.to_header()?.clone()));
+    ok.headers
+        .push(Header::Contact("<sip:bob@127.0.0.1>".into()));
+    endpoint
+        .inner
+        .on_received_message(ok.into(), conn, &addr)
+        .await?;
+    let TransportEvent::Incoming(SipMessage::Request(ack), _, _) = out.try_recv().unwrap() else {
+        panic!("ACK")
+    };
+    assert_eq!(ack.method, Method::Ack);
+    assert!(ack.to_header()?.tag()?.is_none());
+    Ok(())
+}

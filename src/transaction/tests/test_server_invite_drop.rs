@@ -169,6 +169,7 @@ async fn test_cleanup_server_invite_terminated_removes_waiting_ack() -> crate::R
     tx.state = crate::transaction::TransactionState::Terminated;
 
     let dialog_id = crate::dialog::DialogId::try_from((&resp, TransactionRole::Server))?;
+    tx.ack_dialog = Some(dialog_id.clone());
     endpoint
         .inner
         .waiting_ack
@@ -650,6 +651,7 @@ async fn test_cleanup_server_invite_confirmed_drop_removes_waiting_ack() -> crat
     tx.state = crate::transaction::TransactionState::Confirmed;
 
     let dialog_id = crate::dialog::DialogId::try_from((&resp, TransactionRole::Server))?;
+    tx.ack_dialog = Some(dialog_id.clone());
     endpoint
         .inner
         .waiting_ack
