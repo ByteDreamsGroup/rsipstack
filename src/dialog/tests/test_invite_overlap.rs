@@ -788,6 +788,20 @@ async fn client_accepted_retransmission_window_does_not_block_next_invite() {
     f.assert_local_blocked();
 }
 
+#[tokio::test]
+async fn dialog_token_is_cancelled_when_terminated_is_published() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let token = f.dialog.cancel_token().clone();
+    assert!(!token.is_cancelled());
+    let mut bye = f.transaction(Method::Bye, 2);
+    f.dialog.handle(&mut bye).await.unwrap();
+    assert!(matches!(
+        f.states.try_recv(),
+        Ok(DialogState::Terminated(..))
+    ));
+    assert!(token.is_cancelled());
+}
+
 /// RFC 3261 §15.1.1: the session is over once our BYE is handed to its
 /// transaction, although the dialog is confirmed until the BYE is answered.
 #[tokio::test]

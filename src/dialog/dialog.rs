@@ -2589,6 +2589,7 @@ impl DialogInner {
         }
         debug!(from = %old_state, to = %state, "transitioning state");
         if let DialogState::Terminated(id, reason) = &state {
+            self.cancel_token.cancel();
             // `end_session_without_ack` announces `Timeout` before queuing its
             // own BYE behind already-queued mid-dialog requests on the ordered
             // CSeq lane, then aborts active client transactions once that BYE finishes.
