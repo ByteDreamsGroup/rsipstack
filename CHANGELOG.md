@@ -2,8 +2,13 @@
 
 ## 0.8.13
 
+- Invalid UTF-8 in display names, reason phrases, descriptive fields and unknown
+  headers becomes U+FFFD in replies and forwarded messages. SIP-ETag and
+  SIP-If-Match reject invalid UTF-8. UDP now checks later
+  headers too, rejecting malformed messages and answering eligible requests with
+  400 for an invalid Content-Length.
 - Stream readers skip a refused SIP message when they can read its header block
-  and Content-Length (RFC 3261 §18.3). Invalid UTF-8 before the length still closes the stream.
+  and Content-Length (RFC 3261 §18.3).
 - Server transactions no longer wait indefinitely when a queued final response fails to send.
 - Typed `Session-Expires` and `Min-SE` headers (RFC 4028) expose the session
   interval, the optional refresher on `Session-Expires` and other parameters.
