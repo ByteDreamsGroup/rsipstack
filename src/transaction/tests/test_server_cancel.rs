@@ -330,6 +330,10 @@ async fn cancel_ringing_dialog(accepted: bool, tcp: bool) -> (Vec<Seen>, Vec<Dia
         let ack = peer.request("ACK", "dialog-ack", invite.1.as_deref());
         assert!(dialog.state().waiting_ack(), "tcp: {tcp}: {got:?}");
         peer.send(&ack).await;
+    } else if !tcp {
+        let invite = got.iter().find(|r| r.0 == "487 1 INVITE").unwrap();
+        let ack = peer.request("ACK", "dialog", invite.1.as_deref());
+        peer.send(&ack).await;
     }
     let handled = timeout(Duration::from_secs(1), handling).await;
     handled.unwrap().unwrap().unwrap();

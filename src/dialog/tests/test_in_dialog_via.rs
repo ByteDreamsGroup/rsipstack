@@ -14,7 +14,7 @@ use crate::transport::{tcp_listener::TcpListenerConnection, udp::UdpConnection, 
 use crate::EndpointBuilder;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
@@ -69,6 +69,181 @@ fn response(req: &Request, code: u16, reason: &str, extra: &str) -> String {
 
 fn via_transport(req: &Request) -> Transport {
     req.top_via_header().unwrap().typed().unwrap().transport
+}
+
+async fn udp_request(socket: &UdpSocket, method: Method) -> crate::Result<Request> {
+    let mut buf = [0; 4096];
+    let len = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf))
+        .await
+        .unwrap_or_else(|_| panic!("timeout waiting for UDP {method}"))?;
+    let request = Request::try_from(std::str::from_utf8(&buf[..len]).unwrap())?;
+    assert_eq!(request.method, method);
+    assert_eq!(via_transport(&request), Transport::Udp);
+    Ok(request)
+}
+
+#[tokio::test]
+async fn test_symmetric_udp_dialog_routing() -> crate::Result<()> {
+    for server in [false, true] {
+        for (symmetric, routed) in [(true, false), (false, false), (true, true)] {
+            let token = CancellationToken::new();
+            let _guard = token.clone().drop_guard();
+            let layer = TransportLayer::new(token.child_token());
+            let udp = UdpConnection::create_connection(
+                "127.0.0.1:0".parse()?,
+                None,
+                Some(token.child_token()),
+            )
+            .await?;
+            let local = udp.get_addr().get_socketaddr()?;
+            if server && symmetric && !routed {
+                let tcp = TcpListenerConnection::new("127.0.0.1:0".parse()?, None).await?;
+                layer.add_transport(tcp.into());
+            }
+            layer.add_transport(udp.into());
+            let mut option = crate::transaction::endpoint::EndpointOption {
+                t1: Duration::from_secs(60),
+                ..Default::default()
+            };
+            if symmetric {
+                option.symmetric_udp = true;
+            }
+            let endpoint = EndpointBuilder::new()
+                .with_option(option)
+                .with_transport_layer(layer)
+                .with_cancel_token(token.child_token())
+                .build();
+            let mut incoming = endpoint.incoming_transactions()?;
+            let inner = endpoint.inner.clone();
+            tokio::spawn(async move { inner.serve().await });
+            let dialogs = DialogLayer::new(endpoint.inner.clone());
+            let (sender, _states) = unbounded_channel();
+            let peer = UdpSocket::bind("127.0.0.1:0").await?;
+            let contact = UdpSocket::bind("127.0.0.1:0").await?;
+            let route = UdpSocket::bind("127.0.0.1:0").await?;
+            let source = peer.local_addr()?;
+            let callee = format!("sip:bob@{}", contact.local_addr()?);
+            let target = if symmetric {
+                format!("{callee};transport=tcp")
+            } else {
+                callee.clone()
+            };
+            let contact_header = format!("Contact: <{target}>\r\n");
+            let mut headers = contact_header.clone();
+            let next = if routed {
+                headers.push_str(&format!(
+                    "Record-Route: <sip:{};lr>\r\n",
+                    route.local_addr()?
+                ));
+                &route
+            } else if symmetric {
+                &peer
+            } else {
+                &contact
+            };
+            let dialog = if server {
+                let invite = format!(
+                    "INVITE sip:alice@{local} SIP/2.0\r\n\
+                     Via: SIP/2.0/UDP {source};branch=z9hG4bK-udp;rport\r\n\
+                     From: <sip:bob@{source}>;tag=peer\r\n\
+                     To: <sip:alice@{local}>\r\n\
+                     Call-ID: udp-dialog\r\nCSeq: 1 INVITE\r\n\
+                     {headers}Content-Length: 0\r\n\r\n"
+                );
+                peer.send_to(invite.as_bytes(), local).await?;
+                let mut tx = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let dialog = dialogs.get_or_create_server_invite(&tx, sender, None, None)?;
+                let original = tx.original.clone();
+                dialog.accept(None, None)?;
+                let mut handler = dialog.clone();
+                let handling = tokio::spawn(async move { handler.handle(&mut tx).await });
+                let mut buf = [0; 4096];
+                loop {
+                    let len = tokio::time::timeout(Duration::from_secs(2), peer.recv(&mut buf))
+                        .await
+                        .unwrap()?;
+                    let answer =
+                        crate::sip::Response::try_from(std::str::from_utf8(&buf[..len]).unwrap())?;
+                    if answer.status_code.code() == 200 {
+                        let ack = endpoint.inner.make_ack(&original, &answer)?;
+                        peer.send_to(&ack.to_bytes(), local).await?;
+                        break;
+                    }
+                }
+                tokio::time::timeout(Duration::from_secs(2), handling)
+                    .await
+                    .unwrap()
+                    .unwrap()?;
+                dialog
+            } else {
+                let option = InviteOption {
+                    caller: Uri::try_from("sip:alice@example.com")?,
+                    callee: Uri::try_from(callee.as_str())?,
+                    contact: Uri::try_from(format!("sip:alice@{local}").as_str())?,
+                    destination: Some(crate::transport::SipAddr {
+                        r#type: None,
+                        addr: source.into(),
+                    }),
+                    ..Default::default()
+                };
+                if !routed {
+                    let (early, mut tx) =
+                        dialogs.create_client_invite_dialog(option.clone(), sender.clone())?;
+                    let decline = async {
+                        let invite = udp_request(&peer, Method::Invite).await?;
+                        let other =
+                            TcpListenerConnection::new("127.0.0.1:0".parse()?, None).await?;
+                        early.set_connection(other.into());
+                        assert!(early.inner.test_resolve_affinity_connection().is_none());
+                        let answer = response(&invite, 603, "Decline", "");
+                        peer.send_to(answer.as_bytes(), local).await?;
+                        udp_request(&peer, Method::Ack).await?;
+                        Ok::<_, crate::Error>(answer)
+                    };
+                    let (_, answer) = tokio::try_join!(early.process_invite(&mut tx), decline)?;
+                    drop(tx);
+                    peer.send_to(answer.as_bytes(), local).await?;
+                    udp_request(&peer, Method::Ack).await?;
+                }
+                let inviting = tokio::spawn(async move { dialogs.do_invite(option, sender).await });
+                let invite = udp_request(&peer, Method::Invite).await?;
+                if symmetric && !routed {
+                    let early = headers.replace("sip:", "sips:");
+                    let early = format!("{early}Require: 100rel\r\nRSeq: 1\r\n");
+                    let progress = response(&invite, 183, "Session Progress", &early);
+                    peer.send_to(progress.as_bytes(), local).await?;
+                    let prack = udp_request(&peer, Method::PRack).await?;
+                    peer.send_to(response(&prack, 200, "OK", "").as_bytes(), local)
+                        .await?;
+                }
+                peer.send_to(response(&invite, 200, "OK", &headers).as_bytes(), local)
+                    .await?;
+                udp_request(next, Method::Ack).await?;
+                inviting.await.unwrap()?.0
+            };
+            let sending = dialog.clone();
+            let reinvite = tokio::spawn(async move { sending.reinvite(None, None).await });
+            let request = udp_request(next, Method::Invite).await?;
+            assert_eq!(request.uri, Uri::try_from(target.as_str())?);
+            next.send_to(
+                response(&request, 200, "OK", &contact_header).as_bytes(),
+                local,
+            )
+            .await?;
+            udp_request(next, Method::Ack).await?;
+            reinvite.await.unwrap()?;
+            let bye = tokio::spawn(async move { dialog.bye().await });
+            let request = udp_request(next, Method::Bye).await?;
+            assert_eq!(request.uri, Uri::try_from(target.as_str())?);
+            next.send_to(response(&request, 200, "OK", "").as_bytes(), local)
+                .await?;
+            bye.await.unwrap()?;
+        }
+    }
+    Ok(())
 }
 
 /// A UAC endpoint listening on UDP (first) and TCP establishes a dialog with

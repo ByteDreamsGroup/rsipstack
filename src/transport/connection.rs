@@ -77,7 +77,7 @@ pub type TransportSender = UnboundedSender<TransportEvent>;
 
 pub const KEEPALIVE_REQUEST: &[u8] = b"\r\n\r\n";
 pub const KEEPALIVE_RESPONSE: &[u8] = b"\r\n";
-pub const MAX_UDP_BUF_SIZE: usize = 8192;
+pub const MAX_UDP_BUF_SIZE: usize = 65_535;
 
 /// SIP Connection
 ///
@@ -473,38 +473,15 @@ impl SipConnection {
                 .params
                 .retain(|param| !matches!(param, Param::Rport(_) | Param::Received(_)));
 
-            // Only add received parameter if the source address differs from Via header
-            if typed_via.uri.host_with_port == received {
-                if rport_requested {
-                    // Write back so an echoed rport=<source port> survives
-                    // (RFC 3581 §4).
-                    typed_via.params.push(Param::Rport(Some(addr.port())));
-                    return Ok(typed_via.into());
-                }
-                return Ok(via);
-            }
-
-            // For reliable transports (TCP/TLS/WS), we need to be more careful about received parameter
-            let should_add_received = match transport {
-                Transport::Udp => true,
-                _ => {
-                    // For connection-oriented protocols, only add if explicitly different
-                    typed_via.uri.host_with_port.host != received.host
-                }
+            let matches_source = match transport {
+                Transport::Udp => typed_via.uri.host_with_port == received,
+                _ => typed_via.uri.host_with_port.host == received.host,
             };
-
-            if !should_add_received {
-                // Reliable transport where only the port differs: skip the
-                // received parameter but still honour an explicit rport
-                // request (RFC 3581 §4).
-                if rport_requested {
-                    typed_via.params.push(Param::Rport(Some(addr.port())));
-                    return Ok(typed_via.into());
-                }
+            if matches_source && !rport_requested {
                 return Ok(via);
             }
 
-            if transport != Transport::Udp && typed_via.transport != transport {
+            if !matches_source && transport != Transport::Udp && typed_via.transport != transport {
                 typed_via.params.push(Param::Transport(transport));
             }
 

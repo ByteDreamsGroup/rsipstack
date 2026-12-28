@@ -141,9 +141,14 @@ impl DomainResolver for DefaultDomainResolver {
     }
 }
 
+struct Listener {
+    transport: SipConnection,
+    served: bool,
+}
+
 pub struct TransportLayerInner {
     pub(crate) cancel_token: CancellationToken,
-    listens: Arc<RwLock<Vec<SipConnection>>>, // listening transports
+    listens: Arc<RwLock<Vec<Listener>>>,
     // outbound/inbound connections, keyed by remote address. A single remote
     // ip:port may own SEVERAL live stream connections (NAT port reuse / shared
     // office egress), so the value is a list — never fold: overwriting here is
@@ -227,6 +232,17 @@ impl TransportLayer {
         self.inner.add_listener(transport)
     }
 
+    /// Serve a listener now and register it only on success. Unlike
+    /// [`Self::add_transport`], this returns a bind error to the caller.
+    pub async fn serve_transport(&self, transport: SipConnection) -> Result<()> {
+        TransportLayerInner::serve_listener(self.inner.clone(), transport.clone()).await?;
+        self.inner.listens.write().push(Listener {
+            transport,
+            served: true,
+        });
+        Ok(())
+    }
+
     pub fn del_transport(&self, addr: &SipAddr) {
         self.inner.del_listener(addr)
     }
@@ -271,10 +287,16 @@ impl TransportLayer {
         self.inner.lookup(target, self.outbound.as_ref(), key).await
     }
 
+    fn take_unserved_listener(&self) -> Option<SipConnection> {
+        let mut listens = self.inner.listens.write();
+        let listener = listens.iter_mut().find(|listener| !listener.served)?;
+        listener.served = true;
+        Some(listener.transport.clone())
+    }
+
     /// Start registered listeners. Endpoint owns startup after claiming the event receiver.
     pub(crate) async fn serve_listens(&self) -> Result<()> {
-        let listens = self.inner.listens.read().clone();
-        for transport in listens {
+        while let Some(transport) = self.take_unserved_listener() {
             let addr = transport.get_addr().clone();
             match TransportLayerInner::serve_listener(self.inner.clone(), transport).await {
                 Ok(()) => {}
@@ -292,7 +314,7 @@ impl TransportLayer {
             .listens
             .read()
             .iter()
-            .map(|t| t.get_addr().to_owned())
+            .map(|listener| listener.transport.get_addr().to_owned())
             .collect();
         self.inner.connections.with(|m| {
             for conn in m.values().flatten() {
@@ -316,7 +338,7 @@ impl TransportLayer {
             .listens
             .read()
             .iter()
-            .map(|t| t.get_addr().to_owned())
+            .map(|listener| listener.transport.get_addr().to_owned())
             .collect()
     }
 
@@ -433,11 +455,16 @@ impl TransportLayerInner {
     }
 
     pub fn add_listener(&self, connection: SipConnection) {
-        self.listens.write().push(connection);
+        self.listens.write().push(Listener {
+            transport: connection,
+            served: false,
+        });
     }
 
     pub(super) fn del_listener(&self, addr: &SipAddr) {
-        self.listens.write().retain(|t| t.get_addr() != addr);
+        self.listens
+            .write()
+            .retain(|listener| listener.transport.get_addr() != addr);
     }
 
     pub(super) fn add_connection(&self, connection: SipConnection) {
@@ -624,7 +651,7 @@ impl TransportLayerInner {
         };
         let mut first_udp = None;
         let mut any_udp = None;
-        for transport in listens.iter() {
+        for Listener { transport, .. } in listens.iter() {
             let addr = transport.get_addr();
             if addr.r#type == Some(Transport::Udp) {
                 if any_udp.is_none() {
@@ -919,6 +946,34 @@ mod tests {
             assert_eq!(target.addr.ip().to_string(), item.1 .1);
             assert_eq!(target.addr.port(), item.1 .2);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_serve_transport_binds_once() -> Result<()> {
+        use crate::transport::TcpListenerConnection;
+
+        let token = tokio_util::sync::CancellationToken::new();
+        let _guard = token.clone().drop_guard();
+        let tl = super::TransportLayer::new(token.clone());
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = occupied.local_addr()?;
+        let listener = TcpListenerConnection::new(addr, None).await?;
+        assert!(matches!(
+            tl.serve_transport(listener.clone().into()).await,
+            Err(crate::Error::IoError(err)) if err.kind() == std::io::ErrorKind::AddrInUse
+        ));
+        assert!(tl.get_listen_addrs().is_empty());
+
+        drop(occupied);
+        tl.serve_transport(listener.clone().into()).await?;
+        assert_eq!(tl.get_listen_addrs(), [listener.get_addr().clone()]);
+        assert!(tl.take_unserved_listener().is_none());
+        let lazy = TcpListenerConnection::new("127.0.0.1:0".parse()?, None).await?;
+        tl.add_transport(lazy.into());
+        tl.serve_listens().await?;
+        assert!(tl.take_unserved_listener().is_none());
+        tokio::net::TcpStream::connect(addr).await?;
         Ok(())
     }
 

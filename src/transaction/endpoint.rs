@@ -59,6 +59,11 @@ pub struct EndpointOption {
     /// proxies (section 16) must not ACK a 2xx and must see retransmitted 2xx.
     /// `true` keeps the UA behavior the dialog layer relies on.
     pub auto_ack_2xx: bool,
+    /// Send unrouted UDP dialog requests and 2xx ACKs to the peer's source
+    /// or the INVITE destination instead of its Contact (default `false`).
+    /// This local policy (RFC 3261 section 8.1.2) overrides the target
+    /// locator, but not an outbound proxy or a route set.
+    pub symmetric_udp: bool,
     /// The Max-Forwards value of each request this endpoint originates
     /// (default 70, the value RFC 3261 section 8.1.1.6 recommends).
     /// An application header that replaces Max-Forwards still wins.
@@ -77,6 +82,7 @@ impl Default for EndpointOption {
             callid_format: CallIdFormat::default(),
             history_info_enabled: false,
             auto_ack_2xx: true,
+            symmetric_udp: false,
             max_forwards: 70,
         }
     }
@@ -477,7 +483,7 @@ impl EndpointInner {
                     }
                 }
                 // check is the termination of an existing transaction
-                let last_message = self.finished_transactions.get(&key).and_then(|v| v.clone());
+                let last_message = self.finished_transactions.get(&key).flatten();
 
                 if let Some(last_message) = last_message {
                     // ACK for a completed ServerInvite transaction: absorb it silently
@@ -490,14 +496,7 @@ impl EndpointInner {
                         }
                         return Ok(());
                     }
-                    // For INVITE retransmissions, re-send the last response
-                    let dest = if !connection.is_reliable() {
-                        self.get_destination_from_request(req).await
-                    } else {
-                        None
-                    };
-                    connection.send(last_message, dest.as_ref()).await?;
-                    return Ok(());
+                    return self.repeat_response(req, last_message, &connection).await;
                 }
                 if req.method == crate::sip::Method::Cancel && !self.transactions.contains_key(&key)
                 {
@@ -516,29 +515,17 @@ impl EndpointInner {
                                 if !key.cancels(k) {
                                     return None;
                                 }
-                                match v {
-                                    Some(SipMessage::Response(r))
-                                        if r.status_code.kind()
-                                            != crate::sip::StatusCodeKind::Provisional =>
-                                    {
-                                        Some(r.clone())
-                                    }
-                                    _ => None,
-                                }
+                                Self::final_response(v.as_ref()).cloned()
                             })
                         });
-                        let status = if response.is_some() {
-                            crate::sip::StatusCode::OK
-                        } else {
-                            crate::sip::StatusCode::CallTransactionDoesNotExist
-                        };
-                        return self
-                            .reply_cancel(req, status, response.as_ref(), &connection)
-                            .await;
+                        return self.reply_cancel(req, response.as_ref(), &connection).await;
                     }
                 }
             }
             SipMessage::Response(resp) => {
+                // Cleanup stores fork ACKs before the fallback. Read in reverse
+                // order so a newly visible fallback cannot hide a routed ACK.
+                let last_message = self.finished_transactions.get(&key).flatten();
                 if resp.status_code.kind() == crate::sip::StatusCodeKind::Successful
                     && !resp.has_multiple_vias()
                 {
@@ -561,16 +548,12 @@ impl EndpointInner {
                         return Ok(());
                     }
                 }
-                let last_message = self
-                    .finished_transactions
-                    .get(&key)
-                    .and_then(|v| v.clone())
-                    .filter(|_| {
-                        // Never replay a cached ACK for a successful response
-                        // that still has an upstream recipient.
-                        !(resp.status_code.kind() == crate::sip::StatusCodeKind::Successful
-                            && resp.has_multiple_vias())
-                    });
+                let last_message = last_message.filter(|_| {
+                    // Never replay a cached ACK for a successful response
+                    // that still has an upstream recipient.
+                    !(resp.status_code.kind() == crate::sip::StatusCodeKind::Successful
+                        && resp.has_multiple_vias())
+                });
 
                 if let Some(mut last_message) = last_message {
                     if let SipMessage::Request(ref mut last_req) = last_message {
@@ -592,33 +575,7 @@ impl EndpointInner {
                                 last_req.to_header_mut().and_then(|h| h.mut_tag(tag)).ok();
                             }
 
-                            if let crate::sip::StatusCodeKind::RequestFailure =
-                                resp.status_code.kind()
-                            {
-                                // for ACK to 487, send it where it came from
-                                connection.send(last_message, Some(from)).await?;
-                                return Ok(());
-                            }
-
-                            if connection.is_reliable() {
-                                return connection.send(last_message, None).await;
-                            }
-                            let dest_uri = last_req.destination();
-                            let dest = match SipAddr::try_from(&dest_uri).ok() {
-                                Some(addr)
-                                    if matches!(addr.addr.host, crate::sip::Host::Domain(_)) =>
-                                {
-                                    self.transport_layer
-                                        .inner
-                                        .domain_resolver
-                                        .resolve(&addr)
-                                        .await
-                                        .ok()
-                                }
-                                addr => addr,
-                            };
-
-                            connection.send(last_message, dest.as_ref()).await?;
+                            return connection.send(last_message, Some(from)).await;
                         }
                     }
                     return Ok(());
@@ -632,7 +589,7 @@ impl EndpointInner {
             msg
         };
 
-        if let Some(tu) = self.transactions.get(&key) {
+        let (msg, connection, send_error) = if let Some(tu) = self.transactions.get(&key) {
             if let (Some(time), Some(receipts)) = (received_at, self.receipt_times.get(&key)) {
                 receipts.record(&msg, time);
             }
@@ -645,14 +602,24 @@ impl EndpointInner {
                     }
                 }
             }
-            tu.send(TransactionEvent::Received(msg, Some(connection)))
-                .map_err(|e| Error::TransactionError(e.to_string(), key))?;
-            return Ok(());
-        }
-        // if the transaction is not exist, create a new transaction
-        let request = match msg {
-            SipMessage::Request(req) => req,
-            SipMessage::Response(resp) => {
+            match tu.send(TransactionEvent::Received(msg, Some(connection))) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let reason = err.to_string();
+                    let TransactionEvent::Received(msg, Some(connection)) = err.0 else {
+                        unreachable!();
+                    };
+                    (msg, connection, Some(reason))
+                }
+            }
+        } else {
+            (msg, connection, None)
+        };
+        let (request, send_error) = match (msg, send_error) {
+            (SipMessage::Request(req), err) if req.method != crate::sip::Method::Ack => (req, err),
+            (_, Some(reason)) => return Err(Error::TransactionError(reason, key)),
+            (SipMessage::Request(_), None) => return Ok(()),
+            (SipMessage::Response(resp), None) => {
                 if resp.cseq_header()?.method()? != crate::sip::Method::Cancel {
                     debug!(%key, response = %resp, "the transaction does not exist");
                 }
@@ -660,13 +627,22 @@ impl EndpointInner {
             }
         };
 
-        match request.method {
-            crate::sip::Method::Cancel => {
-                let status = crate::sip::StatusCode::CallTransactionDoesNotExist;
-                return self.reply_cancel(&request, status, None, &connection).await;
+        // The transaction may have ended since the first lookup, even during tu.send.
+        if let Some(message) = self.finished_transactions.get(&key).flatten() {
+            if request.method != crate::sip::Method::Cancel {
+                return self.repeat_response(&request, message, &connection).await;
             }
-            crate::sip::Method::Ack => return Ok(()),
-            _ => {}
+            if let Some(response) = Self::final_response(Some(&message)) {
+                return self
+                    .reply_cancel(&request, Some(response), &connection)
+                    .await;
+            }
+        }
+        if let Some(reason) = send_error {
+            return Err(Error::TransactionError(reason, key));
+        }
+        if request.method == crate::sip::Method::Cancel {
+            return self.reply_cancel(&request, None, &connection).await;
         }
 
         let mut tx =
@@ -688,6 +664,20 @@ impl EndpointInner {
         }
         self.incoming_sender.send(tx).ok();
         Ok(())
+    }
+
+    async fn repeat_response(
+        &self,
+        req: &crate::sip::Request,
+        response: SipMessage,
+        connection: &SipConnection,
+    ) -> Result<()> {
+        let dest = if connection.is_reliable() {
+            None
+        } else {
+            self.get_destination_from_request(req).await
+        };
+        connection.send(response, dest.as_ref()).await
     }
 
     fn match_legacy_request(&self, incoming: &TransactionKey) -> Option<TransactionKey> {
@@ -744,14 +734,29 @@ impl EndpointInner {
         }
     }
 
+    fn final_response(message: Option<&SipMessage>) -> Option<&crate::sip::Response> {
+        match message? {
+            SipMessage::Response(resp)
+                if resp.status_code.kind() != crate::sip::StatusCodeKind::Provisional =>
+            {
+                Some(resp)
+            }
+            _ => None,
+        }
+    }
+
     /// Answer a CANCEL that no live transaction handles.
     async fn reply_cancel(
         &self,
         req: &crate::sip::Request,
-        status: crate::sip::StatusCode,
         invite_response: Option<&crate::sip::Response>,
         connection: &SipConnection,
     ) -> Result<()> {
+        let status = if invite_response.is_some() {
+            crate::sip::StatusCode::OK
+        } else {
+            crate::sip::StatusCode::CallTransactionDoesNotExist
+        };
         let resp = self.make_cancel_response(req, status, invite_response);
         let resp = if let Some(ref inspector) = self.message_inspector {
             inspector.before_send(resp.into(), None)
@@ -774,9 +779,6 @@ impl EndpointInner {
 
     pub fn detach_transaction(&self, key: &TransactionKey, last_message: Option<SipMessage>) {
         trace!(%key, "detach transaction");
-        self.transactions.remove(key);
-        self.receipt_times.remove(key);
-
         if last_message.is_none() {
             self.legacy_ack_tags.remove(key);
         }
@@ -786,8 +788,11 @@ impl EndpointInner {
                 TransactionTimer::TimerCleanup(key.clone()), // maybe use TimerK ???
             );
 
+            // Publish the response before removal so a repeat cannot miss both tables.
             self.finished_transactions.insert(key.clone(), Some(msg));
         }
+        self.receipt_times.remove(key);
+        self.transactions.remove(key);
     }
 
     pub fn get_addrs(&self) -> Vec<SipAddr> {

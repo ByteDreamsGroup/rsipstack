@@ -774,12 +774,10 @@ impl Transaction {
     /// Send an ACK for a final response on a client INVITE transaction.
     ///
     /// Reuses an ACK cached by dialog identity and INVITE CSeq, or builds one
-    /// from `last_response` +
-    /// the original INVITE, resolves the destination (Contact for 2xx
-    /// per RFC 3261 §13.2.2.4; Via/Record-Route for 3xx-6xx per §17.1.1.3),
-    /// and sends through either the supplied `connection` argument or, for
-    /// 2xx responses, a transport-layer connection looked up from the
-    /// resolved Contact. For connection-oriented transports the ACK reuses
+    /// from `last_response` and the original INVITE. A non-2xx ACK follows
+    /// the INVITE. A 2xx ACK follows the route set, then Contact unless
+    /// symmetric UDP selects the INVITE destination instead of Contact.
+    /// For connection-oriented transports the ACK reuses
     /// the flow the response arrived on (RFC 7118 §5) instead of dialing
     /// the Record-Route/Contact target. The ACK is recorded as `last_ack`
     /// regardless of send outcome.
@@ -872,16 +870,26 @@ impl Transaction {
                                 resp,
                                 self.dialog_route_set.as_deref(),
                             )?;
-                            let target = crate::sip::routing::next_hop(&ack.uri, &routes)?;
-                            match self.endpoint_inner.locator.as_ref() {
-                                Some(locator) => match locator.locate(&target).await {
-                                    Ok(addr) => Some(addr),
-                                    Err(e) => {
-                                        warn!(key = %self.key, error = %e, "ack locator failed");
-                                        None
-                                    }
-                                },
-                                None => (&target).try_into().ok(),
+                            if self.endpoint_inner.option.symmetric_udp
+                                && self.endpoint_inner.transport_layer.outbound.is_none()
+                                && routes.is_empty()
+                                && self.destination.as_ref().is_some_and(|addr| {
+                                    addr.r#type.unwrap_or_default() == crate::sip::Transport::Udp
+                                })
+                            {
+                                self.destination.clone()
+                            } else {
+                                let target = crate::sip::routing::next_hop(&ack.uri, &routes)?;
+                                match self.endpoint_inner.locator.as_ref() {
+                                    Some(locator) => match locator.locate(&target).await {
+                                        Ok(addr) => Some(addr),
+                                        Err(e) => {
+                                            warn!(key = %self.key, error = %e, "ack locator failed");
+                                            None
+                                        }
+                                    },
+                                    None => (&target).try_into().ok(),
+                                }
                             }
                         }
                     };
@@ -1305,6 +1313,17 @@ impl Transaction {
                     // `finished_transactions`.
                     self.transition(TransactionState::Terminated).ok();
                     return Some(req.into());
+                }
+            }
+            TransactionState::Completed if req.method == Method::Invite => {
+                if let (Some(response), Some(connection)) = (&self.last_response, &self.connection)
+                {
+                    if let Err(e) = connection
+                        .send(response.clone().into(), self.destination.as_ref())
+                        .await
+                    {
+                        warn!(key = %self.key, error = %e, "resending response failed");
+                    }
                 }
             }
             TransactionState::Completed | TransactionState::Confirmed
