@@ -1933,12 +1933,8 @@ impl DialogInner {
         body: Option<Vec<u8>>,
     ) -> futures::future::BoxFuture<'_, Result<Option<Response>>> {
         if method == Method::Bye {
-            let reason = match self.role {
-                TransactionRole::Client => TerminatedReason::UacBye,
-                TransactionRole::Server => TerminatedReason::UasBye,
-            };
             return self
-                .send_bye_request(headers, body, Bye::Request(reason))
+                .send_bye_request(headers, body, Bye::Request(self.local_bye_reason()))
                 .boxed();
         }
         async move {
@@ -2063,27 +2059,29 @@ impl DialogInner {
             .map(|_| ())
     }
 
-    // These BYEs belong to the local decision that already ended the
-    // dialog. A queued application BYE must never follow a peer's BYE.
+    fn local_bye_reason(&self) -> TerminatedReason {
+        match self.role {
+            TransactionRole::Client => TerminatedReason::UacBye,
+            TransactionRole::Server => TerminatedReason::UasBye,
+        }
+    }
+
+    // The caller owns teardown even if another event ended the dialog first.
+    // Keep that event's reason and suppress only a duplicate local BYE.
     pub(super) fn send_cleanup_bye(
         self: &Arc<Self>,
     ) -> futures::future::BoxFuture<'_, Result<Option<Response>>> {
         async move {
             let claim = {
                 let state = self.state.lock();
-                let DialogState::Terminated(
-                    _,
-                    reason @ (TerminatedReason::Timeout
-                    | TerminatedReason::UacCancel
-                    | TerminatedReason::UacOther(StatusCode::NotAcceptableHere)),
-                ) = &*state
-                else {
-                    return Ok(None);
-                };
                 if self.bye_sent.load(Ordering::SeqCst) {
                     return Ok(None);
                 }
-                ByeGuard::claim(self, reason.clone())
+                let reason = match &*state {
+                    DialogState::Terminated(_, reason) => reason.clone(),
+                    _ => self.local_bye_reason(),
+                };
+                ByeGuard::claim(self, reason)
             };
             self.send_bye_request(None, None, Bye::Cleanup(claim)).await
         }
