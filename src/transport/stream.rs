@@ -94,7 +94,10 @@ impl Decoder for SipCodec {
             let frame = src.split_to(total_len);
             match crate::sip::parser::parse_message(&frame) {
                 Ok(message) => return Ok(Some(SipCodecType::Message(message))),
-                Err(e) => warn!(error = ?e, "Error parsing SIP message"),
+                Err(e) => {
+                    warn!("Skipping refused SIP message");
+                    debug!(error = ?e, "Error parsing SIP message");
+                }
             }
         }
     }
