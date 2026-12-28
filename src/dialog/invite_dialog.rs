@@ -1011,6 +1011,7 @@ impl InviteDialog {
         // confirm here so Confirmed precedes this request's event.
         if self.inner.waiting_ack() {
             if let Some(ack) = self.last_remote_ack() {
+                self.inner.invite_usage.lock().acknowledge_initial();
                 self.inner.confirm_initial_ack(ack);
             }
         }

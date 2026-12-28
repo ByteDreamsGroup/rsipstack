@@ -12,9 +12,16 @@ pub(crate) struct InviteUsage {
     server_arrived: Vec<Instant>,
     server_pending: bool,
     server_waiting_ack: usize,
+    /// The ACK for the initial INVITE is in, with its transaction yet to take
+    /// it. One of `server_waiting_ack` no longer holds back our own INVITE.
+    initial_acked: bool,
 }
 
 impl InviteUsage {
+    pub(crate) fn acknowledge_initial(&mut self) {
+        self.initial_acked = self.server_waiting_ack != 0;
+    }
+
     /// Whether an INVITE transaction in `role` may start now. The error is the
     /// role of the transaction in progress that prevents it.
     pub(crate) fn admit(&self, role: TransactionRole) -> core::result::Result<(), TransactionRole> {
@@ -32,8 +39,8 @@ impl InviteUsage {
         if self.client_pending {
             return Err(TransactionRole::Client);
         }
-        if self.server_pending || (role == TransactionRole::Client && self.server_waiting_ack != 0)
-        {
+        let waits_for_ack = self.server_waiting_ack > usize::from(self.initial_acked);
+        if self.server_pending || (role == TransactionRole::Client && waits_for_ack) {
             return Err(TransactionRole::Server);
         }
         Ok(())
@@ -180,7 +187,10 @@ impl InviteReservation {
                 Phase::ClientPending => usage.client_pending = false,
                 Phase::ServerArrived(lapse) => usage.remove_arrived(lapse),
                 Phase::ServerPending => usage.server_pending = false,
-                Phase::ServerWaitingAck => usage.server_waiting_ack -= 1,
+                Phase::ServerWaitingAck => {
+                    usage.server_waiting_ack -= 1;
+                    usage.initial_acked = false;
+                }
             }
         }
     }

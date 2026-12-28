@@ -156,6 +156,10 @@ async fn request_behind_the_ack_meets_the_confirmed_dialog() {
         assert!(serving.as_mut().now_or_never().is_none());
         let refused = uas.next_final().map(|response| response.status_code);
         assert_eq!(refused, None, "{method}");
+        // Confirmed is out, so only the peer's own INVITE holds back ours.
+        let ours = dialog.prepare_reinvite(None, None);
+        assert_eq!(ours.is_err(), method == Method::Invite, "{method}");
+        drop(ours);
         assert!(matches!(answering.as_mut().now_or_never(), Some(Ok(()))));
         assert!(serving.as_mut().now_or_never().is_none());
 
