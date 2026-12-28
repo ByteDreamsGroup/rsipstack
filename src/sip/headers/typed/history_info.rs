@@ -1,4 +1,6 @@
-use super::parse_helpers::{param_value, parse_display_uri_params_str, split_comma_entries};
+use super::parse_helpers::{
+    param_value, parse_display_uri_params_str, split_comma_entries, write_display_name_addr,
+};
 use crate::prelude::*;
 use crate::sip::{uri::Param, Error, Header, Uri};
 
@@ -10,6 +12,7 @@ use crate::sip::{uri::Param, Error, Header, Uri};
 /// by [`Uri`]'s `headers` field.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct HistoryInfoEntry {
+    pub display_name: Option<String>,
     pub uri: Uri,
     /// Mandatory `index` hi-param (`1`, `1.1`, `1.2.1`, ...).
     pub index: String,
@@ -35,8 +38,9 @@ pub struct HistoryInfo {
 
 impl HistoryInfoEntry {
     pub fn parse(s: &str) -> Result<Self, Error> {
-        let (_, uri, params) = parse_display_uri_params_str(s)?;
+        let (display_name, uri, params) = parse_display_uri_params_str(s)?;
         let mut entry = HistoryInfoEntry {
+            display_name,
             uri,
             index: param_value(&params, "index").ok_or_else(|| {
                 Error::ParseError(format!("History-Info entry missing index: {s}"))
@@ -111,7 +115,8 @@ fn compare_index(a: &str, b: &str) -> core::cmp::Ordering {
 
 impl core::fmt::Display for HistoryInfoEntry {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "<{}>;index={}", self.uri, self.index)?;
+        write_display_name_addr(f, &self.display_name, &self.uri)?;
+        write!(f, ";index={}", self.index)?;
         if let Some(rc) = &self.rc {
             write!(f, ";rc={}", rc)?;
         }
@@ -157,6 +162,24 @@ impl<'a> super::TypedHeader<'a> for HistoryInfo {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_name_roundtrip() {
+        let raw = r#""Alice \"Al\" \\ Sales" <sip:alice@example.com>;index=1"#;
+        let entry = HistoryInfoEntry::parse(raw).unwrap();
+        assert_eq!(entry.display_name.as_deref(), Some(r#"Alice "Al" \ Sales"#));
+        assert_eq!(entry.to_string(), raw);
+    }
+
+    #[test]
+    fn display_name_tokens_are_joined_by_one_space() {
+        let entry =
+            HistoryInfoEntry::parse("Alice\r Sales <sip:alice@example.com>;index=1").unwrap();
+        assert_eq!(
+            entry.to_string(),
+            r#""Alice Sales" <sip:alice@example.com>;index=1"#
+        );
+    }
 
     #[test]
     fn parse_single_entry() {
