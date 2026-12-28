@@ -349,11 +349,17 @@ pub(super) enum Provisional {
 
 impl Provisional {
     // RFC 3262 §§3–4: only the first RSeq has a 31-bit limit.
-    fn check(resp: &Response, tag: &str, previous: Option<&RemoteReliableState>) -> Self {
+    fn check(
+        id: &DialogIdentity,
+        resp: &Response,
+        tag: &str,
+        previous: Option<&RemoteReliableState>,
+    ) -> Self {
         if !resp.header_contains_token("Require", "100rel") {
             return Self::Ringing;
         }
         let Some(rseq) = resp.rseq_value().filter(|n| *n != 0) else {
+            warn!(id = %id, "reliable provisional response without a valid RSeq");
             return Self::Ringing;
         };
         let Ok(header) = resp.cseq_header() else {
@@ -366,11 +372,15 @@ impl Provisional {
             Some(last) if cseq < last.invite_cseq => return Self::Ignore,
             Some(last) if cseq == last.invite_cseq => {
                 if rseq != last.last_rseq && last.last_rseq.checked_add(1) != Some(rseq) {
+                    debug!(id = %id, rseq, last_rseq = last.last_rseq, "ignoring out-of-order reliable provisional response");
                     return Self::Ignore;
                 }
                 rseq == last.last_rseq
             }
-            _ if rseq > 0x7fff_ffff => return Self::Ringing,
+            _ if rseq > 0x7fff_ffff => {
+                warn!(id = %id, rseq, "invalid first RSeq");
+                return Self::Ringing;
+            }
             _ => false,
         };
         Self::Prack {
@@ -995,7 +1005,7 @@ impl DialogInner {
             } else {
                 id.other(peer).and_then(|other| other.reliable.as_ref())
             };
-            Provisional::check(resp, peer, previous)
+            Provisional::check(&id, resp, peer, previous)
         };
         if !admission.publish() {
             return admission;
@@ -1022,7 +1032,15 @@ impl DialogInner {
             match Self::parse_target_refresh_contact(resp) {
                 Ok(Some(target)) => self.set_target_locked(target.uri, Some(target.contact)),
                 Ok(None) => {}
-                Err(_) => return Provisional::Ringing,
+                Err(e) => {
+                    // SIP parse errors can include the header value.
+                    let error = match &e {
+                        crate::Error::Error(reason) => reason.as_str(),
+                        _ => "invalid Contact syntax",
+                    };
+                    warn!(id = %*id, error, "invalid provisional Contact");
+                    return Provisional::Ringing;
+                }
             }
         }
         if let Provisional::Prack { cseq, rseq, .. } = &admission {

@@ -61,7 +61,7 @@ async fn server_dialog_handles_prack_request() -> crate::Result<()> {
             ))
             .into(),
             CallId::new(&dialog_id.call_id).into(),
-            Header::Other("RAck".into(), "1 1 INVITE".into()),
+            Header::RAck("1 1 INVITE".into()),
             Contact::new("<sip:alice@198.51.100.1:5060>").into(),
             MaxForwards::new("70").into(),
             Header::ContentLength((0u32).into()),

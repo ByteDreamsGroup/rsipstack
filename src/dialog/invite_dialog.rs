@@ -1276,20 +1276,7 @@ impl InviteDialog {
     async fn handle_prack(&mut self, tx: &mut Transaction) -> Result<()> {
         debug!(id = %self.id(), uri = %tx.original.uri, "received prack");
 
-        let rack_ok = tx.original.rack_value().is_some()
-            || tx
-                .original
-                .header_value("RAck")
-                .and_then(|value| {
-                    let mut items = value.split_whitespace();
-                    let rseq = items.next()?.parse::<u32>().ok()?;
-                    let cseq = items.next()?.parse::<u32>().ok()?;
-                    let method = items.next()?.parse::<Method>().ok()?;
-                    Some((rseq, cseq, method))
-                })
-                .is_some();
-
-        if !rack_ok {
+        if tx.original.rack_value().is_none() {
             warn!(id = %self.id(), "received PRACK without RAck header");
             tx.reply(StatusCode::BadRequest).await?;
             return Ok(());

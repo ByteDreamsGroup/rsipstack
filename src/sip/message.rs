@@ -6,6 +6,14 @@ use crate::sip::{
     Error, Method, StatusCode, Uri, Version,
 };
 
+// RFC 3262 §10: RSeq and both numbers in RAck are 1*DIGIT.
+fn reliable_number(value: &str) -> Option<u32> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
 pub trait HasHeaders {
     fn headers(&self) -> &Headers;
     fn headers_mut(&mut self) -> &mut Headers;
@@ -365,7 +373,7 @@ pub trait HeadersExt: HasHeaders {
     fn rseq_value(&self) -> Option<u32> {
         self.headers().iter().find_map(|h| {
             if let Header::RSeq(r) = h {
-                r.value().trim().parse().ok()
+                reliable_number(r.value().trim())
             } else {
                 None
             }
@@ -376,8 +384,8 @@ pub trait HeadersExt: HasHeaders {
             if let Header::RAck(r) = h {
                 let v = r.value();
                 let mut parts = v.split_whitespace();
-                let rseq = parts.next()?.parse::<u32>().ok()?;
-                let cseq = parts.next()?.parse::<u32>().ok()?;
+                let rseq = reliable_number(parts.next()?)?;
+                let cseq = reliable_number(parts.next()?)?;
                 let method = parts.next()?.parse::<Method>().ok()?;
                 Some((rseq, cseq, method))
             } else {
@@ -1202,7 +1210,7 @@ mod tests {
 
     #[test]
     fn new_headers_rseq_rack() {
-        let prack: SipMessage = concat!(
+        let mut prack: SipMessage = concat!(
             "PRACK sip:bob@restsend.com SIP/2.0\r\n",
             "Via: SIP/2.0/UDP ua.restsend.com;branch=z9hG4bKtest\r\n",
             "From: <sip:alice@restsend.com>;tag=abc\r\n",
@@ -1221,7 +1229,7 @@ mod tests {
         assert_eq!(rack.1, 1);
         assert_eq!(rack.2, Method::Invite);
 
-        let provisional: SipMessage = concat!(
+        let mut provisional: SipMessage = concat!(
             "SIP/2.0 183 Session Progress\r\n",
             "Via: SIP/2.0/UDP ua.restsend.com;branch=z9hG4bKtest\r\n",
             "From: <sip:alice@restsend.com>;tag=abc\r\n",
@@ -1236,6 +1244,15 @@ mod tests {
         .unwrap();
 
         assert_eq!(provisional.rseq_value(), Some(776656));
+
+        provisional
+            .headers_mut()
+            .unique_push(Header::RSeq("+1".into()));
+        let invalid = ["+1 1 INVITE", "1 +1 INVITE"].map(|value| {
+            prack.headers_mut().unique_push(Header::RAck(value.into()));
+            prack.rack_value()
+        });
+        assert_eq!((provisional.rseq_value(), invalid), (None, [None, None]));
     }
 
     #[test]
