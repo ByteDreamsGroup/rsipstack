@@ -36,6 +36,19 @@ async fn incoming_with_socket(
     socket: Option<Arc<dyn crate::platform::net::UdpSocket>>,
     option: EndpointOption,
 ) -> crate::Result<(InviteDialog, Transaction, DialogStateReceiver, UdpSocket)> {
+    let (tx, peer) = incoming_request(token, socket, option, &Method::Invite).await?;
+    let dialog_layer = DialogLayer::new(tx.endpoint_inner.clone());
+    let (state_sender, states) = unbounded_channel();
+    let dialog = dialog_layer.get_or_create_server_invite(&tx, state_sender, None, None)?;
+    Ok((dialog, tx, states, peer))
+}
+
+async fn incoming_request(
+    token: &CancellationToken,
+    socket: Option<Arc<dyn crate::platform::net::UdpSocket>>,
+    option: EndpointOption,
+    method: &Method,
+) -> crate::Result<(Transaction, UdpSocket)> {
     let transport_layer = TransportLayer::new(token.child_token());
     let udp = if let Some(socket) = socket {
         UdpConnection::from_socket(socket, None, Some(token.child_token())).await?
@@ -55,7 +68,6 @@ async fn incoming_with_socket(
         .with_cancel_token(token.child_token())
         .with_option(option)
         .build();
-    let dialog_layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
     let mut incoming = endpoint.incoming_transactions()?;
     let endpoint_inner = endpoint.inner.clone();
     tokio::spawn(async move {
@@ -64,26 +76,24 @@ async fn incoming_with_socket(
 
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
     let addr = peer.local_addr()?;
-    let invite = format!(
-        "INVITE sip:bob@{uas} SIP/2.0\r\n\
+    let request = format!(
+        "{method} sip:bob@{uas} SIP/2.0\r\n\
          Via: SIP/2.0/UDP {addr};branch=z9hG4bK-invite\r\n\
          Max-Forwards: 70\r\n\
          From: <sip:alice@{addr}>;tag=uac-tag\r\n\
          To: <sip:bob@{uas}>\r\n\
          Call-ID: {CALL_ID}\r\n\
-         CSeq: 1 INVITE\r\n\
+         CSeq: 1 {method}\r\n\
          Contact: <sip:alice@{addr}>\r\n\
          Content-Length: 0\r\n\r\n"
     );
-    peer.send_to(invite.as_bytes(), uas).await?;
+    peer.send_to(request.as_bytes(), uas).await?;
 
     let tx = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
         .await
-        .expect("timeout waiting for the INVITE")
+        .expect("timeout waiting for the request")
         .unwrap();
-    let (state_sender, states) = unbounded_channel();
-    let dialog = dialog_layer.get_or_create_server_invite(&tx, state_sender, None, None)?;
-    Ok((dialog, tx, states, peer))
+    Ok((tx, peer))
 }
 
 /// Whether the UAC receives the 2xx to its INVITE within `wait`.
@@ -458,22 +468,22 @@ async fn waitack_fast_ack_at_200_enqueue_keeps_sdp() -> crate::Result<()> {
     Ok(())
 }
 
-/// Fails the first `failures` sends of the 200 to the INVITE.
-struct FailingInviteOk {
+/// Fails the first `failures` final responses except those to CANCEL.
+struct FailingFinal {
     socket: UdpSocket,
     failures: std::sync::atomic::AtomicUsize,
     failed: CancellationToken,
 }
 
 #[async_trait::async_trait]
-impl crate::platform::net::UdpSocket for FailingInviteOk {
+impl crate::platform::net::UdpSocket for FailingFinal {
     async fn recv_from(&self, buf: &mut [u8]) -> crate::Result<(usize, SocketAddr)> {
         Ok(self.socket.recv_from(buf).await?)
     }
     async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> crate::Result<usize> {
         use std::sync::atomic::Ordering::SeqCst;
         if matches!(SipMessage::try_from(buf), Ok(SipMessage::Response(r))
-            if r.status_code == crate::sip::StatusCode::OK && r.cseq_header()?.method()? == Method::Invite)
+            if r.status_code.code() >= 200 && r.cseq_header()?.method()? != Method::Cancel)
             && self
                 .failures
                 .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
@@ -512,7 +522,7 @@ async fn accept_with_failing_200(
     let token = CancellationToken::new();
     let _guard = token.clone().drop_guard();
     let failed = CancellationToken::new();
-    let socket = FailingInviteOk {
+    let socket = FailingFinal {
         socket: UdpSocket::bind("127.0.0.1:0").await?,
         failures: failures.into(),
         failed: failed.clone(),
@@ -676,6 +686,52 @@ async fn unsendable_200_ends_the_dialog() -> crate::Result<()> {
         );
         assert_eq!(answers, 0, "{row}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsendable_final_ends_the_transaction() -> crate::Result<()> {
+    let mut stalled = Vec::new();
+    for method in [Method::Invite, Method::Subscribe] {
+        let token = CancellationToken::new();
+        let _guard = token.clone().drop_guard();
+        let socket = Arc::new(FailingFinal {
+            socket: UdpSocket::bind("127.0.0.1:0").await?,
+            failures: usize::MAX.into(),
+            failed: CancellationToken::new(),
+        });
+        let option = EndpointOption {
+            t1: Duration::from_millis(2),
+            t1x64: Duration::from_millis(64 * 2),
+            ..Default::default()
+        };
+        let (mut tx, _peer) =
+            incoming_request(&token, Some(socket.clone()), option, &method).await?;
+        let layer = DialogLayer::new(tx.endpoint_inner.clone());
+        let (sender, _states) = unbounded_channel();
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            if method == Method::Invite {
+                let mut dialog = layer.get_or_create_server_invite(&tx, sender, None, None)?;
+                dialog.reject(None, None)?;
+                dialog.handle(&mut tx).await?;
+            } else {
+                let dialog = layer.get_or_create_server_subscription(&tx, sender, None, None)?;
+                dialog.accept(None, None)?;
+                assert!(tx.receive().await.is_none());
+            }
+            Ok::<_, crate::Error>(())
+        })
+        .await;
+        assert!(socket.failed.is_cancelled(), "{method}: no failed write");
+        match result {
+            Ok(handled) => handled?,
+            Err(_) => stalled.push(method),
+        }
+    }
+    assert!(
+        stalled.is_empty(),
+        "transactions still waiting: {stalled:?}"
+    );
     Ok(())
 }
 

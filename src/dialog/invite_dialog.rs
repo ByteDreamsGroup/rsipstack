@@ -148,7 +148,7 @@ impl InviteDialog {
         self.inner.respond_to_initial_invite(resp)
     }
 
-    /// Accept the incoming INVITE with a `200 OK`.
+    /// Queue `200 OK` and wait for ACK even if the first write fails.
     /// No-op for UAC dialogs.
     pub fn accept(&self, headers: Option<Vec<Header>>, body: Option<Vec<u8>>) -> Result<()> {
         if self.role() != TransactionRole::Server {
@@ -181,14 +181,15 @@ impl InviteDialog {
         self.accept(Some(final_headers), body)
     }
 
-    /// Reject the incoming INVITE (default `603 Decline`).
+    /// Queue a refusal (default `603 Decline`) and terminate the dialog.
+    /// Even if the write fails, the transaction waits for ACK or Timer H.
     /// No-op for UAC dialogs or once a final response has been queued.
     pub fn reject(&self, code: Option<StatusCode>, reason: Option<String>) -> Result<()> {
         let headers = reason.map(|reason| vec![Header::Reason(reason.into())]);
         self.reject_with_headers(code, headers)
     }
 
-    /// Reject the incoming INVITE with additional headers (default `603 Decline`).
+    /// Like [`Self::reject`], with additional headers.
     /// No-op for UAC dialogs or once a final response has been queued.
     pub fn reject_with_headers(
         &self,

@@ -193,7 +193,7 @@ pub struct Transaction {
     pub timer_c: Option<u64>,
     pub timer_d: Option<u64>,
     pub timer_k: Option<u64>, // server invite only
-    pub timer_g: Option<u64>, // server invite only (non-2xx final response retransmits per RFC 6026 §7.1)
+    pub timer_g: Option<u64>, // server INVITE final response retransmissions
     pub timer_l: Option<u64>, // server invite only (Accepted-state 64*T1 per RFC 6026 §7.1)
     pub timer_m: Option<u64>, // client invite only (Accepted-state 64*T1 per RFC 6026 §7.2)
     pub(crate) original_received_at: Option<crate::dialog::lifecycle::LifecycleTime>,
@@ -526,10 +526,26 @@ impl Transaction {
     pub async fn reply(&mut self, status_code: StatusCode) -> Result<()> {
         self.reply_with(status_code, vec![], None).await
     }
+
+    fn response_state(&self, status: &StatusCode) -> TransactionState {
+        match status.kind() {
+            StatusCodeKind::Provisional => match status {
+                StatusCode::Trying => TransactionState::Trying,
+                _ => TransactionState::Proceeding,
+            },
+            _ if self.transaction_type == TransactionType::ServerNonInvite => {
+                TransactionState::Terminated
+            }
+            // RFC 6026 §7.1: only a 2xx waits for ACK under Timer L.
+            StatusCodeKind::Successful => TransactionState::Accepted,
+            _ => TransactionState::Completed,
+        }
+    }
+
     /// Send a server response.
     ///
-    /// Validates the state transition, sends the response through the
-    /// transaction's connection, stores it as `last_response`, and
+    /// Validates the state transition, stores the response as `last_response`,
+    /// sends it through the transaction's connection, and
     /// transitions the state machine. The response routing follows
     /// RFC 3261 §17.2.1 + RFC 6026 §7.1 (server INVITE 2xx → Accepted;
     /// server INVITE 3xx-6xx → Completed; server non-INVITE → Terminated).
@@ -546,6 +562,10 @@ impl Transaction {
     /// dialog task had taken this INVITE over, our own next INVITE is let in too.
     /// Otherwise ours is refused until this transaction is confirmed, terminated
     /// or dropped.
+    ///
+    /// For a final response queued via [`TransactionEvent::Respond`], the
+    /// transaction advances from Trying or Proceeding even if the write fails.
+    /// A caller awaiting `respond` decides how to handle the error instead.
     ///
     /// # Cancel safety
     ///
@@ -575,31 +595,7 @@ impl Transaction {
             }
         }
 
-        let new_state = match response.status_code.kind() {
-            StatusCodeKind::Provisional => match response.status_code {
-                StatusCode::Trying => TransactionState::Trying,
-                _ => TransactionState::Proceeding,
-            },
-            StatusCodeKind::Successful => match self.transaction_type {
-                // RFC 6026 §7.1: server INVITE 2xx routes to Accepted, NOT
-                // Completed. Pre-RFC-6026 behaviour incorrectly used the
-                // Completed state — that triggered Timer G 2xx retransmits
-                // (forbidden by §7.1) and used Timer K (T4 ≈ 5s) as the
-                // effective ACK window instead of Timer L (64*T1 ≈ 32s),
-                // causing spurious failures on proxy-chain ACK fan-in.
-                TransactionType::ServerInvite => TransactionState::Accepted,
-                // ServerNonInvite 2xx → Terminated (no ACK expected).
-                _ => TransactionState::Terminated,
-            },
-            // Non-2xx final response (3xx, 4xx, 5xx, 6xx): RFC 3261 §17.2.1
-            // semantics retained — server INVITE → Completed (waits for
-            // ACK + Timer K + Timer D); server non-INVITE → Terminated.
-            _ => match self.transaction_type {
-                TransactionType::ServerInvite => TransactionState::Completed,
-                _ => TransactionState::Terminated,
-            },
-        };
-        // check an transition to new state
+        let new_state = self.response_state(&response.status_code);
         self.can_transition(&new_state)?;
 
         let connection = self.connection.as_ref().ok_or(Error::TransactionError(
@@ -1085,21 +1081,21 @@ impl Transaction {
                 None
             }
             TransactionEvent::Respond(response) => {
-                let answers_invite = self.transaction_type == TransactionType::ServerInvite
-                    && response.status_code.kind() == StatusCodeKind::Successful;
+                let code = response.status_code.code();
+                let target = self.response_state(&response.status_code);
                 if let Err(e) = self.respond(response).await {
-                    // RFC 6026 §7.1: the TU's 2xx moves a server INVITE to
-                    // Accepted, and a transport error does not end it. Timer G
-                    // sends the 2xx again; without an ACK, Timer L ends the
-                    // transaction.
-                    if answers_invite
+                    // The TU has given us its final response. A failed write
+                    // must not leave us waiting for another one (RFC 3261
+                    // §17.2.1, RFC 6026 §7.1).
+                    if (200..=699).contains(&code)
+                        && self.role() == TransactionRole::Server
                         && matches!(
                             self.state,
                             TransactionState::Trying | TransactionState::Proceeding
                         )
                     {
-                        warn!(key = %self.key, error = %e, "failed to send the 2xx");
-                        self.transition(TransactionState::Accepted).ok();
+                        warn!(key = %self.key, code, error = %e, "failed to send queued final response");
+                        self.transition(target).ok();
                     }
                 }
                 None
@@ -1934,7 +1930,7 @@ impl Transaction {
                         );
                         self.timer_g.replace(timer_g);
                     }
-                    debug!(key=%self.key, last = self.last_response.is_none(), "entered confirmed state, waiting for ACK");
+                    debug!(key=%self.key, last = self.last_response.is_none(), "entered completed state, waiting for ACK");
                     if let Some(ref resp) = self.last_response {
                         let dialog_id = DialogId::try_from((resp, TransactionRole::Server))?;
                         self.endpoint_inner
@@ -1942,7 +1938,7 @@ impl Transaction {
                             .insert(dialog_id, self.key.clone());
                     }
                     // Wait for the ACK until Timer D (64*T1) — Timer H for a
-                    // non-2xx (RFC 3261 §17.2.1). Timer G keeps retransmitting.
+                    // non-2xx (RFC 3261 §17.2.1). Timer G resends the response on UDP.
                 }
                 // start Timer D
                 let timer_d = self.endpoint_inner.timers.timeout(

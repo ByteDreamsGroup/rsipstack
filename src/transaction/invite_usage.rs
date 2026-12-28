@@ -137,7 +137,7 @@ impl InviteReservation {
 
     /// Whether the INVITE may go on under this reservation, which then lasts
     /// until the final response. It may not once the reservation has lapsed, a
-    /// refusal has released it, or the write of a final response has failed and
+    /// refusal has released it, or an awaited final response failed to send and
     /// left `tx_state` as it was. The INVITE must then be admitted anew. The
     /// error is for glare: our own INVITE holds its reservation.
     pub(crate) fn serve(
@@ -160,8 +160,8 @@ impl InviteReservation {
             state.server_pending = true;
             self.phase = Some(Phase::ServerPending);
         }
-        // A failed write leaves the state as it was. Only a queued 2xx advances
-        // it all the same, because Timer G sends that one again.
+        // After a failed final write, only an awaited respond() leaves the
+        // transaction in Trying or Proceeding. A queued final advances it.
         let unwritten = matches!(
             self.phase,
             Some(Phase::FirstWaitingAck | Phase::ServerWaitingAck)

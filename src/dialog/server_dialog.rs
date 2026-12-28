@@ -133,9 +133,8 @@ impl ServerInviteDialog {
 
     /// Accept the incoming INVITE request
     ///
-    /// Sends a 200 OK response to accept the incoming INVITE request.
-    /// This establishes the dialog and transitions it to the WaitAck state,
-    /// waiting for the ACK from the client.
+    /// Queues 200 OK and enters WaitAck. The transaction retries the 200
+    /// even if the first write fails.
     ///
     /// # Parameters
     ///
@@ -144,8 +143,8 @@ impl ServerInviteDialog {
     ///
     /// # Returns
     ///
-    /// * `Ok(())` - Response sent successfully
-    /// * `Err(Error)` - Failed to send response or transaction terminated
+    /// * `Ok(())` - Response queued or the dialog already has a final response
+    /// * `Err(Error)` - Could not queue the response
     ///
     /// # Examples
     ///
@@ -168,7 +167,7 @@ impl ServerInviteDialog {
 
     /// Accept the incoming INVITE request with NAT-aware Contact header
     ///
-    /// Sends a 200 OK response to accept the incoming INVITE request, automatically
+    /// Queues a 200 OK response to accept the incoming INVITE request, automatically
     /// adding a Contact header with the provided public address for proper NAT traversal.
     /// This is the recommended method when working with NAT environments.
     ///
@@ -182,8 +181,8 @@ impl ServerInviteDialog {
     ///
     /// # Returns
     ///
-    /// * `Ok(())` - Response sent successfully
-    /// * `Err(Error)` - Failed to send response or transaction terminated
+    /// * `Ok(())` - Response queued or the dialog already has a final response
+    /// * `Err(Error)` - Could not queue the response
     ///
     /// # Examples
     ///
@@ -237,8 +236,9 @@ impl ServerInviteDialog {
 
     /// Reject the incoming INVITE request
     ///
-    /// Defaults to 603 Decline. Once a final response has been queued,
-    /// a later rejection leaves the dialog unchanged.
+    /// Queues a refusal (default 603 Decline) and terminates the dialog.
+    /// The transaction waits for ACK or Timer H even if the write fails.
+    /// A later rejection leaves the dialog unchanged.
     ///
     /// # Examples
     ///

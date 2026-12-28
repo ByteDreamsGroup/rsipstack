@@ -2,6 +2,7 @@
 
 ## 0.8.13
 
+- Server transactions no longer wait indefinitely when a queued final response fails to send.
 - Typed `Session-Expires` and `Min-SE` headers (RFC 4028) expose the session
   interval, the optional refresher on `Session-Expires` and other parameters.
 - Reliable provisional responses (100rel): PRACK is sent in the background

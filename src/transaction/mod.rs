@@ -55,11 +55,11 @@ pub type TransactionSender = UnboundedSender<Transaction>;
 /// * `Calling` - Initial state for client transactions when request is sent or received
 /// * `Trying` - Request has been sent/received, waiting for response/processing
 /// * `Proceeding` - Provisional response received/sent (1xx except 100 Trying)
-/// * `Accepted` - INVITE transaction received/sent a 2xx final response (RFC 6026 §7.1/§7.2);
+/// * `Accepted` - INVITE transaction received a 2xx from the peer or TU (RFC 6026 §7.1/§7.2);
 ///   server transaction waits for ACKs and absorbs 2xx retransmissions from the TU until
 ///   Timer L fires; client transaction absorbs 2xx retransmissions from the server until
 ///   Timer M fires.
-/// * `Completed` - Final non-2xx response received/sent (RFC 3261 §17), waiting for ACK (server INVITE)
+/// * `Completed` - Final non-2xx response received from the peer or TU (RFC 3261 §17), waiting for ACK (server INVITE)
 ///   or response retransmissions (client). For INVITE 2xx, see `Accepted` (RFC 6026 supersedes RFC 3261 §17.2.1 paragraph 4 / §17.1.1.2).
 /// * `Confirmed` - ACK received/sent for INVITE non-2xx (3xx-6xx) transactions
 /// * `Terminated` - Transaction has completed and is being cleaned up
@@ -83,11 +83,12 @@ pub type TransactionSender = UnboundedSender<Transaction>;
 /// Calling → Trying → Proceeding ──2xx──→ Accepted ──Timer L──→ Terminated
 ///                              │
 ///                              └──3xx-6xx──→ Completed ──ACK──→ Confirmed → Terminated
+///                                                └──Timer D (H)──→ Terminated
 /// ```
 ///
 /// ## Server Non-INVITE Transaction (RFC 3261 §17.2.2)
 /// ```text
-/// Calling → Trying → Proceeding → Completed → Terminated
+/// Trying → Proceeding → Terminated
 /// ```
 ///
 /// # Examples
@@ -117,8 +118,8 @@ pub enum TransactionState {
     Calling,
     Trying,
     Proceeding,
-    /// RFC 6026 §7.1 (server) / §7.2 (client): an INVITE transaction has sent or received
-    /// a 2xx final response. The server absorbs 2xx retransmissions from the TU and waits
+    /// RFC 6026 §7.1 (server) / §7.2 (client): an INVITE transaction has received
+    /// a 2xx from the peer or TU. The server absorbs 2xx retransmissions from the TU and waits
     /// for ACK until Timer L (= 64*T1) fires; the client absorbs server-retransmitted 2xx
     /// responses until Timer M (= 64*T1) fires. Replaces the RFC 3261 §17.1.1.2 / §17.2.1
     /// behaviour that incorrectly routed 2xx through the `Completed` state.
@@ -220,9 +221,9 @@ impl core::fmt::Display for TransactionType {
 /// * `TimerA` - Retransmission timer for client transactions (unreliable transport)
 /// * `TimerB` - Transaction timeout timer for client transactions
 /// * `TimerC` - Proceeding timeout for client INVITE
-/// * `TimerD` - Wait timer for response retransmissions (client)
-/// * `TimerK` - Wait timer for ACK (server INVITE non-2xx) / cleanup (client non-INVITE)
-/// * `TimerG` - Retransmission timer for INVITE server transactions (non-2xx only per RFC 6026 §7.1)
+/// * `TimerD` - Wait for response retransmissions (client) or ACK (server INVITE, Timer H)
+/// * `TimerK` - Cleanup after ACK (server INVITE non-2xx) / cleanup (client non-INVITE)
+/// * `TimerG` - Retransmission timer for INVITE responses (non-2xx on unreliable transports, 2xx on all transports)
 /// * `TimerL` - RFC 6026 §7.1 server INVITE Accepted-state timer (64*T1)
 /// * `TimerM` - RFC 6026 §7.2 client INVITE Accepted-state timer (64*T1)
 /// * `TimerCleanup` - Internal cleanup timer for transaction removal
@@ -236,10 +237,10 @@ impl core::fmt::Display for TransactionType {
 /// ## Timer Calculations
 /// * Timer A: starts at T1, doubles each retransmission up to T2
 /// * Timer B: 64*T1 (32 seconds)
-/// * Timer D: 32 seconds for unreliable, 0 for reliable transports
+/// * Timer D: 64*T1 on both reliable and unreliable transports for server INVITE
 /// * Timer E: starts at T1, doubles up to T2
 /// * Timer F: 64*T1 (32 seconds)
-/// * Timer G: starts at T1, doubles up to T2 (non-2xx final response retransmits only)
+/// * Timer G: starts at T1, doubles up to T2
 /// * Timer K: T4 for unreliable, 0 for reliable transports
 /// * **Timer L: 64*T1 (32 seconds) — RFC 6026 §7.1**
 /// * **Timer M: 64*T1 (32 seconds) — RFC 6026 §7.2**
@@ -299,7 +300,7 @@ pub enum TransactionTimer {
     TimerK(TransactionKey),
     TimerG(TransactionKey, Duration),
     /// RFC 6026 §7.1: server INVITE Accepted-state timer. Fires once at 64*T1
-    /// after a 2xx final response is sent, then transitions the transaction to
+    /// after entering Accepted, then transitions the transaction to
     /// Terminated. Absorbs ACKs for the 2xx and late 2xx retransmissions from
     /// the TU. Replaces the RFC 3261 §17.2.1 Timer K (T4) usage for 2xx
     /// responses, which was too short to handle proxy-chain ACK fan-in.
