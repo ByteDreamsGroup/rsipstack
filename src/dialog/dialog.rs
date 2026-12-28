@@ -2809,7 +2809,6 @@ impl DialogInner {
         self.process_transaction_commands(tx, rx, target).await
     }
 
-    #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
     async fn process_transaction_commands(
         &self,
         tx: &mut Transaction,
@@ -2832,7 +2831,8 @@ impl DialogInner {
                         let accepts_refresh =
                             Self::accepts_target_refresh(&tx.original.method, &response);
                         if is_final {
-                            rx.close();
+                            // Drop queued replies and wake blocked senders before the write.
+                            rx = mpsc::channel(1).1;
                         }
                         tx.respond(response).await?;
 

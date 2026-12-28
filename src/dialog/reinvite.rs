@@ -48,7 +48,11 @@ use super::dialog::{
 };
 use super::invite_dialog::InviteDialog;
 use super::DialogId;
-use crate::platform::{mpsc::UnboundedSender, sync::Mutex, CancellationToken};
+use crate::platform::{
+    mpsc::{self, UnboundedSender},
+    sync::Mutex,
+    CancellationToken,
+};
 use crate::prelude::*;
 use crate::sip::{
     prelude::HeadersExt, Header, Method, Request, Response, SipMessage, StatusCode, StatusCodeKind,
@@ -161,7 +165,7 @@ impl InviteDialog {
         }
         let inner = self.inner.clone();
         #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
-        let (tx, mut rx) = crate::platform::mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(1);
         crate::platform::spawn_detached(async move {
             let _ = tx.try_send(inner.do_reinvite(request, options).await);
         });
@@ -369,7 +373,6 @@ impl DialogInner {
         Ok(())
     }
 
-    #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
     async fn process_reinvite_commands(
         &self,
         tx: &mut Transaction,
@@ -404,7 +407,8 @@ impl DialogInner {
                     let response = self.make_response(&tx.original, status, headers, body);
                     let refresh = Self::accepts_target_refresh(&tx.original.method, &response);
                     if is_final {
-                        commands.close();
+                        // Drop queued replies and wake blocked senders before the write.
+                        commands = mpsc::channel(1).1;
                     }
                     tx.respond(response).await?;
                     if refresh {
