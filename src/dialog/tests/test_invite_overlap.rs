@@ -878,6 +878,32 @@ async fn queued_ok_fails_when_487_answers_the_reinvite() {
     assert!(matches!(ok.now_or_never(), Some(Err(_))));
 }
 
+#[tokio::test]
+async fn superseded_reinvite_leaves_the_next_cseq_available() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let before = f.dialog.inner.get_local_seq();
+    let options = ReinviteOptions::default();
+    let request = f
+        .dialog
+        .prepare_reinvite(None, Some(b"offer".to_vec()))
+        .unwrap();
+    options.superseded.cancel();
+    tokio::select! {
+        result = f.dialog.send_reinvite(request, options) => assert!(result.is_err()),
+        event = f.wire.recv() => panic!("unexpected request: {event:?}"),
+    }
+    assert!(f.wire.try_recv().is_err());
+    assert_eq!(f.dialog.inner.get_local_seq(), before);
+
+    let dialog = f.dialog.clone();
+    let mut next = Box::pin(dialog.reinvite(None, Some(b"new offer".to_vec())));
+    assert!(next.as_mut().now_or_never().is_none());
+    let invite = f.next_request(Method::Invite);
+    assert_eq!(invite.cseq_header().unwrap().seq().unwrap(), before + 1);
+    f.respond(&invite, StatusCode::OK, vec![]);
+    assert_eq!(next.await.unwrap().unwrap().status_code, StatusCode::OK);
+}
+
 /// RFC 3261 §15.1.1: the session is over once our BYE is handed to its
 /// transaction, although the dialog is confirmed until the BYE is answered.
 #[tokio::test]

@@ -1925,6 +1925,9 @@ impl DialogInner {
                 "re-INVITE requires a session that has not ended".into(),
             ));
         }
+        if options.superseded.is_cancelled() {
+            return Err(crate::Error::Error("re-INVITE was superseded".into()));
+        }
         // Other requests can have been sent since this one was prepared.
         request
             .cseq_header_mut()?

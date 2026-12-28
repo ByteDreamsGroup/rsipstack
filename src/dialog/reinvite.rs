@@ -90,11 +90,16 @@ pub trait InviteAnswerHandler: Send + Sync {
     fn fallback_answer(&self, response: &Response) -> AckBody;
 }
 
-/// Controls for one prepared re-INVITE. Cancellation sends CANCEL after the
-/// first provisional response and still waits for the final INVITE response.
+/// Controls for one prepared re-INVITE.
 #[derive(Clone, Default)]
 pub struct ReinviteOptions {
+    /// Send CANCEL after the first provisional response and still wait for
+    /// the final INVITE response.
     pub cancellation: CancellationToken,
+    /// Cancelled when a later offer or answer has replaced this one. A request
+    /// that has not gone out by then is not sent. Once sent, the exchange
+    /// continues without a CANCEL.
+    pub superseded: CancellationToken,
     pub answer_handler: Option<Arc<dyn InviteAnswerHandler>>,
     /// Validated 101..199 responses, before the final result. A closed observer
     /// does not cancel the SIP transaction.
