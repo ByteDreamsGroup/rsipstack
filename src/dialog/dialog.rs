@@ -2765,36 +2765,26 @@ impl DialogInner {
         self.state_sender.send(state).ok();
     }
 
-    /// Publish a mid-dialog request and keep its cancellation token until
-    /// the application answers or drops its last handle.
-    pub(super) async fn handle_request_event(
+    pub(super) async fn handle_subscription_request(
         &self,
         tx: &mut Transaction,
         event: impl FnOnce(DialogId, Request, TransactionHandle) -> DialogState,
     ) -> Result<()> {
         // Validate before publishing the request, including in early dialogs.
-        let target = if Self::is_target_refresh(&tx.original.method) {
-            match Self::parse_target_refresh_contact(&tx.original) {
-                Ok(target) => target,
-                Err(_) => return tx.reply(StatusCode::BadRequest).await,
-            }
-        } else {
-            None
+        let target = match Self::parse_target_refresh_contact(&tx.original) {
+            Ok(target) => target,
+            Err(_) => return tx.reply(StatusCode::BadRequest).await,
         };
         let (handle, rx) = TransactionHandle::new();
-        let cancellation = handle.control.cancellation.clone();
         let id = self.id.lock().clone();
-        debug!(%id, method = %tx.original.method, uri = %tx.original.uri, "received request");
         self.transition(event(id, tx.original.clone(), handle));
-        self.process_transaction_commands(tx, rx, target, Some(&cancellation))
-            .await
+        self.process_transaction_commands(tx, rx, target).await
     }
 
-    pub(super) fn unanswered_request_status(&self, method: &Method, cancelled: bool) -> StatusCode {
-        if cancelled
-            || (!matches!(method, Method::Notify | Method::Subscribe)
-                && self.is_session_over()
-                && self.initial_request.lock().method == Method::Invite)
+    pub(super) fn unanswered_request_status(&self, method: &Method) -> StatusCode {
+        if !matches!(method, Method::Notify | Method::Subscribe)
+            && self.is_session_over()
+            && self.initial_request.lock().method == Method::Invite
         {
             StatusCode::RequestTerminated
         } else {
@@ -2818,8 +2808,7 @@ impl DialogInner {
         } else {
             None
         };
-        self.process_transaction_commands(tx, rx, target, None)
-            .await
+        self.process_transaction_commands(tx, rx, target).await
     }
 
     #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
@@ -2828,9 +2817,7 @@ impl DialogInner {
         tx: &mut Transaction,
         mut rx: TransactionCommandReceiver,
         target: Option<RemoteTarget>,
-        cancellation: Option<&CancellationToken>,
     ) -> Result<()> {
-        let mut cancelled = false;
         let cseq = tx.original.cseq_header()?.seq()?;
         let timeout_duration = self.endpoint_inner.option.t1x64;
         let result = crate::platform::timeout_opt(timeout_duration, async {
@@ -2871,7 +2858,6 @@ impl DialogInner {
                     }
                 }
             }
-            cancelled = cancellation.is_some_and(CancellationToken::is_cancelled);
             Err(crate::Error::TransactionError(
                 "User dropped handle without final response".into(),
                 tx.key.clone(),
@@ -2884,7 +2870,7 @@ impl DialogInner {
             Some(Ok(())) => Ok(()),
             Some(Err(_)) | None => {
                 let id = self.id.lock().to_string();
-                let status = self.unanswered_request_status(&tx.original.method, cancelled);
+                let status = self.unanswered_request_status(&tx.original.method);
                 warn!(
                     id,
                     "{} handle dropped or timed out without final reply, returning {status}",

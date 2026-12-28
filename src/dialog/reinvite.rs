@@ -419,12 +419,10 @@ impl DialogInner {
                         return Ok(());
                     }
                 }
-                Which3::A(None) => {
-                    break self.unanswered_request_status(
-                        &tx.original.method,
-                        control.cancellation.is_cancelled(),
-                    )
+                Which3::A(None) if control.cancellation.is_cancelled() => {
+                    break StatusCode::RequestTerminated
                 }
+                Which3::A(None) => break self.unanswered_request_status(&tx.original.method),
                 Which3::B(Some(event)) => match tx.dispatch_event(event).await {
                     Some(Some(SipMessage::Request(request)))
                         if request.method == Method::Cancel =>

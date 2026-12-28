@@ -15,6 +15,7 @@ use super::dialog::DialogInner;
 use super::dialog::InviteAck;
 use super::dialog::{
     build_refer_notify, is_system_header, Dialog, DialogInnerRef, DialogState, TerminatedReason,
+    TransactionHandle,
 };
 use super::subscription::{ClientSubscriptionDialog, ServerSubscriptionDialog};
 use super::DialogId;
@@ -1052,34 +1053,27 @@ impl InviteDialog {
             // WaitAck (dialog established on 2xx, RFC 3261 §12), and Confirmed.
             // Delivered as events without altering the INVITE lifecycle state.
             Method::Update if active => {
-                self.inner
-                    .handle_request_event(tx, DialogState::Updated)
-                    .await
+                if DialogInner::parse_target_refresh_contact(&tx.original).is_err() {
+                    return tx.reply(StatusCode::BadRequest).await;
+                }
+                self.handle_request_event(tx, DialogState::Updated).await
             }
-            Method::Info if active => self.inner.handle_request_event(tx, DialogState::Info).await,
-            Method::Options if active => {
-                self.inner
-                    .handle_request_event(tx, DialogState::Options)
-                    .await
-            }
+            Method::Info if active => self.handle_request_event(tx, DialogState::Info).await,
+            Method::Options if active => self.handle_request_event(tx, DialogState::Options).await,
             Method::Refer if active => {
                 self.inner
-                    .handle_request_event(tx, DialogState::Refer)
+                    .handle_subscription_request(tx, DialogState::Refer)
                     .await
             }
-            Method::Message if active => {
-                self.inner
-                    .handle_request_event(tx, DialogState::Message)
-                    .await
-            }
+            Method::Message if active => self.handle_request_event(tx, DialogState::Message).await,
             Method::Notify if active => {
                 self.inner
-                    .handle_request_event(tx, DialogState::Notify)
+                    .handle_subscription_request(tx, DialogState::Notify)
                     .await
             }
             Method::Subscribe if active => {
                 self.inner
-                    .handle_request_event(tx, DialogState::Updated)
+                    .handle_subscription_request(tx, DialogState::Updated)
                     .await
             }
 
@@ -1147,12 +1141,12 @@ impl InviteDialog {
             Method::Bye => self.handle_bye(tx).await,
             Method::Notify => {
                 self.inner
-                    .handle_request_event(tx, DialogState::Notify)
+                    .handle_subscription_request(tx, DialogState::Notify)
                     .await
             }
             Method::Subscribe => {
                 self.inner
-                    .handle_request_event(tx, DialogState::Updated)
+                    .handle_subscription_request(tx, DialogState::Updated)
                     .await
             }
             // It can cross our final response (RFC 3262 §3).
@@ -1226,6 +1220,21 @@ impl InviteDialog {
         self.inner.terminate_from_remote_bye(self.id(), reason, tx);
         tx.reply(StatusCode::OK).await?;
         Ok(())
+    }
+
+    /// Deliver a mid-dialog request to the application as a non-lifecycle
+    /// event and drive its response without altering the dialog's lifecycle
+    /// state (`Early`, `WaitAck`, `Confirmed`, or `Terminated`).
+    async fn handle_request_event(
+        &self,
+        tx: &mut Transaction,
+        event: fn(DialogId, Request, TransactionHandle) -> DialogState,
+    ) -> Result<()> {
+        debug!(id = %self.id(), method = %tx.original.method, uri = %tx.original.uri, "received request");
+        let (handle, rx) = TransactionHandle::new();
+        self.inner
+            .transition(event(self.id(), tx.original.clone(), handle));
+        self.inner.process_transaction_handle(tx, rx).await
     }
 
     async fn handle_prack(&mut self, tx: &mut Transaction) -> Result<()> {
