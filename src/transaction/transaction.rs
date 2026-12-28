@@ -193,7 +193,7 @@ pub struct Transaction {
     pub timer_c: Option<u64>,
     pub timer_d: Option<u64>,
     pub timer_k: Option<u64>, // server invite only
-    pub timer_g: Option<u64>, // server INVITE final response retransmissions
+    pub timer_g: Option<u64>, // server invite only (non-2xx final response retransmits per RFC 6026 §7.1)
     pub timer_l: Option<u64>, // server invite only (Accepted-state 64*T1 per RFC 6026 §7.1)
     pub timer_m: Option<u64>, // client invite only (Accepted-state 64*T1 per RFC 6026 §7.2)
     pub(crate) original_received_at: Option<crate::dialog::lifecycle::LifecycleTime>,
@@ -1086,7 +1086,8 @@ impl Transaction {
                 if let Err(e) = self.respond(response).await {
                     // The TU has given us its final response. A failed write
                     // must not leave us waiting for another one (RFC 3261
-                    // §17.2.1, RFC 6026 §7.1).
+                    // §17.2.1 and §17.2.2, RFC 6026 §7.1). Without a
+                    // connection or a dialog to wait on, it ends here.
                     if (200..=699).contains(&code)
                         && self.role() == TransactionRole::Server
                         && matches!(
@@ -1095,7 +1096,9 @@ impl Transaction {
                         )
                     {
                         warn!(key = %self.key, code, error = %e, "failed to send queued final response");
-                        self.transition(target).ok();
+                        if self.transition(target).is_err() {
+                            self.transition(TransactionState::Terminated).ok();
+                        }
                     }
                 }
                 None

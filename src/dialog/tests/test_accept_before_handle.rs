@@ -468,9 +468,10 @@ async fn waitack_fast_ack_at_200_enqueue_keeps_sdp() -> crate::Result<()> {
     Ok(())
 }
 
-/// Fails the first `failures` final responses except those to CANCEL.
+/// Fails the first `failures` responses with `code`, except those to CANCEL.
 struct FailingFinal {
     socket: UdpSocket,
+    code: crate::sip::StatusCode,
     failures: std::sync::atomic::AtomicUsize,
     failed: CancellationToken,
 }
@@ -483,7 +484,7 @@ impl crate::platform::net::UdpSocket for FailingFinal {
     async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> crate::Result<usize> {
         use std::sync::atomic::Ordering::SeqCst;
         if matches!(SipMessage::try_from(buf), Ok(SipMessage::Response(r))
-            if r.status_code.code() >= 200 && r.cseq_header()?.method()? != Method::Cancel)
+            if r.status_code == self.code && r.cseq_header()?.method()? != Method::Cancel)
             && self
                 .failures
                 .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
@@ -524,6 +525,7 @@ async fn accept_with_failing_200(
     let failed = CancellationToken::new();
     let socket = FailingFinal {
         socket: UdpSocket::bind("127.0.0.1:0").await?,
+        code: crate::sip::StatusCode::OK,
         failures: failures.into(),
         failed: failed.clone(),
     };
@@ -689,49 +691,60 @@ async fn unsendable_200_ends_the_dialog() -> crate::Result<()> {
     Ok(())
 }
 
+/// A final response whose send fails still ends its transaction: a refusal is
+/// sent again and waits for the ACK until Timer H (RFC 3261 §17.2.1), a
+/// non-INVITE ends at once (§17.2.2), and so does one without a connection.
 #[tokio::test]
-async fn unsendable_final_ends_the_transaction() -> crate::Result<()> {
-    let mut stalled = Vec::new();
-    for method in [Method::Invite, Method::Subscribe] {
+async fn failed_final_ends_the_transaction() -> crate::Result<()> {
+    let ok = crate::sip::StatusCode::OK;
+    let decline = crate::sip::StatusCode::Decline;
+    for (method, code, connected) in [
+        (Method::Invite, decline.clone(), true),
+        (Method::Invite, decline, false),
+        (Method::Subscribe, ok, true),
+    ] {
+        let row = format!("{method}, connected: {connected}");
         let token = CancellationToken::new();
         let _guard = token.clone().drop_guard();
-        let socket = Arc::new(FailingFinal {
+        let failed = CancellationToken::new();
+        let socket = FailingFinal {
             socket: UdpSocket::bind("127.0.0.1:0").await?,
-            failures: usize::MAX.into(),
-            failed: CancellationToken::new(),
-        });
+            code,
+            failures: 1.into(),
+            failed: failed.clone(),
+        };
         let option = EndpointOption {
             t1: Duration::from_millis(2),
             t1x64: Duration::from_millis(64 * 2),
             ..Default::default()
         };
-        let (mut tx, _peer) =
-            incoming_request(&token, Some(socket.clone()), option, &method).await?;
+        let (mut tx, peer) =
+            incoming_request(&token, Some(Arc::new(socket)), option, &method).await?;
+        if !connected {
+            tx.connection = None;
+        }
         let layer = DialogLayer::new(tx.endpoint_inner.clone());
         let (sender, _states) = unbounded_channel();
-        let result = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             if method == Method::Invite {
                 let mut dialog = layer.get_or_create_server_invite(&tx, sender, None, None)?;
                 dialog.reject(None, None)?;
-                dialog.handle(&mut tx).await?;
+                dialog.handle(&mut tx).await
             } else {
                 let dialog = layer.get_or_create_server_subscription(&tx, sender, None, None)?;
                 dialog.accept(None, None)?;
-                assert!(tx.receive().await.is_none());
+                assert!(tx.receive().await.is_none(), "{row}");
+                Ok(())
             }
-            Ok::<_, crate::Error>(())
         })
-        .await;
-        assert!(socket.failed.is_cancelled(), "{method}: no failed write");
-        match result {
-            Ok(handled) => handled?,
-            Err(_) => stalled.push(method),
-        }
+        .await
+        .unwrap_or_else(|_| panic!("{row}: still waiting"))?;
+        assert_eq!(failed.is_cancelled(), connected, "{row}");
+        let wire = responses(&peer).await?;
+        let repeated = method == Method::Invite && connected;
+        assert_eq!(!wire.is_empty(), repeated, "{row}: {wire:?}");
+        assert!(wire.iter().all(|r| r == "603 1 INVITE"), "{row}: {wire:?}");
     }
-    assert!(
-        stalled.is_empty(),
-        "transactions still waiting: {stalled:?}"
-    );
     Ok(())
 }
 
