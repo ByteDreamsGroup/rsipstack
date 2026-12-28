@@ -51,6 +51,9 @@ impl Contact {
             (None, uri, params)
         };
 
+        if uri_part.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(Error::ParseError("invalid Contact URI".into()));
+        }
         let mut uri = crate::sip::parse_uri(uri_part)?;
         if !has_angle_brackets && (!uri.headers.is_empty() || uri.scheme.is_none()) {
             return Err(Error::ParseError("invalid unbracketed Contact URI".into()));

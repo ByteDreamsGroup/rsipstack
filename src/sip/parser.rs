@@ -3,7 +3,7 @@ use crate::sip::{
     headers::{make_header, Headers},
     message::{Request, Response, SipMessage},
     uri::parse_uri,
-    Error, HasHeaders, Header, Method, StatusCode, Uri, Version,
+    Error, HasHeaders, Header, Method, Param, StatusCode, Uri, Version,
 };
 use memchr::{memchr, memmem};
 /// Parse one complete message-oriented packet. Without Content-Length, all
@@ -52,7 +52,7 @@ pub(crate) fn content_length(headers: &Headers) -> Result<Option<usize>, Error> 
 }
 
 /// Read the header block for stream framing before validating the message.
-pub(crate) fn parse_headers(data: &[u8]) -> Result<(&str, Headers, usize), Error> {
+pub(crate) fn parse_headers(data: &[u8]) -> Result<(Cow<'_, str>, Headers, usize), Error> {
     let sep = find_double_crlf(data)
         .ok_or_else(|| Error::ParseError("SIP message: missing \\r\\n\\r\\n separator".into()))?;
 
@@ -108,13 +108,10 @@ pub(crate) fn parse_headers(data: &[u8]) -> Result<(&str, Headers, usize), Error
 /// these headers to answer a framing error; they must not reach the application.
 pub(crate) fn parse_message_head(data: &[u8]) -> Result<(SipMessage, usize), Error> {
     let (start_line, headers, body_start) = parse_headers(data)?;
-    let start_str = core::str::from_utf8(start_line.as_bytes())
-        .map_err(|_| Error::ParseError("SIP start line: invalid UTF-8".into()))?;
-
-    let message = if start_str.starts_with("SIP/") {
-        parse_response_line(start_str, headers, vec![])?
+    let message = if start_line.starts_with("SIP/") {
+        parse_response_line(&start_line, headers, vec![])?
     } else {
-        parse_request_line(start_str, headers, vec![])?
+        parse_request_line(&start_line, headers, vec![])?
     };
     validate_message_headers(&message)?;
     Ok((message, body_start))
@@ -229,6 +226,15 @@ fn validate_via_header(s: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn validate_tags(params: &[Param]) -> Result<(), Error> {
+    for param in params {
+        if matches!(param, Param::Tag(tag) if tag.value().contains(char::REPLACEMENT_CHARACTER)) {
+            return Err(Error::ParseError("invalid SIP tag".into()));
+        }
+    }
+    Ok(())
+}
+
 fn validate_message_headers(message: &SipMessage) -> Result<(), Error> {
     let request_method = match message {
         SipMessage::Request(req) => Some(&req.method),
@@ -236,12 +242,18 @@ fn validate_message_headers(message: &SipMessage) -> Result<(), Error> {
     };
     for header in message.headers().iter() {
         match header {
+            // A replacement character would change the identifiers echoed to the peer.
+            Header::CallId(_) | Header::Via(_)
+                if header.value().contains(char::REPLACEMENT_CHARACTER) =>
+            {
+                return Err(Error::ParseError("invalid Call-ID or Via".into()));
+            }
             Header::Via(v) => validate_via_header(v.value())?,
             Header::From(f) => {
-                crate::sip::headers::typed::From::parse(f.value())?;
+                validate_tags(&crate::sip::headers::typed::From::parse(f.value())?.params)?;
             }
             Header::To(t) => {
-                crate::sip::headers::typed::To::parse(t.value())?;
+                validate_tags(&crate::sip::headers::typed::To::parse(t.value())?.params)?;
             }
             Header::Contact(c) => {
                 crate::sip::headers::typed::Contact::parse_header_list(c.value())?;
@@ -370,7 +382,7 @@ fn find_double_crlf(data: &[u8]) -> Option<usize> {
     memmem::find(data, b"\r\n\r\n")
 }
 
-fn split_crlf_lines(data: &[u8]) -> impl Iterator<Item = &str> {
+fn split_crlf_lines(data: &[u8]) -> impl Iterator<Item = Cow<'_, str>> {
     SplitCrLf { data, pos: 0 }
 }
 
@@ -380,7 +392,7 @@ struct SplitCrLf<'a> {
 }
 
 impl<'a> Iterator for SplitCrLf<'a> {
-    type Item = &'a str;
+    type Item = Cow<'a, str>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.pos >= self.data.len() {
@@ -403,13 +415,47 @@ impl<'a> Iterator for SplitCrLf<'a> {
 
         self.pos = next_pos;
         let slice = &self.data[start..end];
-        core::str::from_utf8(slice).ok()
+        Some(String::from_utf8_lossy(slice))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::sip::SipMessage;
+    #[test]
+    fn non_utf8_lines_keep_later_headers() {
+        use crate::sip::{HasHeaders, HeadersExt};
+        for (line, accepted) in [
+            (b"Subject: M\xfcller".as_slice(), true),
+            (b"From: \"M\xfcller\" <sip:a@a>;tag=a", true),
+            (b"SIP/2.0 180 f\xfcr", true),
+            (b"Call-ID: c\xfc", false),
+            (b"From: <sip:a@a>;tag=a\xfc", false),
+            (b"Via: SIP/2.0/TCP a;branch=z9hG4bK\xfc", false),
+            (b"Contact: <sip:a\xfc@a>", false),
+        ] {
+            let mut bytes = Vec::new();
+            if !line.starts_with(b"SIP/") {
+                bytes.extend_from_slice(b"INVITE sip:b@b SIP/2.0\r\n");
+            }
+            bytes.extend_from_slice(line);
+            bytes.extend_from_slice(b"\r\nVia: SIP/2.0/TCP a;branch=z9hG4bK1\r\nTo: <sip:b@b>\r\nContent-Length: 0\r\n\r\n");
+            let result = SipMessage::try_from(bytes);
+            if !accepted {
+                assert!(result.is_err(), "{line:?}");
+                continue;
+            }
+            let msg = result.unwrap();
+            assert!(msg.via_header().is_ok());
+            assert!(msg.to_header().is_ok());
+            assert_eq!(super::content_length(msg.headers()).unwrap(), Some(0));
+            match msg {
+                SipMessage::Response(r) => assert_eq!(r.wire_reason.as_deref(), Some("f�r")),
+                SipMessage::Request(r) => assert!(r.to_string().contains("M�ller")),
+            }
+        }
+    }
+
     #[test]
     fn parser_keeps_body_with_colons_intact() {
         let message: SipMessage = concat!(

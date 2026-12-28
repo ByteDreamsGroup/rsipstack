@@ -150,6 +150,17 @@ fn stream_waits_for_body_and_preserves_next_message() {
     assert!(bytes.is_empty());
 }
 #[test]
+fn stream_delivers_non_utf8_from() {
+    let mut bytes = BytesMut::from(
+        &b"INVITE sip:b@b SIP/2.0\r\nFrom: \"M\xfcller\" <sip:a@a>;tag=a\r\nContent-Length: 0\r\n\r\n"[..],
+    );
+    let Some(SipCodecType::Message(msg)) = SipCodec::new().decode(&mut bytes).unwrap() else {
+        panic!("missing request")
+    };
+    assert!(msg.from_header().unwrap().value().contains("M�ller"));
+}
+
+#[test]
 fn stream_rejects_length_overflow_without_panicking() {
     let mut bytes = BytesMut::from(
         packet(false, &format!("Content-Length: {}\r\n", usize::MAX), b"").as_slice(),
