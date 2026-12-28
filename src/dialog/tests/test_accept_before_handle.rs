@@ -708,7 +708,7 @@ async fn cancel_and_wait_for_487(shutdown: bool) -> crate::Result<()> {
     let token = CancellationToken::new();
     let _guard = token.clone().drop_guard();
     let option = EndpointOption {
-        t1: Duration::from_secs(60),
+        t1: Duration::from_secs(10),
         ..Default::default()
     };
     let (mut dialog, mut tx, _states, peer) = incoming_with_socket(&token, None, option).await?;
