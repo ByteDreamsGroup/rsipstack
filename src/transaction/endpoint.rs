@@ -66,6 +66,7 @@ pub struct EndpointOption {
     pub symmetric_udp: bool,
     /// Keep dialog requests and 2xx ACKs on the recorded reliable connection
     /// even if it closes. By default a dialog may fall back to address lookup.
+    /// Without a recorded reliable connection, routing is unchanged.
     pub strict_connection_affinity: bool,
     /// The Max-Forwards value of each request this endpoint originates
     /// (default 70, the value RFC 3261 section 8.1.1.6 recommends).
@@ -545,13 +546,11 @@ impl EndpointInner {
                     });
                     if let Some(cached) = cached {
                         if let Some(ack) = cached {
-                            if let Some(flow) = ack.connection {
+                            if let Some(flow) = &ack.connection {
                                 flow.ensure_open()?;
-                                return flow
-                                    .send(ack.request.into(), ack.destination.as_ref())
-                                    .await;
                             }
-                            connection
+                            ack.connection
+                                .unwrap_or(connection)
                                 .send(ack.request.into(), ack.destination.as_ref())
                                 .await?;
                         }

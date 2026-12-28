@@ -363,22 +363,7 @@ impl Transaction {
         })
     }
 
-    // Timer A can be the first successful lookup for a dialog-forming request.
-    fn set_resolved(&mut self, connection: SipConnection, destination: SipAddr) {
-        if self.endpoint_inner.option.strict_connection_affinity && connection.is_reliable() {
-            if let Some(dialog) = self
-                .initial_dialog
-                .lock()
-                .as_ref()
-                .and_then(alloc::sync::Weak::upgrade)
-            {
-                dialog.set_server_connection(Some(connection.clone()));
-            }
-        }
-        self.connection = Some(connection);
-        self.destination = Some(destination);
-    }
-
+    // send client request
     pub async fn send(&mut self) -> Result<()> {
         match self.transaction_type {
             TransactionType::ClientInvite | TransactionType::ClientNonInvite => {}
@@ -408,7 +393,8 @@ impl Transaction {
         // Apply successful lookup result before before_send
         // so inspectors see the resolved destination address
         if let Some(Ok((connection, resolved_addr))) = &lookup_result {
-            self.set_resolved(connection.clone(), resolved_addr.clone());
+            self.connection.replace(connection.clone());
+            self.destination.replace(resolved_addr.clone());
         }
         // Failed lookups stay non-fatal (DNS failure → Calling + retry;
         // see test_before_send).
@@ -876,15 +862,13 @@ impl Transaction {
             }
         };
 
-        let pinned = self
-            .affinity_connection()
-            .cloned()
-            .filter(|_| self.state == TransactionState::Accepted);
+        let mut pinned = None;
         // Capture locator + transport lookup result
         // so before_send is called regardless of lookup outcome
         if let Some(resp) = self.last_response.as_ref() {
             if resp.status_code.kind() == StatusCodeKind::Successful {
                 // RFC 7118 §5: reuse the response flow unless bound to the INVITE flow.
+                pinned = self.affinity_connection().cloned();
                 connection = pinned.clone().or(connection);
                 let reuse_existing = connection
                     .as_ref()
@@ -1632,7 +1616,8 @@ impl Transaction {
                                     .lookup(&target, Some(&self.key))
                                     .await
                                 {
-                                    self.set_resolved(connection, resolved_addr);
+                                    self.connection.replace(connection);
+                                    self.destination.replace(resolved_addr);
                                 }
                             }
                         }

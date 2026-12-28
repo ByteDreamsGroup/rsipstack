@@ -760,10 +760,7 @@ impl DialogInner {
     /// DNS or TargetLocator (which can lag or pick another peer). Reliable flows
     /// already reuse their exact connection via `resolve_affinity_connection()`.
     /// Symmetric UDP also uses this address without changing the Request-URI.
-    pub(super) fn record_invite_destination(self: &Arc<Self>, tx: &Transaction) {
-        if tx.connection.is_none() && self.endpoint_inner.option.strict_connection_affinity {
-            *tx.initial_dialog.lock() = Some(Arc::downgrade(self));
-        }
+    pub(super) fn record_invite_destination(&self, tx: &Transaction) {
         if let (Some(conn), Some(dest)) = (&tx.connection, &tx.destination) {
             if !conn.is_reliable() {
                 *self.invite_destination.lock() = Some(dest.clone());
@@ -1633,13 +1630,6 @@ impl DialogInner {
             };
         }
         tx.dialog_route_set = Some(self.route_set.lock().clone());
-        if method == Method::Subscribe
-            && self.role == TransactionRole::Client
-            && self.endpoint_inner.option.strict_connection_affinity
-            && self.server_connection.lock().is_none()
-        {
-            *tx.initial_dialog.lock() = Some(Arc::downgrade(self));
-        }
         let need_fallback_retry;
         let mut send_error = None;
         match tx.send().await {
