@@ -1086,8 +1086,8 @@ impl Transaction {
                 if let Err(e) = self.respond(response).await {
                     // The TU has given us its final response. A failed write
                     // must not leave us waiting for another one (RFC 3261
-                    // §17.2.1 and §17.2.2, RFC 6026 §7.1). A
-                    // transaction that cannot enter that state ends here.
+                    // §17.2.1 and §17.2.2, RFC 6026 §7.1). Without a
+                    // connection there is nothing to wait for.
                     if (200..=699).contains(&code)
                         && self.role() == TransactionRole::Server
                         && matches!(
@@ -1096,7 +1096,7 @@ impl Transaction {
                         )
                     {
                         warn!(key = %self.key, code, error = %e, "failed to send queued final response");
-                        if self.transition(target).is_err() {
+                        if self.connection.is_none() || self.transition(target).is_err() {
                             self.transition(TransactionState::Terminated).ok();
                         }
                     }
@@ -1346,6 +1346,17 @@ impl Transaction {
                 }
                 self.transition(TransactionState::Confirmed).ok();
                 return Some(req.into());
+            }
+            // This repeat was queued before the transaction ended (RFC 3261
+            // §17.2.2). Later ones never reach it.
+            TransactionState::Terminated if req.method != Method::Ack => {
+                let last = self.endpoint_inner.finished_transactions.get(&self.key);
+                if let (Some(response), Some(connection)) = (last.flatten(), &connection) {
+                    self.endpoint_inner
+                        .repeat_response(&req, response, connection)
+                        .await
+                        .ok();
+                }
             }
             _ => {}
         }

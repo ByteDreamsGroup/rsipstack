@@ -693,15 +693,17 @@ async fn unsendable_200_ends_the_dialog() -> crate::Result<()> {
 
 /// A final response whose send fails still ends its transaction: a refusal is
 /// sent again and waits for the ACK until Timer H (RFC 3261 §17.2.1), a
-/// non-INVITE ends at once (§17.2.2), and so does a refusal without a connection.
+/// non-INVITE ends at once and answers a repeat that was already queued
+/// (§17.2.2), and one without a connection ends at once.
 #[tokio::test]
 async fn failed_final_ends_the_transaction() -> crate::Result<()> {
+    use crate::transaction::transaction::TransactionEvent;
     let ok = crate::sip::StatusCode::OK;
     let decline = crate::sip::StatusCode::Decline;
-    for (method, code, connected) in [
-        (Method::Invite, decline.clone(), true),
-        (Method::Invite, decline, false),
-        (Method::Subscribe, ok, true),
+    for (method, code, connected, repeated) in [
+        (Method::Invite, decline.clone(), true, Some("603 1 INVITE")),
+        (Method::Invite, decline, false, None),
+        (Method::Subscribe, ok, true, Some("200 1 SUBSCRIBE")),
     ] {
         let row = format!("{method}, connected: {connected}");
         let token = CancellationToken::new();
@@ -733,6 +735,9 @@ async fn failed_final_ends_the_transaction() -> crate::Result<()> {
             } else {
                 let dialog = layer.get_or_create_server_subscription(&tx, sender, None, None)?;
                 dialog.accept(None, None)?;
+                let repeat = tx.original.clone().into();
+                let repeat = TransactionEvent::Received(repeat, tx.connection.clone());
+                tx.tu_sender.send(repeat)?;
                 assert!(tx.receive().await.is_none(), "{row}");
                 Ok(())
             }
@@ -741,9 +746,11 @@ async fn failed_final_ends_the_transaction() -> crate::Result<()> {
         .unwrap_or_else(|_| panic!("{row}: still waiting"))?;
         assert_eq!(failed.is_cancelled(), connected, "{row}");
         let wire = responses(&peer).await?;
-        let repeated = method == Method::Invite && connected;
-        assert_eq!(!wire.is_empty(), repeated, "{row}: {wire:?}");
-        assert!(wire.iter().all(|r| r == "603 1 INVITE"), "{row}: {wire:?}");
+        assert_eq!(!wire.is_empty(), repeated.is_some(), "{row}: {wire:?}");
+        assert!(
+            wire.iter().all(|r| Some(r.as_str()) == repeated),
+            "{row}: {wire:?}"
+        );
     }
     Ok(())
 }
