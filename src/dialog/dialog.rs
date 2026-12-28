@@ -40,7 +40,7 @@ pub enum TransactionCommand {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
         /// Notifies the caller once `tx.respond(...)` has handed the response
-        /// to the transport or failed, preventing follow-up in-dialog requests (e.g.
+        /// to the transport, preventing follow-up in-dialog requests (e.g.
         /// REFER `NOTIFY`) from racing ahead of `202 Accepted` on the wire.
         flushed: Option<crate::platform::BoundedSender<()>>,
     },
@@ -88,27 +88,24 @@ impl TransactionHandle {
     }
 
     /// Send a status reply and wait until the server transaction has handed
-    /// the response to the transport or given up on it. Use this before
-    /// sending a follow-up in-dialog request (e.g. `NOTIFY` after `REFER`
-    /// `202 Accepted`) so the follow-up cannot race ahead of the reply on the
-    /// wire.
-    pub async fn reply_and_wait(
-        &self,
-        status: StatusCode,
-    ) -> core::result::Result<(), mpsc::error::SendError<TransactionCommand>> {
+    /// the response to the transport. A dropped or failed reply returns an
+    /// error. Use this before sending a follow-up in-dialog request (e.g.
+    /// `NOTIFY` after `REFER` `202 Accepted`) so the follow-up cannot race
+    /// ahead of the reply on the wire.
+    pub async fn reply_and_wait(&self, status: StatusCode) -> Result<()> {
         self.respond_and_wait(status, None, None).await
     }
 
     /// Send a response with optional headers/body and wait until the server
-    /// transaction has handed it to the transport or given up on it. When this
-    /// returns, any target refresh accepted by the response is already in
-    /// effect for the next in-dialog request.
+    /// transaction has handed it to the transport. On success, any target
+    /// refresh accepted by the response is already in effect for the next
+    /// in-dialog request. A dropped or failed response returns an error.
     pub async fn respond_and_wait(
         &self,
         status: StatusCode,
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
-    ) -> core::result::Result<(), mpsc::error::SendError<TransactionCommand>> {
+    ) -> Result<()> {
         let (flushed_tx, mut flushed_rx) = mpsc::channel(1);
         self.sender
             .send(TransactionCommand::Respond {
@@ -118,8 +115,10 @@ impl TransactionHandle {
                 flushed: Some(flushed_tx),
             })
             .await?;
-        let _ = flushed_rx.recv().await;
-        Ok(())
+        flushed_rx
+            .recv()
+            .await
+            .ok_or_else(|| crate::Error::Error("the response was dropped".into()))
     }
 }
 
@@ -2714,7 +2713,7 @@ impl DialogInner {
                         let response = self.make_response(&tx.original, status, headers, body);
                         let accepts_refresh =
                             Self::accepts_target_refresh(&tx.original.method, &response);
-                        let send_res = tx.respond(response).await;
+                        tx.respond(response).await?;
 
                         // Commit only once the accepting response was sent.
                         // An error (including a later 488 after reliable 183)
@@ -2722,14 +2721,13 @@ impl DialogInner {
                         // Non-INVITE respond() can terminate the transaction
                         // and move last_response into the finished cache.
                         if let Some(target) = &target {
-                            if accepts_refresh && send_res.is_ok() {
+                            if accepts_refresh {
                                 self.accept_target_refresh(cseq, target);
                             }
                         }
                         if let Some(flushed_tx) = flushed {
                             let _ = flushed_tx.try_send(());
                         }
-                        send_res?;
 
                         if is_final {
                             return Ok(());

@@ -858,6 +858,26 @@ async fn timer_l_does_not_send_a_second_bye() {
     ));
 }
 
+#[tokio::test]
+async fn queued_ok_fails_when_487_answers_the_reinvite() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let mut invite = f.transaction(Method::Invite, 2);
+    let mut dialog = f.dialog.clone();
+    let mut handling = std::pin::pin!(dialog.handle(&mut invite));
+    assert!(handling.as_mut().now_or_never().is_none());
+    let handle = f.update_handle();
+    handle.reply(StatusCode::RequestTerminated).await.unwrap();
+    let mut ok = Box::pin(handle.reply_and_wait(StatusCode::OK));
+    assert!(ok.as_mut().now_or_never().is_none());
+    let _ = handling.as_mut().now_or_never();
+    let Ok(TransportEvent::Incoming(SipMessage::Response(response), _, _)) = f.wire.try_recv()
+    else {
+        panic!("expected re-INVITE response");
+    };
+    assert_eq!(response.status_code, StatusCode::RequestTerminated);
+    assert!(matches!(ok.now_or_never(), Some(Err(_))));
+}
+
 /// RFC 3261 §15.1.1: the session is over once our BYE is handed to its
 /// transaction, although the dialog is confirmed until the BYE is answered.
 #[tokio::test]
