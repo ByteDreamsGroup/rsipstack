@@ -87,7 +87,8 @@ impl InviteDialog {
     /// 2xx and the answer comes back in the ACK body (RFC 3261 §13.2.1,
     /// §14.2). The ACK is recorded once it has arrived, before the
     /// `Confirmed` state it causes is notified. Each such ACK replaces the
-    /// previous one; a new re-INVITE does not clear it, so until its ACK
+    /// previous one, but one that overtakes the ACK for the initial INVITE is
+    /// not recorded; a new re-INVITE does not clear it, so until its ACK
     /// arrives this still returns the previous one. `Confirmed` is also
     /// notified after the ACK of a re-INVITE that met a confirmed dialog:
     /// match the ACK's CSeq number against the INVITE it should acknowledge.

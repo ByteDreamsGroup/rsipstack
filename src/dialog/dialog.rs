@@ -1480,12 +1480,16 @@ impl DialogInner {
         reservation: Option<InviteReservation>,
     ) -> Result<Option<Response>> {
         let method = request.method().to_owned();
+        let answer_in_ack = options.as_ref().is_some_and(|o| o.answer_handler.is_some());
         // NOTIFY and SUBSCRIBE can belong to a subscription that outlives the
-        // session (RFC 5057 §5.5).
-        let abort_on_terminated = !matches!(
-            method,
-            Method::Bye | Method::Cancel | Method::Ack | Method::Notify | Method::Subscribe
-        );
+        // session (RFC 5057 §5.5). A re-INVITE without an offer keeps its
+        // answer handler until the final response: the ACK for a 2xx has to
+        // carry the answer (RFC 3261 §13.2.2.4).
+        let abort_on_terminated = !answer_in_ack
+            && !matches!(
+                method,
+                Method::Bye | Method::Cancel | Method::Ack | Method::Notify | Method::Subscribe
+            );
         if abort_on_terminated && self.active_client_txs.lock().is_none() {
             return Ok(None);
         }
@@ -1507,7 +1511,7 @@ impl DialogInner {
         } else {
             None
         };
-        tx.defer_success_ack = options.as_ref().is_some_and(|o| o.answer_handler.is_some());
+        tx.defer_success_ack = answer_in_ack;
         tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
         tx.set_invite_reservation(reservation);
 
@@ -1756,8 +1760,7 @@ impl DialogInner {
                                     None => break,
                                 }
                             }
-                            tx.defer_success_ack =
-                                options.as_ref().is_some_and(|o| o.answer_handler.is_some());
+                            tx.defer_success_ack = answer_in_ack;
                             tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
                             self.reserve_invite(&tx)?;
                             tx.send().await?;
@@ -1852,7 +1855,6 @@ impl DialogInner {
             )
         {
             tx.stop_retransmissions();
-            tx.defer_success_ack = false;
             tx.force_success_ack = true;
             crate::platform::spawn_detached(async move { while tx.receive().await.is_some() {} });
         }
