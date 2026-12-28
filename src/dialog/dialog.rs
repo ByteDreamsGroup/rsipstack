@@ -1595,9 +1595,25 @@ impl DialogInner {
             };
         }
         tx.dialog_route_set = Some(self.route_set.lock().clone());
+        // A blocked connect or write cannot receive Terminate. Try the send
+        // first, and keep shutdown separate from errors eligible for dial-back.
+        let send = async |tx: &mut Transaction| {
+            use crate::platform::{select2, Either};
+
+            if !abort_on_terminated {
+                return Ok(tx.send().await);
+            }
+            let shutdown = self.endpoint_inner.cancel_token.cancelled();
+            match select2(core::pin::pin!(tx.send()), core::pin::pin!(shutdown)).await {
+                Either::A(result) => Ok(result),
+                Either::B(()) => Err(crate::Error::Error(
+                    "endpoint shut down during request".into(),
+                )),
+            }
+        };
         let need_fallback_retry;
         let mut send_error = None;
-        match tx.send().await {
+        match send(&mut tx).await? {
             Ok(_) => {
                 debug!(
                     id = self.id.lock().to_string(),
@@ -1689,7 +1705,7 @@ impl DialogInner {
                         via.update_first_value(|_| Ok(new_via.into())).ok();
                     }
                 }
-                if let Err(e) = tx.send().await {
+                if let Err(e) = send(&mut tx).await? {
                     warn!(
                         id = self.id.lock().to_string(),
                         destination = %fallback_addr,
@@ -1838,7 +1854,7 @@ impl DialogInner {
                             tx.defer_success_ack = answer_in_ack;
                             tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
                             self.reserve_invite(&tx)?;
-                            tx.send().await?;
+                            send(&mut tx).await??;
                             cancel_watch = options.as_ref().map(|o| {
                                 super::reinvite::RequestCancellation::new(
                                     &tx,

@@ -902,12 +902,21 @@ async fn bye_writes_after_shutdown_when_the_send_queue_is_free() {
 
 #[tokio::test]
 async fn shutdown_ends_a_bye_waiting_in_the_send_queue() {
-    let mut f = Fixture::new(TransactionRole::Client).await;
-    let dialog = f.dialog.clone();
+    let f = Fixture::new(TransactionRole::Client).await;
+    let (outgoing, wire) = tokio::sync::mpsc::channel(1);
+    let _permit = outgoing.reserve().await.unwrap();
+    let conn = ChannelConnection::create_connection_bounded(
+        unbounded_channel().1,
+        outgoing.clone(),
+        f.conn.get_addr().clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    let dialog = f.dialog;
+    dialog.inner.set_server_connection(Some(conn.into()));
     let mut update = std::pin::pin!(dialog.update(None, None));
     assert!(update.as_mut().now_or_never().is_none());
-    f.next_request(Method::Update);
-    let _queue = dialog.inner.outgoing.lock().await;
     let mut bye = std::pin::pin!(dialog.bye());
     assert!(bye.as_mut().now_or_never().is_none());
     dialog.inner.endpoint_inner.cancel_token.cancel();
@@ -917,8 +926,11 @@ async fn shutdown_ends_a_bye_waiting_in_the_send_queue() {
         dialog.state(),
         DialogState::Terminated(_, TerminatedReason::UacBye)
     ));
-    assert!(matches!(update.now_or_never(), Some(Ok(None))));
-    assert!(f.wire.try_recv().is_err());
+    assert!(matches!(
+        update.now_or_never(),
+        Some(Err(crate::Error::Error(message))) if message == "endpoint shut down during request"
+    ));
+    assert!(wire.is_empty());
 }
 
 #[tokio::test]
