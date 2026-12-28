@@ -21,15 +21,15 @@ brew install cmake pkg-config openssl@3 python
 From the repository root:
 
 ```sh
-bash scripts/interop/run.sh regression                # supported baseline (173 tests)
-bash scripts/interop/run.sh all                       # all 183; includes 10 known-gap probes
+bash scripts/interop/run.sh regression                # supported baseline (175 tests)
+bash scripts/interop/run.sh all                       # all 183; includes 8 known-gap probes
 bash scripts/interop/run.sh pjsip                     # 72 PJSUA regression tests
 bash scripts/interop/run.sh pjsip mid_dialog          # 36 mid-dialog PJSUA cases
 bash scripts/interop/run.sh sipp                      # 89 SIPp tests, including known gaps
 bash scripts/interop/run.sh proxy                     # 11 standalone proxy cases
 bash scripts/interop/run.sh b2bua                     # 11 linked two-dialog B2BUA cases
 bash scripts/interop/run.sh sipp prack                # all 19 PRACK cases, including known gaps
-bash scripts/interop/run.sh regression prack          # 11 passing PRACK regression cases
+bash scripts/interop/run.sh regression prack          # 13 PRACK regression cases
 bash scripts/interop/run.sh faults                    # 26 UDP loss/delay/race cases
 bash scripts/interop/run.sh known-gaps                # reproduce documented failures
 bash scripts/interop/run.sh pjsip udp_uac_peer_bye     # one test

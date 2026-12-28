@@ -24,6 +24,18 @@
   challenge's tag instead of the provisional tag.
 - A malformed tag or missing Contact on the first 2xx makes `do_invite`
   return an error and report `Terminated(UacOther(400))` unless cancelled.
+- An early UPDATE now uses the Contact from the first tagged 180 even
+  without 100rel. Over UDP without `symmetric_udp`, this can be a phone's
+  private address behind NAT, as for BYE after a 200.
+- Each ringing phone keeps its target, routes, RSeq and Session-ID when
+  another phone rings. An untagged 1xx counts for the current phone,
+  including its Session-ID and the Contact of a reliable response.
+- Requests and responses to our requests with the remembered provisional
+  tag can change the target, sequence and Session-ID.
+- A reliable 1xx that skips an RSeq gets no PRACK and is not reported to
+  the application until the missing response arrives (RFC 3262 §4).
+- Dropping the INVITE future while it waits to send PRACK for the first
+  1xx now sends CANCEL without waiting for another response.
 - An ACK on the INVITE branch must identify the dialog of the 2xx.
 - A late UPDATE response, or a delayed application reply to an incoming
   UPDATE, no longer changes the target of a different answering branch.
@@ -35,8 +47,8 @@
   hop. On reliable transports it reuses the INVITE flow. A first 2xx after
   an early BYE gets an ACK and a BYE.
 - PRACK, fork BYE and their retries share one increasing CSeq counter.
-  This can leave a gap on the kept call. RFC 3261 §12.2.1.1 asks senders
-  for contiguous numbers. Under §12.2.2 a gap is not an error condition.
+  This can leave a gap on the kept call. RFC 3261 §12.2.1.1 requires
+  contiguous numbers. Under §12.2.2 a gap is not an error condition.
 - Timer M still ends an offerless re-INVITE when the fallback ACK fails.
 - Stored ACKs used to answer retransmitted 2xx responses after Timer M.
   They now expire at Timer M even if the transaction owner drops it early

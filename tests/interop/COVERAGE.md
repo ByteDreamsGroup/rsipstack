@@ -37,15 +37,17 @@ the peer; see [RFC 7989 sections 6 and 8](https://www.rfc-editor.org/rfc/rfc7989
 Both UDP and TCP cases pass on upstream `004f607` and are now part of regression.
 Their assertions are unchanged; only the `known_gap_` classification was removed.
 
+## Resolved: out-of-order reliable provisional responses
+
+Run `bash scripts/interop/run.sh regression prack_rseq_gap` for UDP and TCP.
+After the PRACK for RSeq 1, the peer sends RSeq 3 before RSeq 2. The next
+PRACK must acknowledge RSeq 2 (RFC 3262 section 4).
+
 ## Known gaps: incomplete PRACK reliability and validation
 
-Use `bash scripts/interop/run.sh known-gaps prack`. Eight probes fail at
-upstream `004f607`, reproducing the following on both UDP and TCP:
+Use `bash scripts/interop/run.sh known-gaps prack`. Six probes remain,
+covering the following on both UDP and TCP:
 
-- `prack_rseq_gap`: after acknowledging RSeq 1, the peer sends RSeq 3 before
-  RSeq 2. rsipstack sends `RAck: 3 1 INVITE`; RFC 3262 section 4 requires
-  leaving the out-of-order response unacknowledged until the sequence is
-  contiguous. SIPp expects the next PRACK to acknowledge RSeq 2.
 - `prack_uas_wrong_rseq` and `prack_uas_wrong_cseq`: rsipstack sends a reliable
   183 with `RSeq: 1`, but answers PRACK with `RAck: 999 1 INVITE` or
   `RAck: 1 999 INVITE` with 200. A PRACK that does not match the outstanding
@@ -93,7 +95,7 @@ accepting other response codes.
 ## Executed matrix
 
 There are 183 external-peer test executions:
-173 regression cases and 10 known-gap probes. The lost-PRACK-response,
+175 regression cases and 8 known-gap probes. The lost-PRACK-response,
 application lost-BYE-response and all fault-injection cases are UDP-only;
 the other families run on both transports.
 
@@ -104,7 +106,7 @@ the other families run on both transports.
 | PJSIP in-dialog methods | INFO in both directions, MESSAGE delivery, OPTIONS rejection without losing the call | 16 |
 | SIPp final responses | 403, 404, 408, 480, 488, 500, 503, 603; ACK and cleanup | 16 |
 | SIPp authentication | 401, 407, stale nonce; no credentials for 401/407 | 10 |
-| Reliable provisional responses | UAC PRACK RAck, duplicate 183, successive RSeq; UDP retry; UAS valid/missing RAck | 11 |
+| Reliable provisional responses | UAC PRACK RAck, duplicate 183, successive RSeq and gaps; UDP retry; UAS valid/missing RAck | 13 |
 | Call progress | 100, 180, SDP in 183, final 200 | 2 |
 | In-dialog methods | OPTIONS, INFO with DTMF body, MESSAGE with text | 2 |
 | Session modification | hold/resume re-INVITEs, 488 rejection, UPDATE | 6 |
@@ -119,7 +121,7 @@ the other families run on both transports.
 | UDP races with SIPp | delayed ACK delivery, valid/wrong-tag BYE during blocked ACK, local BYE waiting for ACK, CANCEL crossing held 200, crossed BYEs | 6 |
 | Standalone proxy | two PJSUA peers; caller/callee BYE, 486, CANCEL; SIPp late 200 and lost BYE response; preserved dialog identity and Via/Record-Route forwarding | 11 |
 | Standalone B2BUA | two independent dialogs; caller/callee BYE, 486, CANCEL; SIPp late 200 and lost BYE response; independent identifiers and both-leg cleanup | 11 |
-| Known-gap probes | SHA-256; PRACK | 10 |
+| Known-gap probes | SHA-256; PRACK | 8 |
 
 The lost-487 case is a regression test. An earlier fixture dropped the server
 INVITE transaction when `dialog.handle()` returned after CANCEL, cancelling

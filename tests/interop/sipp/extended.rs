@@ -439,7 +439,7 @@ cases! {
     (udp_prack_basic, tcp_prack_basic, Case::Prack("prack_basic")),
     (udp_prack_duplicate, tcp_prack_duplicate, Case::Prack("prack_duplicate")),
     (udp_prack_sequential, tcp_prack_sequential, Case::Prack("prack_sequential")),
-    (udp_known_gap_prack_rseq_gap, tcp_known_gap_prack_rseq_gap, Case::Prack("prack_gap")),
+    (udp_prack_rseq_gap, tcp_prack_rseq_gap, Case::Prack("prack_gap")),
     (udp_record_route, tcp_record_route, Case::RecordRoute),
     (udp_target_refresh, tcp_target_refresh, Case::TargetRefresh),
     (udp_session_id, tcp_session_id, Case::SessionId),
