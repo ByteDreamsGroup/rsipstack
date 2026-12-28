@@ -33,6 +33,7 @@
 - Requests and responses to our requests with the remembered provisional
   tag can change the target, sequence and Session-ID.
 - RSeq and both numbers in RAck now accept only ASCII digits (RFC 3262 §10).
+  Repeated RSeq or RAck fields are rejected (RFC 3261 §7.3.1).
 - A reliable 1xx that skips an RSeq gets no PRACK and is not reported to
   the application until the missing response arrives (RFC 3262 §4).
 - Dropping the INVITE future while it waits to send PRACK for the first

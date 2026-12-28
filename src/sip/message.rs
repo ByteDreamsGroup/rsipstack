@@ -6,6 +6,18 @@ use crate::sip::{
     Error, Method, StatusCode, Uri, Version,
 };
 
+// RFC 3261 §7.3.1: only list fields may repeat.
+fn single_field<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
+    let mut fields = headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case(name));
+    let field = fields.next()?;
+    fields
+        .next()
+        .is_none()
+        .then(|| field.value().trim_matches([' ', '\t']))
+}
+
 // RFC 3262 §10: RSeq and both numbers in RAck are 1*DIGIT.
 fn reliable_number(value: &str) -> Option<u32> {
     if !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -371,27 +383,19 @@ pub trait HeadersExt: HasHeaders {
         all_headers!(self.headers().iter(), Header::Path)
     }
     fn rseq_value(&self) -> Option<u32> {
-        self.headers().iter().find_map(|h| {
-            if let Header::RSeq(r) = h {
-                reliable_number(r.value().trim())
-            } else {
-                None
-            }
-        })
+        reliable_number(single_field(self.headers(), "RSeq")?)
     }
     fn rack_value(&self) -> Option<(u32, u32, Method)> {
-        self.headers().iter().find_map(|h| {
-            if let Header::RAck(r) = h {
-                let v = r.value();
-                let mut parts = v.split_whitespace();
-                let rseq = reliable_number(parts.next()?)?;
-                let cseq = reliable_number(parts.next()?)?;
-                let method = parts.next()?.parse::<Method>().ok()?;
-                Some((rseq, cseq, method))
-            } else {
-                None
-            }
-        })
+        let value = single_field(self.headers(), "RAck")?;
+        let mut parts = value.split([' ', '\t']).filter(|part| !part.is_empty());
+        let rseq = reliable_number(parts.next()?)?;
+        let cseq = reliable_number(parts.next()?)?;
+        let method = parts.next()?;
+        // Method::from_str trims whitespace beyond SIP's SP and HTAB.
+        if parts.next().is_some() || method.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some((rseq, cseq, method.parse().ok()?))
     }
     fn header_value(&self, name: &str) -> Option<String> {
         self.headers().iter().find_map(|h| {
@@ -1245,14 +1249,30 @@ mod tests {
 
         assert_eq!(provisional.rseq_value(), Some(776656));
 
-        provisional
-            .headers_mut()
-            .unique_push(Header::RSeq("+1".into()));
-        let invalid = ["+1 1 INVITE", "1 +1 INVITE"].map(|value| {
-            prack.headers_mut().unique_push(Header::RAck(value.into()));
-            prack.rack_value()
-        });
-        assert_eq!((provisional.rseq_value(), invalid), (None, [None, None]));
+        for (name, values, expected) in [
+            ("RSeq", &["+1"][..], None),
+            ("RSeq", &["+0", "2"], None),
+            ("RSeq", &["2\x0b"], None),
+            ("RAck", &["+1 1 INVITE"], None),
+            ("RAck", &["1 +1 INVITE"], None),
+            ("RAck", &["1 1 INVITE", "2 1 INVITE"], None),
+            ("RAck", &["1\x0b1 INVITE"], None),
+            ("RAck", &["1 1 INVITE extra"], None),
+            ("RAck", &["1  \t1 INVITE"], Some((1, 1, Method::Invite))),
+        ] {
+            let msg = if name == "RSeq" {
+                &mut provisional
+            } else {
+                &mut prack
+            };
+            msg.headers_mut().retain(|h| h.name() != name);
+            for value in values {
+                msg.headers_mut()
+                    .push(crate::sip::headers::make_header(name, (*value).into()));
+            }
+            assert_eq!(msg.rseq_value(), None, "{values:?}");
+            assert_eq!(msg.rack_value(), expected, "{values:?}");
+        }
     }
 
     #[test]
