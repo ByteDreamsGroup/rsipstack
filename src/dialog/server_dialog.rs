@@ -279,6 +279,8 @@ impl ServerInviteDialog {
     ///
     /// If our BYE is in progress, this returns `Ok(())` without sending
     /// another BYE. The dialog becomes `Terminated` when that BYE ends.
+    /// Dropping this future while waiting for an ACK to go out cancels the
+    /// hang-up and allows another attempt. Once queued, the BYE continues.
     pub async fn bye(&self) -> Result<()> {
         self.bye_with_headers(None).await
     }
@@ -300,8 +302,12 @@ impl ServerInviteDialog {
     /// * `Err(Error)` - Failed to build/send BYE request, or dialog is in a state where BYE does not apply.
     ///
     /// The dialog becomes `Terminated` when the BYE transaction ends, even
-    /// on error (RFC 3261 §15.1.1). Dropping the awaiter leaves it running.
-    /// A second call returns `Ok(())` without sending its headers.
+    /// on error (RFC 3261 §15.1.1). A second call returns `Ok(())` without
+    /// sending its headers.
+    ///
+    /// Once queued, the BYE continues if the caller stops waiting. Dropping
+    /// the future while it still waits for an ACK to go out cancels this
+    /// hang-up. A later call can still send the BYE.
     pub async fn bye_with_headers(&self, headers: Option<Vec<crate::sip::Header>>) -> Result<()> {
         if !self.inner.is_confirmed() && !self.inner.waiting_ack() {
             if !self.inner.is_terminated() {
@@ -455,6 +461,7 @@ impl ServerInviteDialog {
     }
 
     /// Send a generic in-dialog request
+    /// A BYE ends the dialog and continues once queued even if the caller stops waiting.
     pub async fn request(
         &self,
         method: crate::sip::Method,
