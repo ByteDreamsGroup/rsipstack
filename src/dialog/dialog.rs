@@ -758,9 +758,8 @@ impl DialogInner {
     /// Remember the concrete peer address an unreliable (UDP) initial INVITE
     /// actually went out to, so CANCEL follows RFC 3261 §9.1 without re-running
     /// DNS or TargetLocator (which can lag or pick another peer). Reliable flows
-    /// already reuse their exact connection via `resolve_affinity_connection()`,
-    /// and dialog target routing (`remote_uri`) stays untouched for in-dialog
-    /// requests.
+    /// already reuse their exact connection via `resolve_affinity_connection()`.
+    /// Symmetric UDP also uses this address without changing the Request-URI.
     pub(super) fn record_invite_destination(&self, tx: &Transaction) {
         if let (Some(conn), Some(dest)) = (&tx.connection, &tx.destination) {
             if !conn.is_reliable() {
@@ -768,6 +767,22 @@ impl DialogInner {
             }
         }
     }
+
+    fn symmetric_destination(&self) -> Option<SipAddr> {
+        let endpoint = &self.endpoint_inner;
+        if !endpoint.option.symmetric_udp
+            || endpoint.transport_layer.outbound.is_some()
+            || !self.route_set.lock().is_empty()
+        {
+            return None;
+        }
+        let source = self.dialback_target.lock().clone();
+        source
+            .or_else(|| self.invite_destination.lock().clone())
+            .filter(|addr| addr.r#type.unwrap_or_default() == crate::sip::Transport::Udp)
+            .map(|addr| SipAddr::new(crate::sip::Transport::Udp, addr.addr))
+    }
+
     pub fn can_cancel(&self) -> bool {
         self.state.lock().can_cancel()
     }
@@ -913,6 +928,9 @@ impl DialogInner {
             affinity_connection,
         );
 
+        if tx.connection.is_none() {
+            tx.destination = self.symmetric_destination();
+        }
         tx.dialog_route_set = Some(self.route_set.lock().clone());
 
         match tx.send().await {
@@ -1258,17 +1276,23 @@ impl DialogInner {
     }
 
     /// The listener address whose transport matches the one an in-dialog
-    /// request will be sent over: the reliable flow reused by affinity, else
-    /// the outbound proxy, else the transport of the first route, else of the
-    /// remote target. The Via must name the transport the request is sent on
-    /// (RFC 3261 §18.1.1); `make_invite_request` does the same for the
-    /// initial INVITE. `None` keeps the endpoint's default (first) listener,
-    /// also when a target locator decides the transport at send time.
+    /// request will be sent over (RFC 3261 §18.1.1). A reused flow or a
+    /// symmetric UDP destination takes precedence over the target locator.
+    /// Otherwise use the proxy, first route or remote target transport.
+    /// `None` keeps the default listener, also when the locator decides.
     fn via_addr_for_send_transport(&self) -> Option<crate::transport::SipAddr> {
         use crate::sip::uri::ParamsExt;
 
         let transport = match self.resolve_affinity_connection() {
             Some(connection) => connection.get_addr().r#type,
+            None if self.symmetric_destination().is_some() => {
+                return self
+                    .endpoint_inner
+                    .transport_layer
+                    .get_listen_addrs()
+                    .into_iter()
+                    .find(|addr| addr.r#type == Some(crate::sip::Transport::Udp));
+            }
             None if self.endpoint_inner.locator.is_some() => None,
             None => match self.endpoint_inner.transport_layer.outbound.as_ref() {
                 Some(outbound) => outbound.r#type,
@@ -1563,8 +1587,12 @@ impl DialogInner {
         tx.set_invite_reservation(reservation);
 
         // A live flow supplies its actual peer address to before_send.
-        if method == Method::Cancel && tx.connection.is_none() {
-            tx.destination = self.invite_destination.lock().clone();
+        if tx.connection.is_none() {
+            tx.destination = if method == Method::Cancel {
+                self.invite_destination.lock().clone()
+            } else {
+                self.symmetric_destination()
+            };
         }
         tx.dialog_route_set = Some(self.route_set.lock().clone());
         let need_fallback_retry;

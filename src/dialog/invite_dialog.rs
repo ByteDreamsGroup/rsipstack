@@ -63,6 +63,16 @@ impl InviteDialog {
         self.inner.role
     }
 
+    /// Use this connection for subsequent dialog requests. A UDP peer address
+    /// applies only with `symmetric_udp` and without a route set or outbound proxy.
+    /// Ignored on unconfirmed client dialogs so CANCEL follows the INVITE.
+    pub fn set_connection(&self, connection: crate::transport::SipConnection) {
+        if self.role() == TransactionRole::Client && !self.inner.is_confirmed() {
+            return;
+        }
+        self.inner.set_server_connection(Some(connection));
+    }
+
     pub fn id(&self) -> DialogId {
         self.inner.id.lock().clone()
     }
@@ -1296,6 +1306,20 @@ impl InviteDialog {
                                 continue;
                             }
                             tx.reply(StatusCode::RequestTerminated).await?;
+                            if tx
+                                .connection
+                                .as_ref()
+                                .is_some_and(|conn| !conn.is_reliable())
+                            {
+                                // In Completed only ACK reaches the dialog. Timers stop
+                                // with the endpoint, so stop waiting then as well.
+                                let shutdown = tx.endpoint_inner.cancel_token.clone();
+                                crate::platform::select2(
+                                    core::pin::pin!(shutdown.cancelled()),
+                                    core::pin::pin!(tx.receive()),
+                                )
+                                .await;
+                            }
                             break;
                         }
                         _ => {}
