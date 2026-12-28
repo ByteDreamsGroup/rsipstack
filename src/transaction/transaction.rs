@@ -1316,7 +1316,15 @@ impl Transaction {
                 }
             }
             TransactionState::Completed if req.method == Method::Invite => {
-                self.send_last_response().await;
+                if let (Some(response), Some(connection)) = (&self.last_response, &self.connection)
+                {
+                    if let Err(e) = connection
+                        .send(response.clone().into(), self.destination.as_ref())
+                        .await
+                    {
+                        warn!(key = %self.key, error = %e, "resending response failed");
+                    }
+                }
             }
             TransactionState::Completed | TransactionState::Confirmed
                 if req.method == Method::Ack =>
@@ -1511,7 +1519,14 @@ impl Transaction {
         self.last_response_connection.clone()
     }
 
-    async fn send_last_response(&mut self) {
+    /// Retransmit `last_response` and re-arm Timer G with a doubled interval
+    /// capped at T2 (RFC 3261 §13.3.1.4 / §17.2.1). Used by both the
+    /// Completed (non-2xx) and Accepted (2xx) Timer G arms.
+    async fn retransmit_last_response(
+        &mut self,
+        key: &TransactionKey,
+        duration: &Duration,
+    ) -> Result<()> {
         if let Some(last_response) = &self.last_response {
             if let Some(connection) = &self.connection {
                 let last_response =
@@ -1528,22 +1543,11 @@ impl Transaction {
                     // The first send of the 2xx may have failed.
                     Ok(()) => self.record_initial_acceptance(),
                     Err(e) => {
-                        warn!(key = %self.key, error = %e, "resending response failed");
+                        warn!(key = %self.key, error = %e, "timer G resend failed");
                     }
                 }
             }
         }
-    }
-
-    /// Retransmit `last_response` and re-arm Timer G with a doubled interval
-    /// capped at T2 (RFC 3261 §13.3.1.4 / §17.2.1). Used by both the
-    /// Completed (non-2xx) and Accepted (2xx) Timer G arms.
-    async fn retransmit_last_response(
-        &mut self,
-        key: &TransactionKey,
-        duration: &Duration,
-    ) -> Result<()> {
-        self.send_last_response().await;
         let duration = (*duration * 2).min(self.endpoint_inner.option.t2);
         let timer_g = self
             .endpoint_inner
