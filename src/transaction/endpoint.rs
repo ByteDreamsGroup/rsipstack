@@ -591,33 +591,7 @@ impl EndpointInner {
                                 last_req.to_header_mut().and_then(|h| h.mut_tag(tag)).ok();
                             }
 
-                            if resp.status_code.kind() == crate::sip::StatusCodeKind::RequestFailure
-                                || (self.option.symmetric_udp
-                                    && !connection.is_reliable()
-                                    && matches!(resp.status_code.code(), 300..=399 | 500..=699))
-                            {
-                                return connection.send(last_message, Some(from)).await;
-                            }
-
-                            if connection.is_reliable() {
-                                return connection.send(last_message, None).await;
-                            }
-                            let dest_uri = last_req.destination();
-                            let dest = match SipAddr::try_from(&dest_uri).ok() {
-                                Some(addr)
-                                    if matches!(addr.addr.host, crate::sip::Host::Domain(_)) =>
-                                {
-                                    self.transport_layer
-                                        .inner
-                                        .domain_resolver
-                                        .resolve(&addr)
-                                        .await
-                                        .ok()
-                                }
-                                addr => addr,
-                            };
-
-                            connection.send(last_message, dest.as_ref()).await?;
+                            return connection.send(last_message, Some(from)).await;
                         }
                     }
                     return Ok(());
