@@ -437,8 +437,29 @@ impl Registration {
         }
         .with_tag(make_tag());
 
-        // Build Via from the connection that will carry the REGISTER. When
-        // using a proxy, look up the proxy as the registrar may not resolve.
+        // Resolve (and, for TCP/TLS/WS/WSS, lazily dial+cache) the connection
+        // this REGISTER will actually go out on *before* building the Via
+        // header, and build Via from that connection's real local address
+        // instead of always falling back to the endpoint's first-bound
+        // transport (get_via(None, None) below). Without this, a request
+        // targeting `;transport=tcp` still gets a Via that claims the
+        // endpoint's default UDP transport — physically sent over TCP, but
+        // self-describing as UDP inside the SIP headers. A spec-compliant
+        // server can, and in the wild does (FreeSWITCH's sofia-sip), treat
+        // that mismatch as reason enough to silently drop the request: no
+        // response, no error, nothing distinguishable in the server's own
+        // logs from the request never having arrived — the exact symptom
+        // this fixes.
+        //
+        // `lookup` already correctly falls through to the existing bound
+        // UDP listener for a target with no explicit `;transport=` param
+        // (see `TransportLayerInner::lookup`'s `first_udp` fallback), so
+        // this is safe to do unconditionally rather than only for TCP/TLS.
+        //
+        // With an outbound proxy the packets go to the proxy, so look that up
+        // instead: the registrar domain may not even resolve from here.
+        //
+        // A given connection needs no lookup.
         let proxy_target = self.outbound_proxy_target(&server);
         let via_addr = if let Some(connection) = &self.connection {
             Some(connection.get_addr().clone())
