@@ -821,9 +821,7 @@ pub trait ParamsExt {
     fn has_lr(&self) -> bool {
         self.params().iter().any(|p| {
             matches!(p, Param::Lr)
-                || matches!(p, Param::Other(name, Some(value))
-                    if name.value().eq_ignore_ascii_case("lr")
-                        && value.value().eq_ignore_ascii_case("on"))
+                || matches!(p, Param::Other(name, _) if name.value().eq_ignore_ascii_case("lr"))
         })
     }
     fn expires(&self) -> Option<&str> {
@@ -1076,10 +1074,16 @@ mod tests {
     }
 
     #[test]
-    fn uri_lr_on_is_treated_as_loose_route() {
-        let uri = parse_uri("sip:proxy.restsend.com;lr=on").unwrap();
-        assert!(uri.has_lr());
-        assert_eq!(uri.to_string(), "sip:proxy.restsend.com;lr=on");
+    fn uri_lr_with_any_value_is_treated_as_loose_route() {
+        for param in ["lr=on", "lr=true", "lr=yes", "lr=1", "LR=Other"] {
+            let text = format!("sip:proxy.example.com;{param}");
+            let uri = parse_uri(&text).unwrap();
+            assert!(uri.has_lr());
+            assert_eq!(uri.to_string(), text);
+        }
+        assert!(!parse_uri("sip:proxy.example.com;lrx=true")
+            .unwrap()
+            .has_lr());
     }
 
     #[test]
