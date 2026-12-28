@@ -694,7 +694,7 @@ async fn unsendable_200_ends_the_dialog() -> crate::Result<()> {
 /// A final response whose send fails still ends its transaction: a refusal is
 /// sent again and waits for the ACK until Timer H (RFC 3261 §17.2.1), a
 /// non-INVITE ends at once and answers a repeat that was already queued
-/// (§17.2.2), and one without a connection ends at once.
+/// (§17.2.2), and a refusal without a connection ends at once.
 #[tokio::test]
 async fn failed_final_ends_the_transaction() -> crate::Result<()> {
     use crate::transaction::transaction::TransactionEvent;
