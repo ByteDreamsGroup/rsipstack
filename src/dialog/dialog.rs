@@ -2069,12 +2069,17 @@ impl DialogInner {
             }
             Err(e) => Err(e),
         };
-        if let Some(reason) = reason {
-            let id = self.id.lock().clone();
-            self.transition(DialogState::Terminated(id, reason));
-        } else if self.is_session_over() {
+        if self.is_terminated() {
             // Timer L already published Terminated before queuing its BYE.
             self.abort_active_client_txs();
+        } else if reason.is_some() || self.bye_sent.load(Ordering::SeqCst) {
+            // A BYE sent through request() ends the dialog too.
+            let reason = reason.unwrap_or(match self.role {
+                TransactionRole::Client => TerminatedReason::UacBye,
+                TransactionRole::Server => TerminatedReason::UasBye,
+            });
+            let id = self.id.lock().clone();
+            self.transition(DialogState::Terminated(id, reason));
         }
         result
     }

@@ -847,6 +847,34 @@ async fn dropping_bye_before_or_after_the_write_still_ends_the_dialog() {
 }
 
 #[tokio::test]
+async fn bye_through_request_returns_481_and_ends_the_dialog() {
+    for role in [TransactionRole::Client, TransactionRole::Server] {
+        let mut f = Fixture::new(role).await;
+        let dialog = f.dialog.clone();
+        let mut sending = std::pin::pin!(dialog.request(Method::Bye, None, None));
+        assert!(sending.as_mut().now_or_never().is_none());
+        let bye = f.next_request(Method::Bye);
+        assert!(dialog.inner.is_confirmed());
+        f.respond(&bye, StatusCode::CallTransactionDoesNotExist, vec![]);
+        let response = sending.await.unwrap().unwrap();
+        assert_eq!(
+            response.status_code,
+            StatusCode::CallTransactionDoesNotExist
+        );
+        assert!(matches!(
+            (role, dialog.state()),
+            (
+                TransactionRole::Client,
+                DialogState::Terminated(_, TerminatedReason::UacBye)
+            ) | (
+                TransactionRole::Server,
+                DialogState::Terminated(_, TerminatedReason::UasBye)
+            )
+        ));
+    }
+}
+
+#[tokio::test]
 async fn simultaneous_byes_send_one_request() {
     let mut f = Fixture::new(TransactionRole::Client).await;
     let dialog = f.dialog.clone();
