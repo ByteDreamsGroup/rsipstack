@@ -89,8 +89,8 @@ impl InviteDialog {
     /// `Confirmed` state it causes is notified. Each such ACK replaces the
     /// previous one; a new re-INVITE does not clear it, so until its ACK
     /// arrives this still returns the previous one. `Confirmed` is also
-    /// notified after each re-INVITE ACK: match the ACK's CSeq number against
-    /// the INVITE it should acknowledge.
+    /// notified after the ACK of a re-INVITE that met a confirmed dialog:
+    /// match the ACK's CSeq number against the INVITE it should acknowledge.
     pub fn last_remote_ack(&self) -> Option<Request> {
         self.inner.remote_ack.lock().clone()
     }
