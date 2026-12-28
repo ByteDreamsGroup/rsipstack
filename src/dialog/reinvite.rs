@@ -96,9 +96,9 @@ pub struct ReinviteOptions {
     /// Send CANCEL after the first provisional response and still wait for
     /// the final INVITE response.
     pub cancellation: CancellationToken,
-    /// Cancelled when a later offer or answer has replaced this one. A request
-    /// that has not gone out by then is not sent. Once sent, the exchange
-    /// continues without a CANCEL.
+    /// Cancel when a later offer or answer has replaced this one. Checked once,
+    /// just before taking a CSeq. After that the exchange proceeds, including
+    /// any authentication retry. This token never sends CANCEL.
     pub superseded: CancellationToken,
     pub answer_handler: Option<Arc<dyn InviteAnswerHandler>>,
     /// Validated 101..199 responses, before the final result. A closed observer

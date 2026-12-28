@@ -200,8 +200,10 @@ impl InviteDialog {
 
     // ── UAC (Client) semantics ────────────────────────────────────────────
 
-    /// Send a BYE request to terminate the dialog.
-    /// No-op for UAS dialogs (which terminate via `hangup_with_headers`).
+    /// Hang up as in [`Self::hangup_with_headers`], without extra headers.
+    ///
+    /// If our BYE is in progress, this returns `Ok(())` without sending
+    /// another BYE. The dialog becomes `Terminated` when that BYE ends.
     pub async fn hangup(&self) -> Result<()> {
         self.hangup_with_headers(None).await
     }
@@ -210,6 +212,9 @@ impl InviteDialog {
     /// Role-agnostic: an unanswered UAS dialog is left alone (it ends with
     /// `reject()`), and `bye_with_headers()` handles the confirmed UAS/UAC
     /// case uniformly.
+    ///
+    /// If our BYE is in progress, this returns `Ok(())` without sending
+    /// the new headers. The dialog becomes `Terminated` when that BYE ends.
     pub async fn hangup_with_headers(&self, headers: Option<Vec<Header>>) -> Result<()> {
         if self.inner.can_cancel() {
             if self.role() != TransactionRole::Client {
@@ -224,8 +229,10 @@ impl InviteDialog {
         self.bye_with_headers(headers).await
     }
 
-    /// Hang up and attach a SIP `Reason` header to the BYE.
-    /// No-op for UAS dialogs.
+    /// Hang up as in [`Self::hangup_with_headers`], with a SIP `Reason` header on the BYE.
+    ///
+    /// If our BYE is in progress, this returns `Ok(())` without sending
+    /// the new headers. The dialog becomes `Terminated` when that BYE ends.
     pub async fn hangup_with_reason(&self, reason: String) -> Result<()> {
         self.hangup_with_headers(Some(vec![Header::Reason(reason.into())]))
             .await
@@ -695,7 +702,10 @@ impl InviteDialog {
     // ── Shared request semantics ──────────────────────────────────────────
 
     /// Send a BYE request to terminate the dialog.
-    /// Convenience alias for [`bye_with_headers`](Self::bye_with_headers).
+    /// Convenience alias for [`Self::bye_with_headers`] without extra headers.
+    ///
+    /// If our BYE is in progress, this returns `Ok(())` without sending
+    /// another BYE. The dialog becomes `Terminated` when that BYE ends.
     pub async fn bye(&self) -> Result<()> {
         self.bye_with_headers(None).await
     }
@@ -708,11 +718,12 @@ impl InviteDialog {
     /// dialogs remain a silent no-op.
     ///
     /// # Returns
-    /// * `Ok(())` - BYE was sent successfully or dialog is already terminated.
+    /// * `Ok(())` - BYE completed, the dialog already ended, or our BYE is still in progress.
     /// * `Err(Error)` - Failed to build/send BYE request, or dialog is in a state where BYE does not apply.
     ///
-    /// Once the BYE is handed to its transaction the dialog is `Terminated`,
-    /// even when an error is returned (RFC 3261 §15.1.1).
+    /// The dialog becomes `Terminated` when the BYE transaction ends, even
+    /// on error (RFC 3261 §15.1.1). Dropping the awaiter leaves it running.
+    /// A second call returns `Ok(())` without sending its headers.
     pub async fn bye_with_headers(&self, headers: Option<Vec<Header>>) -> Result<()> {
         let confirmed_or_waiting_ack = self.inner.is_confirmed()
             || (self.role() == TransactionRole::Server && self.inner.waiting_ack());
@@ -739,7 +750,10 @@ impl InviteDialog {
         self.inner.send_bye(headers, reason).await
     }
 
-    /// Send a BYE request with a SIP `Reason` header.
+    /// Send a BYE as in [`Self::bye_with_headers`], with a SIP `Reason` header.
+    ///
+    /// If our BYE is in progress, this returns `Ok(())` without sending
+    /// the new headers. The dialog becomes `Terminated` when that BYE ends.
     pub async fn bye_with_reason(&self, reason: String) -> Result<()> {
         self.bye_with_headers(Some(vec![Header::Reason(reason.into())]))
             .await
