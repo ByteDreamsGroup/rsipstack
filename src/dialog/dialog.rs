@@ -1547,10 +1547,12 @@ impl DialogInner {
         self: &Arc<Self>,
         request: Request,
         options: Option<super::reinvite::ReinviteOptions>,
-        mut send_guard: Option<AsyncMutexGuard<'_, ()>>,
+        send_guard: Option<AsyncMutexGuard<'_, ()>>,
         reservation: Option<InviteReservation>,
     ) -> Result<Option<Response>> {
-        let method = request.method().to_owned();
+        use crate::platform::{select2, Either};
+
+        let method = &request.method;
         let answer_in_ack = options.as_ref().is_some_and(|o| o.answer_handler.is_some());
         // NOTIFY and SUBSCRIBE can belong to a subscription that outlives the
         // session (RFC 5057 §5.5). A re-INVITE without an offer keeps its
@@ -1574,7 +1576,7 @@ impl DialogInner {
             self.endpoint_inner.clone(),
             affinity_connection,
         );
-        let mut _active_tx_guard = if abort_on_terminated {
+        let active_tx = if abort_on_terminated {
             match self.register_active_client_tx(&tx) {
                 Some(guard) => Some(guard),
                 None => return Ok(None),
@@ -1586,6 +1588,37 @@ impl DialogInner {
         tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
         tx.set_invite_reservation(reservation);
 
+        // A BYE on a forked dialog does not use this dialog's queue.
+        let queued_bye = tx.original.method == Method::Bye && send_guard.is_some();
+        let exchange = self.exchange_dialog_request(tx, options, send_guard, active_tx);
+        let exchange = core::pin::pin!(exchange);
+        let stopped = if abort_on_terminated {
+            "endpoint shut down during request"
+        } else if queued_bye {
+            "endpoint shut down during BYE"
+        } else {
+            return exchange.await;
+        };
+
+        // Timers stop with the endpoint. A retry inside receive() can block
+        // on a connect or write, so poll the whole exchange before shutdown.
+        let shutdown = self.endpoint_inner.cancel_token.cancelled();
+        match select2(exchange, core::pin::pin!(shutdown)).await {
+            Either::A(result) => result,
+            Either::B(()) => Err(crate::Error::Error(stopped.into())),
+        }
+    }
+
+    async fn exchange_dialog_request<'a>(
+        self: &'a Arc<Self>,
+        mut tx: Transaction,
+        options: Option<super::reinvite::ReinviteOptions>,
+        mut send_guard: Option<AsyncMutexGuard<'_, ()>>,
+        mut active_tx: Option<ActiveClientTxGuard<'a>>,
+    ) -> Result<Option<Response>> {
+        let method = tx.original.method().to_owned();
+        let answer_in_ack = tx.defer_success_ack;
+        let abort_on_terminated = active_tx.is_some();
         // A live flow supplies its actual peer address to before_send.
         if tx.connection.is_none() {
             tx.destination = if method == Method::Cancel {
@@ -1595,25 +1628,9 @@ impl DialogInner {
             };
         }
         tx.dialog_route_set = Some(self.route_set.lock().clone());
-        // A blocked connect or write cannot receive Terminate. Try the send
-        // first, and keep shutdown separate from errors eligible for dial-back.
-        let send = async |tx: &mut Transaction| {
-            use crate::platform::{select2, Either};
-
-            if !abort_on_terminated {
-                return Ok(tx.send().await);
-            }
-            let shutdown = self.endpoint_inner.cancel_token.cancelled();
-            match select2(core::pin::pin!(tx.send()), core::pin::pin!(shutdown)).await {
-                Either::A(result) => Ok(result),
-                Either::B(()) => Err(crate::Error::Error(
-                    "endpoint shut down during request".into(),
-                )),
-            }
-        };
         let need_fallback_retry;
         let mut send_error = None;
-        match send(&mut tx).await? {
+        match tx.send().await {
             Ok(_) => {
                 debug!(
                     id = self.id.lock().to_string(),
@@ -1705,7 +1722,7 @@ impl DialogInner {
                         via.update_first_value(|_| Ok(new_via.into())).ok();
                     }
                 }
-                if let Err(e) = send(&mut tx).await? {
+                if let Err(e) = tx.send().await {
                     warn!(
                         id = self.id.lock().to_string(),
                         destination = %fallback_addr,
@@ -1843,18 +1860,18 @@ impl DialogInner {
                                 }
                                 self.increment_local_seq()
                             };
-                            _active_tx_guard = None;
+                            drop(active_tx.take());
                             tx = handle_client_authenticate(new_seq, &tx, resp, cred).await?;
                             if abort_on_terminated {
                                 match self.register_active_client_tx(&tx) {
-                                    Some(guard) => _active_tx_guard = Some(guard),
+                                    Some(guard) => active_tx = Some(guard),
                                     None => break,
                                 }
                             }
                             tx.defer_success_ack = answer_in_ack;
                             tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
                             self.reserve_invite(&tx)?;
-                            send(&mut tx).await??;
+                            tx.send().await?;
                             cancel_watch = options.as_ref().map(|o| {
                                 super::reinvite::RequestCancellation::new(
                                     &tx,
@@ -2166,13 +2183,11 @@ impl DialogInner {
 
         // Poll the queue and send first so shutdown still allows an immediate
         // BYE, but never waits for the queue or a response once timers stop.
-        let shutdown = self.endpoint_inner.cancel_token.cancelled();
-        let mut shutdown = core::pin::pin!(shutdown);
-        let guard = match select2(core::pin::pin!(self.outgoing.lock()), &mut shutdown).await {
+        let shutdown = core::pin::pin!(self.endpoint_inner.cancel_token.cancelled());
+        let guard = match select2(core::pin::pin!(self.outgoing.lock()), shutdown).await {
             Either::A(guard) => Some(guard),
             Either::B(()) => None,
         };
-        let stopped = || crate::Error::Error("endpoint shut down during BYE".into());
         let (_claim, request) = {
             let state = self.state.lock();
             if !matches!(bye, Bye::Cleanup(_))
@@ -2182,7 +2197,7 @@ impl DialogInner {
             }
             let request = match &guard {
                 Some(_) => self.make_request(Method::Bye, None, None, None, headers, body),
-                None => Err(stopped()),
+                None => Err(crate::Error::Error("endpoint shut down during BYE".into())),
             };
             match (bye, request) {
                 (Bye::Cleanup(claim), request) => (claim, request),
@@ -2193,11 +2208,7 @@ impl DialogInner {
                 }
             }
         };
-        let sending = self.send_dialog_request(request?, None, guard, None);
-        match select2(core::pin::pin!(sending), shutdown).await {
-            Either::A(result) => result,
-            Either::B(()) => Err(stopped()),
-        }
+        self.send_dialog_request(request?, None, guard, None).await
     }
 
     /// End a dialog a forked 2xx established (RFC 3261 §13.2.2.4).
