@@ -1,6 +1,6 @@
 use super::{
     authenticate::{handle_client_authenticate, AuthRetry, Credential},
-    identity::{DialogIdentity, RemoteSequence},
+    identity::{DialogIdentity, EarlyDialog},
     invite_dialog::InviteDialog,
     publication::{ClientPublicationDialog, ServerPublicationDialog},
     subscription::{ClientSubscriptionDialog, ServerSubscriptionDialog},
@@ -333,7 +333,61 @@ pub(super) enum RequestOwner {
 pub(super) struct RemoteReliableState {
     last_rseq: u32,
     invite_cseq: u32,
-    prack_request: RoutedRequest,
+    prack_request: Option<RoutedRequest>,
+}
+
+pub(super) enum Provisional {
+    Ringing,
+    Ignore,
+    Prack {
+        tag: String,
+        cseq: u32,
+        rseq: u32,
+        repeat: bool,
+    },
+}
+
+impl Provisional {
+    // RFC 3262 §§3–4: only the first RSeq has a 31-bit limit.
+    fn check(resp: &Response, tag: &str, previous: Option<&RemoteReliableState>) -> Self {
+        if !resp.header_contains_token("Require", "100rel") {
+            return Self::Ringing;
+        }
+        let Some(rseq) = resp.rseq_value().filter(|n| *n != 0) else {
+            return Self::Ringing;
+        };
+        let Ok(header) = resp.cseq_header() else {
+            return Self::Ringing;
+        };
+        let (Ok(cseq), Ok(Method::Invite)) = (header.seq(), header.method()) else {
+            return Self::Ringing;
+        };
+        let repeat = match previous {
+            Some(last) if cseq < last.invite_cseq => return Self::Ignore,
+            Some(last) if cseq == last.invite_cseq => {
+                if rseq != last.last_rseq && last.last_rseq.checked_add(1) != Some(rseq) {
+                    return Self::Ignore;
+                }
+                rseq == last.last_rseq
+            }
+            _ if rseq > 0x7fff_ffff => return Self::Ringing,
+            _ => false,
+        };
+        Self::Prack {
+            tag: tag.into(),
+            cseq,
+            rseq,
+            repeat,
+        }
+    }
+
+    pub(super) fn publish(&self) -> bool {
+        matches!(self, Self::Ringing | Self::Prack { repeat: false, .. })
+    }
+
+    pub(super) fn needs_prack(&self) -> bool {
+        matches!(self, Self::Prack { .. })
+    }
 }
 
 /// A validated Contact, kept separate from the dialog until its refresh is accepted.
@@ -678,7 +732,16 @@ impl DialogInner {
             cancel_token: CancellationToken::new(),
             active_client_txs: Mutex::new(Some(Vec::new())),
             id: Mutex::new(match role {
-                TransactionRole::Client => DialogIdentity::awaiting(id.clone()),
+                TransactionRole::Client => DialogIdentity::awaiting(
+                    id.clone(),
+                    (initial_request.method == Method::Invite).then(|| {
+                        Box::new(EarlyDialog {
+                            target: (remote_uri.clone(), None),
+                            peer_uuid: session_id.as_ref().and_then(|sid| sid.remote.clone()),
+                            ..Default::default()
+                        })
+                    }),
+                ),
                 TransactionRole::Server => DialogIdentity::settled(id.clone()),
             }),
             from,
@@ -848,93 +911,160 @@ impl DialogInner {
 
     pub(super) fn update_peer(
         &self,
-        update: impl FnOnce(&mut DialogIdentity, RemoteSequence) -> RemoteSequence,
-    ) -> bool {
+        update: impl FnOnce(&mut DialogIdentity, EarlyDialog) -> (EarlyDialog, bool),
+    ) {
         let _state = self.state.lock();
-        self.update_peer_locked(&mut self.id.lock(), update)
+        self.update_peer_locked(&mut self.id.lock(), update);
     }
 
     fn update_peer_locked(
         &self,
         id: &mut DialogIdentity,
-        update: impl FnOnce(&mut DialogIdentity, RemoteSequence) -> RemoteSequence,
+        update: impl FnOnce(&mut DialogIdentity, EarlyDialog) -> (EarlyDialog, bool),
     ) -> bool {
         let old = id.remote_tag.clone();
-        let mut last = self.remote_target_cseq.lock();
-        let seq = update(
-            id,
-            RemoteSequence {
-                remote_seq: self.remote_seq.load(Ordering::Relaxed),
-                remote_target_cseq: *last,
-            },
-        );
-        let changed = old != id.remote_tag;
-        if changed {
-            self.remote_seq.store(seq.remote_seq, Ordering::Relaxed);
-            *last = seq.remote_target_cseq;
-            self.clear_remote_reliable();
+        let current = EarlyDialog {
+            remote_seq: self.remote_seq.load(Ordering::Relaxed),
+            remote_target_cseq: *self.remote_target_cseq.lock(),
+            target: (
+                self.remote_uri.lock().clone(),
+                self.remote_contact.lock().clone(),
+            ),
+            routes: self.route_set.lock().clone(),
+            reliable: self.remote_reliable.lock().clone(),
+            peer_uuid: self
+                .session_id
+                .lock()
+                .as_ref()
+                .and_then(|sid| sid.remote.clone()),
+        };
+        let (next, fresh) = update(id, current);
+        // An authentication restart also resets an untagged early dialog.
+        if fresh || old != id.remote_tag {
+            self.remote_seq.store(next.remote_seq, Ordering::Relaxed);
+            *self.remote_target_cseq.lock() = next.remote_target_cseq;
+            self.set_target_locked(next.target.0, next.target.1);
+            *self.route_set.lock() = next.routes;
+            *self.remote_reliable.lock() = next.reliable;
+            if let Some(sid) = self.session_id.lock().as_mut() {
+                sid.remote = next.peer_uuid;
+            }
         }
-        changed
+        fresh
     }
 
-    pub(super) fn hear_provisional(&self, tag: &str, response: &Response) {
+    pub(super) fn hear_failure(&self, response: &Response) {
+        let Ok(tag) = super::to_tag(response) else {
+            return;
+        };
         let _state = self.state.lock();
         let mut id = self.id.lock();
-        let changed = self.update_peer_locked(&mut id, |id, seq| id.hear(tag, seq));
-        // Preserve the route set if a later 1xx on the same branch omits it.
-        if changed || !response.record_route_headers().is_empty() {
-            self.update_route_set_from_response(response);
+        if let Some(tag) = tag {
+            self.update_peer_locked(&mut id, |id, current| id.hear(&tag, current));
         }
-    }
-
-    fn clear_remote_reliable(&self) {
-        self.remote_reliable.lock().take();
-    }
-
-    pub(super) fn prepare_prack_request(&self, resp: &Response) -> Result<Option<RoutedRequest>> {
-        super::to_tag(resp)?;
-        if !resp.header_contains_token("Require", "100rel") {
-            return Ok(None);
-        }
-
-        let Some(rseq) = resp.rseq_value() else {
-            warn!(
-                id = self.id.lock().to_string(),
-                "received reliable provisional response without RSeq"
+        if !matches!(
+            response.status_code,
+            StatusCode::Unauthorized | StatusCode::ProxyAuthenticationRequired
+        ) {
+            self.observe_peer_session_uuid(
+                response.session_id_header().and_then(|s| s.local_uuid()),
             );
-            return Ok(None);
+        }
+    }
+
+    pub(super) fn hear_provisional(&self, response: &Response) -> Provisional {
+        let _state = self.state.lock();
+        self.admit_provisional(response, true)
+    }
+
+    // The caller holds state. A re-INVITE always uses the established peer.
+    pub(super) fn admit_provisional(&self, resp: &Response, initial: bool) -> Provisional {
+        let Ok(tag) = super::to_tag(resp) else {
+            return Provisional::Ringing;
         };
-        if rseq == 0 || rseq > 0x7fff_ffff {
-            return Ok(None);
+        let mut id = self.id.lock();
+        let peer = if initial {
+            tag.as_deref().unwrap_or(&id.remote_tag)
+        } else {
+            &id.remote_tag
+        };
+        let admission = {
+            let current = self.remote_reliable.lock();
+            let previous = if peer == id.remote_tag {
+                current.as_ref()
+            } else {
+                id.other(peer).and_then(|other| other.reliable.as_ref())
+            };
+            Provisional::check(resp, peer, previous)
+        };
+        if !admission.publish() {
+            return admission;
         }
 
-        let cseq_header = resp.cseq_header()?;
-        let cseq = cseq_header.seq()?;
-        let method = cseq_header.method()?;
-        if method != Method::Invite {
-            return Ok(None);
-        }
-
-        {
-            let state_guard = self.remote_reliable.lock();
-            if let Some(state) = state_guard.as_ref() {
-                if state.invite_cseq == cseq && state.last_rseq == rseq {
-                    return Ok(Some(state.prack_request.clone()));
+        let mut fresh = false;
+        if initial {
+            if !id.is_awaited() {
+                return Provisional::Ringing;
+            }
+            if let Some(tag) = tag {
+                if tag != id.remote_tag {
+                    fresh = self.update_peer_locked(&mut id, |id, current| id.hear(&tag, current));
                 }
-
-                if cseq < state.invite_cseq || (state.invite_cseq == cseq && state.last_rseq > rseq)
-                {
-                    return Ok(None);
+                if fresh || !resp.record_route_headers().is_empty() {
+                    self.update_route_set_from_response(resp);
                 }
             }
         }
+        self.observe_peer_session_uuid(resp.session_id_header().and_then(|s| s.local_uuid()));
+        // RFC 3261 §12.1.2 and RFC 6141 §4.9: establish the target once,
+        // then refresh it only on an admitted reliable provisional.
+        if fresh || admission.needs_prack() {
+            match Self::parse_target_refresh_contact(resp) {
+                Ok(Some(target)) => self.set_target_locked(target.uri, Some(target.contact)),
+                Ok(None) => {}
+                Err(_) => return Provisional::Ringing,
+            }
+        }
+        if let Provisional::Prack { cseq, rseq, .. } = &admission {
+            *self.remote_reliable.lock() = Some(RemoteReliableState {
+                last_rseq: *rseq,
+                invite_cseq: *cseq,
+                prack_request: None,
+            });
+        }
+        admission
+    }
 
-        // RFC 6141 §4.7/4.9: a reliable INVITE provisional response refreshes
-        // the target before PRACK is built. Duplicates/older RSeqs above must
-        // not replay an old Contact. Initial-dialog route learning is separate.
-        self.refresh_target_from_response(resp)?;
-
-        let rack_value = format!("{} {} {}", rseq, cseq, method);
+    // The caller holds state and outgoing. Admission and target learning
+    // happened before the wait for outgoing.
+    pub(super) fn prepare_prack_request(
+        &self,
+        admission: &Provisional,
+    ) -> Result<Option<RoutedRequest>> {
+        let Provisional::Prack {
+            tag, cseq, rseq, ..
+        } = admission
+        else {
+            return Ok(None);
+        };
+        {
+            let id = self.id.lock();
+            if *tag != id.remote_tag {
+                return Ok(id
+                    .other(tag)
+                    .and_then(|other| other.reliable.as_ref())
+                    .and_then(|state| state.prack_request.clone()));
+            }
+        }
+        if let Some(request) = self
+            .remote_reliable
+            .lock()
+            .as_ref()
+            .and_then(|s| s.prack_request.clone())
+        {
+            return Ok(Some(request));
+        }
+        let rack_value = format!("{rseq} {cseq} INVITE");
         let mut headers = vec![Header::RAck(rack_value.into())];
         if self.supports_100rel {
             headers.push(Header::Supported("100rel".into()));
@@ -949,26 +1079,18 @@ impl DialogInner {
             None,
         )?;
 
-        let state = RemoteReliableState {
-            last_rseq: rseq,
-            invite_cseq: cseq,
-            prack_request: prack_request.clone(),
-        };
-
-        {
-            let mut state_guard = self.remote_reliable.lock();
-            *state_guard = Some(state);
+        if let Some(state) = self.remote_reliable.lock().as_mut() {
+            state.prack_request = Some(prack_request.clone());
         }
-
         Ok(Some(prack_request))
     }
 
     pub(super) async fn handle_provisional_response(
         &self,
-        resp: &Response,
+        admission: &Provisional,
         owner: &RequestOwner,
     ) -> Result<()> {
-        if !resp.header_contains_token("Require", "100rel") {
+        if !admission.needs_prack() {
             return Ok(());
         }
         let guard = self.outgoing.lock().await;
@@ -976,7 +1098,7 @@ impl DialogInner {
             let Some(_state) = self.answer_state(owner) else {
                 return Ok(());
             };
-            self.prepare_prack_request(resp)?
+            self.prepare_prack_request(admission)?
         };
         if let Some(prack) = prack {
             let _ = self.send_prack_request(prack, guard).await?;
@@ -1270,13 +1392,14 @@ impl DialogInner {
             method: method.clone(),
         };
 
-        let (call_id, to, target, routes) = {
+        let (call_id, to, target, routes, session_id) = {
             let id = self.id.lock();
             (
                 id.call_id.clone(),
                 self.to_for(&id),
                 self.remote_uri.lock().clone(),
                 self.route_set.lock().clone(),
+                self.session_id.lock().clone(),
             )
         };
         for via in vias(&routes, &target)? {
@@ -1321,16 +1444,13 @@ impl DialogInner {
 
         // RFC 7989: participating dialogs carry `Session-ID: <local>;remote=<peer>`
         // on every in-dialog request. Skipped when the caller supplies their own.
-        {
-            let state = self.session_id.lock();
-            if let Some(sid) = state.as_ref() {
-                let caller_supplied = headers
-                    .as_ref()
-                    .is_some_and(|hs| hs.iter().any(|h| matches!(h, Header::SessionId(_))));
-                if !caller_supplied {
-                    if let Some(h) = build_session_id_header(&sid.local, sid.remote.as_deref()) {
-                        out.push(h);
-                    }
+        if let Some(sid) = session_id.as_ref() {
+            let caller_supplied = headers
+                .as_ref()
+                .is_some_and(|hs| hs.iter().any(|h| matches!(h, Header::SessionId(_))));
+            if !caller_supplied {
+                if let Some(h) = build_session_id_header(&sid.local, sid.remote.as_deref()) {
+                    out.push(h);
                 }
             }
         }
@@ -1727,6 +1847,7 @@ impl DialogInner {
         }
     }
 
+    // The caller holds the guard while applying the answer.
     fn answer_state(&self, owner: &RequestOwner) -> Option<MutexGuard<'_, DialogState>> {
         let state = self.state.lock();
         match owner {
@@ -1918,9 +2039,13 @@ impl DialogInner {
                             continue;
                         }
                     }
-                    // RFC 7989 §8: CANCEL is answered by the next hop.
-                    if !matches!(owner, RequestOwner::Cancel) {
-                        if let Some(_state) = self.answer_state(&owner) {
+                    let mut admission = Provisional::Ringing;
+                    if let Some(_state) = self.answer_state(&owner) {
+                        if method == Method::Invite && status.kind() == StatusCodeKind::Provisional
+                        {
+                            admission = self.admit_provisional(&resp, false);
+                        } else if !matches!(owner, RequestOwner::Cancel) {
+                            // RFC 7989 §8: CANCEL is answered by the next hop.
                             self.observe_peer_session_uuid(
                                 resp.session_id_header().and_then(|s| s.local_uuid()),
                             );
@@ -1928,20 +2053,27 @@ impl DialogInner {
                     }
 
                     if status.kind() == StatusCodeKind::Provisional {
-                        if let Some(sender) = options
-                            .as_ref()
-                            .and_then(|o| o.provisional_responses.as_ref())
-                        {
-                            sender.send(resp.clone()).ok();
+                        if admission.publish() {
+                            if let Some(sender) = options
+                                .as_ref()
+                                .and_then(|o| o.provisional_responses.as_ref())
+                            {
+                                sender.send(resp.clone()).ok();
+                            }
                         }
-                        if method == Method::Invite {
-                            if let Err(e) = self.handle_provisional_response(&resp, &owner).await {
+                        if admission.needs_prack() {
+                            if let Err(e) =
+                                self.handle_provisional_response(&admission, &owner).await
+                            {
                                 warn!(
                                     id = %self.id.lock(),
                                     error = %e,
                                     "failed to handle provisional response for in-dialog INVITE"
                                 );
                             }
+                        }
+                        if !admission.publish() {
+                            continue;
                         }
                         // RFC 3261 §12: a dialog moves from early to confirmed
                         // and never back. A 1xx to a mid-dialog request (re-INVITE,
@@ -2023,9 +2155,6 @@ impl DialogInner {
                             if self.terminate_unless_established(&mut state) {
                                 break;
                             }
-                            if method != Method::PRack {
-                                self.clear_remote_reliable();
-                            }
                         }
                         return Ok(Some(resp));
                     }
@@ -2040,9 +2169,6 @@ impl DialogInner {
                             && status.kind() == StatusCodeKind::Successful
                         {
                             self.refresh_target_from_response(&resp)?;
-                        }
-                        if method != Method::PRack {
-                            self.clear_remote_reliable();
                         }
                     }
                     if let Some(options) = &options {
@@ -2913,6 +3039,7 @@ impl DialogInner {
                 id.hear(tag, seq)
             }
         });
+        self.observe_peer_session_uuid(response.session_id_header().and_then(|s| s.local_uuid()));
         self.set_target_locked(contact, response.contact_header().ok().cloned());
         self.update_route_set_from_response(response);
         id.clone()

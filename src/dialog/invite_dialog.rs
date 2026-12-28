@@ -468,8 +468,6 @@ impl InviteDialog {
             let mut established = Ok(false);
             let msg = tx
                 .receive_with_response_observer(|resp, received_at| {
-                    let peer_uuid = resp.session_id_header().and_then(|s| s.local_uuid());
-                    self.inner.observe_peer_session_uuid(peer_uuid);
                     if matches!(
                         resp.status_code,
                         StatusCode::Unauthorized | StatusCode::ProxyAuthenticationRequired
@@ -521,12 +519,14 @@ impl InviteDialog {
                         // Not held back by a PRACK (RFC 3262); again after
                         // the transition for a cancel() racing this one.
                         self.send_deferred_cancel();
-                        if let Ok(Some(tag)) = super::to_tag(&resp) {
-                            self.inner.hear_provisional(&tag, &resp);
-                        }
-                        let prack = if resp.header_contains_token("Require", "100rel") {
+                        let admission = self.inner.hear_provisional(&resp);
+                        let prack = if admission.needs_prack() {
                             let guard = self.inner.outgoing.lock().await;
-                            match self.inner.prepare_prack_request(&resp) {
+                            let request = {
+                                let _state = self.inner.state.lock();
+                                self.inner.prepare_prack_request(&admission)
+                            };
+                            match request {
                                 Ok(Some(prack)) => Some((guard, prack)),
                                 Ok(None) => None,
                                 Err(e) => {
@@ -544,8 +544,10 @@ impl InviteDialog {
                         // The provisional establishes the early dialog before
                         // PRACK completes. IMS may send UPDATE as soon as it
                         // receives PRACK, even before we consume its 200 OK.
-                        self.inner.transition(DialogState::Early(self.id(), resp));
-                        self.send_deferred_cancel();
+                        if admission.publish() {
+                            self.inner.transition(DialogState::Early(self.id(), resp));
+                            self.send_deferred_cancel();
+                        }
                         if let Some((guard, prack)) = prack {
                             self.inner.spawn_prack_request(prack, guard).await;
                         }
@@ -582,9 +584,7 @@ impl InviteDialog {
                             }
                             continue;
                         }
-                        if let Ok(Some(tag)) = super::to_tag(&resp) {
-                            self.inner.update_peer(|id, seq| id.hear(&tag, seq));
-                        }
+                        self.inner.hear_failure(&resp);
                         dialog_id = self.id();
                         final_response = Some(resp);
                         self.inner.transition(DialogState::Terminated(
@@ -595,9 +595,7 @@ impl InviteDialog {
                     }
                     final_response = Some(resp.clone());
                     if resp.status_code.kind() != StatusCodeKind::Successful {
-                        if let Ok(Some(tag)) = super::to_tag(&resp) {
-                            self.inner.update_peer(|id, seq| id.hear(&tag, seq));
-                        }
+                        self.inner.hear_failure(&resp);
                     }
                     dialog_id = self.id();
                     match resp.status_code {

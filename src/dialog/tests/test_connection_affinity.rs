@@ -1029,7 +1029,7 @@ async fn initial_send_retry_case(cancel: bool) {
             inner.transition(DialogState::Early(id.clone(), response.clone()));
             inner
                 .handle_provisional_response(
-                    &response,
+                    &inner.admit_provisional(&response, false),
                     &crate::dialog::dialog::RequestOwner::Dialog(Some(id)),
                 )
                 .await

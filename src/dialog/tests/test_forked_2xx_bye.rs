@@ -301,7 +301,7 @@ impl Call {
         Self::start(false, true, None).await
     }
 
-    async fn start(
+    pub(super) async fn start(
         udp: bool,
         credentials: bool,
         session_id: Option<String>,
@@ -371,14 +371,14 @@ impl Call {
         resp
     }
 
-    fn reliable(&self, tag: &str) -> Response {
+    pub(super) fn reliable(&self, tag: &str) -> Response {
         let mut resp = self.answer(StatusCode::SessionProgress, tag);
         resp.headers.push(Header::Require("100rel".into()));
         resp.headers.push(Header::RSeq("1".into()));
         resp
     }
 
-    fn unauthorized(&self, request: &Request) -> Response {
+    pub(super) fn unauthorized(&self, request: &Request) -> Response {
         let mut resp = self
             .layer
             .endpoint
@@ -728,12 +728,12 @@ async fn peer_faulty_answers_differ_in_the_second_to() -> crate::Result<()> {
 }
 
 impl Call {
-    async fn progress(&mut self, answer: Response) {
+    pub(super) async fn progress(&mut self, answer: Response) {
         self.deliver(answer).await;
         assert!(self.pending.as_mut().now_or_never().is_none());
     }
 
-    async fn confirm(&mut self, answer: Response) -> crate::Result<()> {
+    pub(super) async fn confirm(&mut self, answer: Response) -> crate::Result<()> {
         self.deliver(answer).await;
         self.pending.as_mut().now_or_never().unwrap()?;
         self.sent(Method::Ack).await;

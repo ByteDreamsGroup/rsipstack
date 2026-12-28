@@ -1,5 +1,6 @@
-use super::DialogId;
+use super::{dialog::RemoteReliableState, DialogId};
 use crate::prelude::*;
+use crate::sip::{headers::untyped::Contact, Route, Uri};
 use alloc::collections::BTreeMap;
 use core::{fmt, ops::Deref};
 
@@ -7,12 +8,13 @@ use core::{fmt, ops::Deref};
 pub(super) struct DialogIdentity {
     id: DialogId,
     peer: Peer,
+    pub(super) first: Option<Box<EarlyDialog>>,
 }
 
 enum Peer {
     // An empty remote tag means the peer is not known yet.
     Awaited {
-        others: BTreeMap<String, RemoteSequence>,
+        others: BTreeMap<String, EarlyDialog>,
     },
     // An empty remote tag means no final tag. The peer may still use its provisional tag.
     Settled {
@@ -20,10 +22,14 @@ enum Peer {
     },
 }
 
-#[derive(Default)]
-pub(super) struct RemoteSequence {
+#[derive(Clone, Default)]
+pub(super) struct EarlyDialog {
     pub(super) remote_seq: u32,
     pub(super) remote_target_cseq: Option<u32>,
+    pub(super) target: (Uri, Option<Contact>),
+    pub(super) routes: Vec<Route>,
+    pub(super) reliable: Option<RemoteReliableState>,
+    pub(super) peer_uuid: Option<String>,
 }
 
 impl Deref for DialogIdentity {
@@ -40,9 +46,10 @@ impl fmt::Display for DialogIdentity {
 }
 
 impl DialogIdentity {
-    pub(super) fn awaiting(id: DialogId) -> Self {
+    pub(super) fn awaiting(id: DialogId, first: Option<Box<EarlyDialog>>) -> Self {
         Self {
             id,
+            first,
             peer: Peer::Awaited {
                 others: BTreeMap::new(),
             },
@@ -52,6 +59,7 @@ impl DialogIdentity {
     pub(super) fn settled(id: DialogId) -> Self {
         Self {
             id,
+            first: None,
             peer: Peer::Settled { early: None },
         }
     }
@@ -60,37 +68,61 @@ impl DialogIdentity {
         matches!(self.peer, Peer::Awaited { .. })
     }
 
-    pub(super) fn hear(&mut self, tag: &str, seq: RemoteSequence) -> RemoteSequence {
-        let Peer::Awaited { others } = &mut self.peer else {
-            return seq;
-        };
-        if tag == self.id.remote_tag {
-            return seq;
+    pub(super) fn other(&self, tag: &str) -> Option<&EarlyDialog> {
+        match &self.peer {
+            Peer::Awaited { others } => others.get(tag),
+            Peer::Settled { .. } => None,
         }
-        let old = core::mem::replace(&mut self.id.remote_tag, tag.to_string());
-        if !old.is_empty() {
-            others.insert(old, seq);
-        }
-        others.remove(tag).unwrap_or_default()
     }
 
-    pub(super) fn restart(&mut self, seq: RemoteSequence) -> RemoteSequence {
+    // Only an outgoing INVITE forks. Other usages learn the target before
+    // adopting their first tag, so keep it along with the routes and UUID.
+    fn fresh(first: Option<&EarlyDialog>, current: &EarlyDialog) -> EarlyDialog {
+        first.cloned().unwrap_or_else(|| EarlyDialog {
+            target: current.target.clone(),
+            routes: current.routes.clone(),
+            peer_uuid: current.peer_uuid.clone(),
+            ..Default::default()
+        })
+    }
+
+    // The flag distinguishes a new peer from a returning one.
+    pub(super) fn hear(&mut self, tag: &str, current: EarlyDialog) -> (EarlyDialog, bool) {
+        let Peer::Awaited { others } = &mut self.peer else {
+            return (current, false);
+        };
+        if tag == self.id.remote_tag {
+            return (current, false);
+        }
+        let old = core::mem::replace(&mut self.id.remote_tag, tag.to_string());
+        let next = match others.remove(tag) {
+            Some(previous) => (previous, false),
+            None => (Self::fresh(self.first.as_deref(), &current), true),
+        };
+        if !old.is_empty() {
+            others.insert(old, current);
+        }
+        next
+    }
+
+    pub(super) fn restart(&mut self, current: EarlyDialog) -> (EarlyDialog, bool) {
         if !self.is_awaited() {
-            return seq;
+            return (current, false);
         }
         self.id.remote_tag.clear();
         self.peer = Peer::Awaited {
             others: BTreeMap::new(),
         };
-        RemoteSequence::default()
+        (Self::fresh(self.first.as_deref(), &current), true)
     }
 
-    pub(super) fn settle(&mut self, tag: &str, seq: RemoteSequence) -> RemoteSequence {
+    pub(super) fn settle(&mut self, tag: &str, current: EarlyDialog) -> (EarlyDialog, bool) {
         let early =
             (tag.is_empty() && !self.id.remote_tag.is_empty()).then(|| self.id.remote_tag.clone());
-        let seq = self.hear(tag, seq);
+        let answer = self.hear(tag, current);
         self.peer = Peer::Settled { early };
-        seq
+        self.first = None;
+        answer
     }
 
     pub(super) fn fork_answered(&mut self, tag: &str) {
@@ -143,17 +175,17 @@ mod tests {
             ("restored", vec![""]),
             ("server", vec!["t"]),
         ] {
-            let mut id = DialogIdentity::awaiting(request(""));
-            let mut seq = RemoteSequence::default();
+            let mut id = DialogIdentity::awaiting(request(""), None);
+            let mut seq = EarlyDialog::default();
             for event in events.split_whitespace() {
                 match event {
-                    "restart" => seq = id.restart(seq),
+                    "restart" => seq = id.restart(seq).0,
                     "restored" => id = DialogIdentity::settled(request("")),
                     "server" => id = DialogIdentity::settled(request("t")),
-                    "-" => seq = id.hear("", seq),
-                    _ if event.starts_with('=') => seq = id.settle(&event[1..], seq),
+                    "-" => seq = id.hear("", seq).0,
+                    _ if event.starts_with('=') => seq = id.settle(&event[1..], seq).0,
                     _ if event.starts_with('+') => id.fork_answered(&event[1..]),
-                    _ => seq = id.hear(event, seq),
+                    _ => seq = id.hear(event, seq).0,
                 }
             }
             for tag in ["", "t", "u", "0"] {

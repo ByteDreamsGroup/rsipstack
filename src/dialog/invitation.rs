@@ -346,16 +346,19 @@ impl Drop for DialogGuardForUnconfirmed {
 /// Send a non-blocking PRACK for a reliable provisional response (`Require: 100rel`)
 /// received while an abandoned INVITE is being cancelled (RFC 3262 §4).
 async fn prack_if_reliable(dialog: &InviteDialog, resp: &Response) {
-    if resp.status_code == crate::sip::StatusCode::Trying
-        || !resp.header_contains_token("Require", "100rel")
-    {
+    if resp.status_code == crate::sip::StatusCode::Trying {
+        return;
+    }
+    let admission = dialog.inner.hear_provisional(resp);
+    if !admission.needs_prack() {
         return;
     }
     let guard = dialog.inner.outgoing.lock().await;
-    if let Ok(Some(tag)) = super::to_tag(resp) {
-        dialog.inner.hear_provisional(&tag, resp);
-    }
-    match dialog.inner.prepare_prack_request(resp) {
+    let request = {
+        let _state = dialog.inner.state.lock();
+        dialog.inner.prepare_prack_request(&admission)
+    };
+    match request {
         Ok(Some(prack)) => dialog.inner.spawn_prack_request(prack, guard).await,
         Ok(None) => {}
         Err(e) => {
@@ -943,7 +946,10 @@ impl DialogLayer {
         )?;
 
         if let Some(destination) = &tx.destination {
-            let uri = destination.clone().into();
+            let uri: crate::sip::Uri = destination.clone().into();
+            if let Some(first) = dlg_inner.id.lock().first.as_mut() {
+                first.target.0 = uri.clone();
+            }
             *dlg_inner.remote_uri.lock() = uri;
         }
         *dlg_inner.invite_destination.lock() = tx.destination.clone();

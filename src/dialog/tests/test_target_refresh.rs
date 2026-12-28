@@ -524,17 +524,26 @@ async fn reliable_response_duplicates_do_not_reapply_stale_contact() {
         .unique_push(Header::Contact(format!("<{NEW}>").into()));
     response.headers.push(Header::Require("100rel".into()));
     response.headers.push(Header::RSeq("5".into()));
-    let prack = inner.prepare_prack_request(&response).unwrap().unwrap();
+    let prack = inner
+        .prepare_prack_request(&inner.admit_provisional(&response, false))
+        .unwrap()
+        .unwrap();
     assert_eq!(prack.0.uri.to_string(), NEW);
     assert_eq!(prack.0.route_header().unwrap().value(), ROUTE);
     inner.set_remote_target(OLD.try_into().unwrap(), Some(format!("<{OLD}>").into()));
     assert_eq!(
-        inner.prepare_prack_request(&response).unwrap().unwrap(),
+        inner
+            .prepare_prack_request(&inner.admit_provisional(&response, false))
+            .unwrap()
+            .unwrap(),
         prack
     );
     assert_eq!(inner.remote_uri.lock().to_string(), OLD);
     response.headers.unique_push(Header::RSeq("4".into()));
-    assert!(inner.prepare_prack_request(&response).unwrap().is_none());
+    assert!(inner
+        .prepare_prack_request(&inner.admit_provisional(&response, false))
+        .unwrap()
+        .is_none());
     assert_eq!(inner.remote_uri.lock().to_string(), OLD);
     // A new re-INVITE can start its reliable sequence below the previous one.
     response
@@ -542,7 +551,7 @@ async fn reliable_response_duplicates_do_not_reapply_stale_contact() {
         .unique_push(Header::CSeq("3 INVITE".into()));
     assert_eq!(
         inner
-            .prepare_prack_request(&response)
+            .prepare_prack_request(&inner.admit_provisional(&response, false))
             .unwrap()
             .unwrap()
             .0
@@ -702,7 +711,7 @@ async fn reliable_refresh_does_not_depend_on_confirmed_state_variant() {
     response.headers.push(Header::RSeq("1".into()));
     assert_eq!(
         inner
-            .prepare_prack_request(&response)
+            .prepare_prack_request(&inner.admit_provisional(&response, false))
             .unwrap()
             .unwrap()
             .0
