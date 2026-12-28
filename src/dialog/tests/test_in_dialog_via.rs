@@ -179,6 +179,21 @@ async fn test_symmetric_udp_dialog_routing() -> crate::Result<()> {
                     }),
                     ..Default::default()
                 };
+                if !routed {
+                    let decline = async {
+                        let invite = udp_request(&peer, Method::Invite).await?;
+                        let answer = response(&invite, 603, "Decline", "");
+                        peer.send_to(answer.as_bytes(), local).await?;
+                        udp_request(&peer, Method::Ack).await?;
+                        Ok::<_, crate::Error>(answer)
+                    };
+                    let (_, answer) = tokio::try_join!(
+                        dialogs.do_invite(option.clone(), sender.clone()),
+                        decline
+                    )?;
+                    peer.send_to(answer.as_bytes(), local).await?;
+                    udp_request(next, Method::Ack).await?;
+                }
                 let inviting = tokio::spawn(async move { dialogs.do_invite(option, sender).await });
                 let invite = udp_request(&peer, Method::Invite).await?;
                 peer.send_to(response(&invite, 200, "OK", &headers).as_bytes(), local)

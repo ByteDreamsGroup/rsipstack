@@ -590,12 +590,12 @@ impl EndpointInner {
                                 last_req.to_header_mut().and_then(|h| h.mut_tag(tag)).ok();
                             }
 
-                            if let crate::sip::StatusCodeKind::RequestFailure =
-                                resp.status_code.kind()
+                            if resp.status_code.kind() == crate::sip::StatusCodeKind::RequestFailure
+                                || (self.option.symmetric_udp
+                                    && !connection.is_reliable()
+                                    && matches!(resp.status_code.code(), 300..=399 | 500..=699))
                             {
-                                // for ACK to 487, send it where it came from
-                                connection.send(last_message, Some(from)).await?;
-                                return Ok(());
+                                return connection.send(last_message, Some(from)).await;
                             }
 
                             if connection.is_reliable() {
