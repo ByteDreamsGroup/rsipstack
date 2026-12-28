@@ -1009,8 +1009,8 @@ impl Transaction {
         self.receive_with_response_observer(|_, _| {}).await
     }
 
-    /// Release dialog send ordering after the first actual transport write,
-    /// including a write made by the transaction's retransmission timer.
+    /// Release dialog send ordering once the request has first been handed to
+    /// the transport, also by the transaction's retransmission timer.
     pub(crate) async fn receive_with_write_callback(
         &mut self,
         on_write: impl FnOnce() + Send,

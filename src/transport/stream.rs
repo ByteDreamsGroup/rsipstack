@@ -1,4 +1,4 @@
-use crate::platform::{sync::Mutex as SyncMutex, CancellationToken};
+use crate::platform::sync::Mutex as SyncMutex;
 use crate::sip::prelude::{HasHeaders, HeadersExt};
 use crate::sip::SipMessage;
 use crate::{
@@ -8,10 +8,16 @@ use crate::{
     },
     Result,
 };
-use alloc::collections::BTreeMap;
+use alloc::collections::VecDeque;
 use bytes::{Buf, BytesMut};
 use core::time::Duration;
+use core::{
+    future::{poll_fn, Future},
+    task::{Context, Poll},
+};
+use futures::{task::AtomicWaker, FutureExt};
 use memchr::memmem;
+use tokio::task::unconstrained;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::Mutex,
@@ -19,9 +25,7 @@ use tokio::{
 use tokio_util::codec::{Decoder, Encoder};
 use tracing::{debug, error, info, warn};
 
-// The least that a request counts: a waiting answer costs memory at any length.
-const MIN_REQUEST_SIZE: u64 = 1024;
-const MAX_UNREAD_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_WRITE_QUEUE_SIZE: usize = 4 * 1024 * 1024;
 
 pub(super) const MAX_SIP_MESSAGE_SIZE: usize = 65535;
 
@@ -111,38 +115,25 @@ impl Encoder<SipMessage> for SipCodec {
     }
 }
 
-/// How far the peer's requests are ahead of the messages that wait to be written.
-#[derive(Default)]
-struct Unread {
-    /// Bytes of requests received so far.
-    received: u64,
-    /// `received` when each waiting message was handed over, oldest first.
-    waiting: BTreeMap<u64, u64>,
-    next_id: u64,
+/// The write side of a stream.
+enum WriteHalf<W> {
+    /// The writer, and the bytes that it has not taken yet.
+    Open {
+        writer: W,
+        queue: VecDeque<u8>,
+    },
+    /// A write failed. The requests that have arrived are still read.
+    Failed,
+    Closed,
 }
 
-/// A message that waits to be written, until its send ends or is dropped.
-struct Waiting<'a> {
-    unread: &'a SyncMutex<Unread>,
-    id: u64,
-}
-
-impl<'a> Waiting<'a> {
-    fn new(unread: &'a SyncMutex<Unread>) -> Self {
-        let mut state = unread.lock();
-        let id = state.next_id;
-        state.next_id += 1;
-        let received = state.received;
-        state.waiting.insert(id, received);
-        drop(state);
-        Self { unread, id }
-    }
-}
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        self.unread.lock().waiting.remove(&self.id);
-    }
+async fn write_queued<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    queue: &mut VecDeque<u8>,
+) -> std::io::Result<()> {
+    writer.write_all_buf(queue).await?;
+    *queue = VecDeque::new();
+    writer.flush().await
 }
 
 pub struct StreamConnectionInner<R, W>
@@ -153,9 +144,8 @@ where
     pub local_addr: SipAddr,
     pub remote_addr: SipAddr,
     pub read_half: Mutex<Option<R>>,
-    pub write_half: Mutex<Option<W>>,
-    unread: SyncMutex<Unread>,
-    too_slow: CancellationToken,
+    write_half: SyncMutex<WriteHalf<W>>,
+    serve_task: AtomicWaker,
 }
 
 impl<R, W> StreamConnectionInner<R, W>
@@ -168,9 +158,11 @@ where
             local_addr,
             remote_addr,
             read_half: Mutex::new(Some(read_half)),
-            write_half: Mutex::new(Some(write_half)),
-            unread: SyncMutex::new(Unread::default()),
-            too_slow: CancellationToken::new(),
+            write_half: SyncMutex::new(WriteHalf::Open {
+                writer: write_half,
+                queue: VecDeque::new(),
+            }),
+            serve_task: AtomicWaker::new(),
         }
     }
 
@@ -189,41 +181,63 @@ where
         self.send_raw(&msg.to_bytes()).await
     }
 
+    /// Hands `data` to the connection. `serve_loop` writes what the socket does not take now.
+    /// Data that no longer fits in the write queue ends the connection.
     pub async fn send_raw(&self, data: &[u8]) -> Result<()> {
-        let waiting = Waiting::new(&self.unread);
-        let write = async move {
-            let mut write_half = self.write_half.lock().await;
-            // Dropped before the writer is free for the next message.
-            let _waiting = waiting;
-            // The send before may have given up with half a message written.
-            let writer = match write_half.as_mut() {
-                Some(writer) if !self.too_slow.is_cancelled() => writer,
-                _ => return Err(crate::Error::Error("Connection closed".into())),
-            };
-            writer.write_all(data).await?;
-            writer.flush().await?;
-            Ok(())
+        let mut write_half = self.write_half.lock();
+        let WriteHalf::Open { writer, queue } = &mut *write_half else {
+            return Err(crate::Error::Error("Connection closed".into()));
         };
-        tokio::select! {
-            biased;
-            _ = self.too_slow.cancelled() => Err(crate::Error::Error("Connection closed".into())),
-            result = write => result,
+        if !queue.is_empty() {
+            if queue.len() + data.len() > MAX_WRITE_QUEUE_SIZE {
+                *write_half = WriteHalf::Closed;
+                self.stop_reading();
+                error!(remote = %self.remote_addr, "Closing connection: write queue full");
+                return Err(crate::Error::Error("Write queue full".into()));
+            }
+            // Doubling a non-power-of-two capacity could exceed the limit.
+            if queue.len() + data.len() > queue.capacity()
+                && queue.capacity() > MAX_WRITE_QUEUE_SIZE / 2
+            {
+                queue.reserve_exact(MAX_WRITE_QUEUE_SIZE - queue.len());
+            }
+            queue.extend(data);
+            return Ok(());
+        }
+        queue.extend(data);
+        match unconstrained(write_queued(writer, queue)).now_or_never() {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(e)) => {
+                warn!(remote = %self.remote_addr, error = %e, "Error writing to stream");
+                *write_half = WriteHalf::Failed;
+                self.serve_task.wake();
+                return Err(e.into());
+            }
+            None => self.serve_task.wake(),
+        }
+        Ok(())
+    }
+
+    /// Ends `serve_loop`, or drops the read half if no loop has taken it.
+    fn stop_reading(&self) {
+        self.serve_task.wake();
+        if let Ok(mut read) = self.read_half.try_lock() {
+            read.take();
         }
     }
 
-    fn received_request(&self, len: usize) -> Result<()> {
-        let too_slow = {
-            let mut unread = self.unread.lock();
-            unread.received += (len as u64).max(MIN_REQUEST_SIZE);
-            let oldest = unread.waiting.values().next();
-            oldest.is_some_and(|since| unread.received - since > MAX_UNREAD_REQUEST_BYTES)
-        };
-        if too_slow {
-            self.too_slow.cancel();
-            error!(remote = %self.remote_addr, "Closing connection: peer keeps sending requests without reading");
-            return Err(crate::Error::Error("Peer is not reading".into()));
+    fn poll_writes(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.serve_task.register(cx.waker());
+        let mut half = self.write_half.lock();
+        if let WriteHalf::Open { writer, queue } = &mut *half {
+            let write = unconstrained(write_queued(writer, queue));
+            let Poll::Ready(Err(err)) = core::pin::pin!(write).poll(cx) else {
+                return Poll::Pending;
+            };
+            warn!(remote = %self.remote_addr, error = %err, "Error writing to stream");
+            *half = WriteHalf::Failed;
         }
-        Ok(())
+        Poll::Ready(())
     }
 
     pub async fn serve_loop(
@@ -247,7 +261,23 @@ where
         let mut read_buf = BytesMut::with_capacity(MAX_SIP_MESSAGE_SIZE);
         read_buf.resize(MAX_SIP_MESSAGE_SIZE, 0);
         loop {
-            match read_stream_chunk(&mut read_half, &mut read_buf, idle_timeout).await {
+            let (chunk, is_last) = tokio::select! {
+                chunk = read_stream_chunk(&mut read_half, &mut read_buf, idle_timeout) => {
+                    (chunk, matches!(*self.write_half.lock(), WriteHalf::Failed))
+                }
+                _ = poll_fn(|cx| self.poll_writes(cx)) => {
+                    if matches!(*self.write_half.lock(), WriteHalf::Closed) {
+                        break;
+                    }
+                    // After a write error, one last read delivers input that is already available.
+                    let read = read_stream_chunk(&mut read_half, &mut read_buf, Duration::ZERO);
+                    let Some(chunk) = unconstrained(read).now_or_never() else {
+                        break;
+                    };
+                    (chunk, true)
+                }
+            };
+            match chunk {
                 StreamRead::Idle => {
                     warn!(
                         local = %self.local_addr,
@@ -264,15 +294,12 @@ where
                 StreamRead::Data(Ok(n)) => {
                     buffer.extend_from_slice(&read_buf[0..n]);
 
-                    let mut remaining = buffer.len();
                     while let Some(msg) = codec.decode(&mut buffer)? {
-                        let len = remaining - buffer.len();
-                        remaining = buffer.len();
+                        if matches!(*self.write_half.lock(), WriteHalf::Closed) {
+                            return Ok(());
+                        }
                         match msg {
                             SipCodecType::Message(sip_msg) => {
-                                if matches!(sip_msg, SipMessage::Request(_)) {
-                                    self.received_request(len)?;
-                                }
                                 info!(src = %remote_addr, raw_message = ?sip_msg.to_string(), "received message");
                                 let remote_socket_addr = remote_addr.get_socketaddr()?;
                                 let sip_msg = SipConnection::update_msg_received(
@@ -291,7 +318,7 @@ where
                                 }
                             }
                             SipCodecType::KeepaliveRequest => {
-                                self.send_raw(KEEPALIVE_RESPONSE).await?;
+                                let _ = self.send_raw(KEEPALIVE_RESPONSE).await;
                             }
                             SipCodecType::KeepaliveResponse => {}
                         }
@@ -302,20 +329,28 @@ where
                     break;
                 }
             }
+            if is_last {
+                break;
+            }
         }
         Ok(())
     }
 
     pub async fn close(&self) -> Result<()> {
-        let mut write_half = self.write_half.lock().await;
-        // TLS shutdown would wait for the peer to read the buffered data.
-        if self.too_slow.is_cancelled() {
-            *write_half = None;
-        }
-        if let Some(writer) = write_half.as_mut() {
-            writer.shutdown().await.map_err(|e| {
-                crate::Error::Error(format!("Failed to shutdown write half: {}", e))
-            })?;
+        let half = core::mem::replace(&mut *self.write_half.lock(), WriteHalf::Closed);
+        self.stop_reading();
+        if let WriteHalf::Open {
+            mut writer,
+            mut queue,
+        } = half
+        {
+            let shutdown = async {
+                write_queued(&mut writer, &mut queue).await?;
+                writer.shutdown().await
+            };
+            if let Some(result) = unconstrained(shutdown).now_or_never() {
+                result?;
+            }
         }
         Ok(())
     }
@@ -327,8 +362,10 @@ pub trait StreamConnection: Send + Sync + 'static {
     fn get_remote_addr(&self) -> &SipAddr;
     async fn send_message(&self, msg: SipMessage) -> Result<()>;
     async fn send_raw(&self, data: &[u8]) -> Result<()>;
-    /// Serve the connection until the peer closes, an error occurs, or no
-    /// bytes arrive for `idle_timeout` (`Duration::ZERO` = wait forever).
+    /// Read requests and write what the socket did not take at once, until
+    /// the peer closes, `close` is called, the write queue is full, an error
+    /// occurs, or no bytes arrive for `idle_timeout` (`Duration::ZERO` = wait
+    /// forever).
     async fn serve_loop(&self, sender: TransportSender, idle_timeout: Duration) -> Result<()>;
     async fn close(&self) -> Result<()>;
 }
@@ -381,6 +418,43 @@ mod tests {
     use crate::transport::connection::{KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE};
     use bytes::BytesMut;
     use tokio_util::codec::Decoder;
+
+    struct NoMoreReads;
+
+    impl AsyncRead for NoMoreReads {
+        fn poll_read(
+            self: core::pin::Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            panic!("read again after the last read")
+        }
+    }
+
+    #[tokio::test]
+    async fn write_error_delivers_pending_request_then_stops() -> Result<()> {
+        use tokio::{io::AsyncReadExt, sync::mpsc::unbounded_channel};
+        let (addr, conn) = crate::transport::tests::test_stream_write::test_connection().await?;
+        let pending = [KEEPALIVE_REQUEST, &invite_bytes("")].concat();
+        let (write, receiver) = tokio::io::duplex(1);
+        let read = AsyncReadExt::chain(std::io::Cursor::new(pending), NoMoreReads);
+        let stream = StreamConnectionInner::new(addr.clone(), addr, read, write);
+        stream.send_raw(b"ab").await?;
+        drop(receiver);
+        poll_fn(|cx| stream.poll_writes(cx)).await;
+        assert!(stream.send_raw(b"late").await.is_err());
+
+        let (sender, mut events) = unbounded_channel();
+        stream
+            .serve_loop(sender, conn, Duration::ZERO)
+            .now_or_never()
+            .expect("waited for more input")?;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(TransportEvent::Incoming(SipMessage::Request(_), ..))
+        ));
+        Ok(())
+    }
 
     fn make_codec() -> SipCodec {
         SipCodec::new()

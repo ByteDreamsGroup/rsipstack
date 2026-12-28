@@ -600,6 +600,9 @@ impl EndpointInner {
                                 return Ok(());
                             }
 
+                            if connection.is_reliable() {
+                                return connection.send(last_message, None).await;
+                            }
                             let dest_uri = last_req.destination();
                             let dest = match SipAddr::try_from(&dest_uri).ok() {
                                 Some(addr)

@@ -39,8 +39,8 @@ pub enum TransactionCommand {
         status: StatusCode,
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
-        /// Notifies the caller once `tx.respond(...)` has flushed the response
-        /// onto the transport, preventing follow-up in-dialog requests (e.g.
+        /// Notifies the caller once `tx.respond(...)` has handed the response
+        /// to the transport or failed, preventing follow-up in-dialog requests (e.g.
         /// REFER `NOTIFY`) from racing ahead of `202 Accepted` on the wire.
         flushed: Option<crate::platform::BoundedSender<()>>,
     },
@@ -87,10 +87,11 @@ impl TransactionHandle {
             .await
     }
 
-    /// Send a status reply and wait until the server transaction has flushed
-    /// the response onto the transport. Use this before sending a follow-up
-    /// in-dialog request (e.g. `NOTIFY` after `REFER` `202 Accepted`) so the
-    /// follow-up cannot race ahead of the reply on the wire.
+    /// Send a status reply and wait until the server transaction has handed
+    /// the response to the transport or given up on it. Use this before
+    /// sending a follow-up in-dialog request (e.g. `NOTIFY` after `REFER`
+    /// `202 Accepted`) so the follow-up cannot race ahead of the reply on the
+    /// wire.
     pub async fn reply_and_wait(
         &self,
         status: StatusCode,
@@ -99,9 +100,9 @@ impl TransactionHandle {
     }
 
     /// Send a response with optional headers/body and wait until the server
-    /// transaction has flushed it onto the transport. When this returns, any
-    /// target refresh accepted by the response is already in effect for the
-    /// next in-dialog request.
+    /// transaction has handed it to the transport or given up on it. When this
+    /// returns, any target refresh accepted by the response is already in
+    /// effect for the next in-dialog request.
     pub async fn respond_and_wait(
         &self,
         status: StatusCode,

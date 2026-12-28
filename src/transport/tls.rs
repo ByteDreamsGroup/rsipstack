@@ -470,7 +470,7 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 struct TokioSeamStream {
     inner: Arc<dyn crate::platform::tls::TlsStream>,
     recv_fut: Option<BoxFuture<Result<Vec<u8>>>>,
-    send_fut: Option<BoxFuture<Result<()>>>,
+    send_fut: Option<BoxFuture<Result<usize>>>,
     shutdown_fut: Option<BoxFuture<Result<()>>>,
     chunk: alloc::collections::VecDeque<u8>,
 }
@@ -535,14 +535,17 @@ impl tokio::io::AsyncWrite for TokioSeamStream {
         if this.send_fut.is_none() {
             let inner = this.inner.clone();
             let data = buf.to_vec();
-            this.send_fut = Some(Box::pin(async move { inner.send_all(data).await }));
+            this.send_fut = Some(Box::pin(async move {
+                let len = data.len();
+                inner.send_all(data).await?;
+                Ok(len)
+            }));
         }
         match this.send_fut.as_mut().unwrap().as_mut().poll(cx) {
-            Poll::Ready(Ok(())) => {
+            Poll::Ready(result) => {
                 this.send_fut = None;
-                Poll::Ready(Ok(buf.len()))
+                Poll::Ready(result.map_err(seam_io_err))
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(seam_io_err(e))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -976,6 +979,30 @@ mod platform_seam_tests {
         fn local_addr(&self) -> Result<SocketAddr> {
             Ok(self.local)
         }
+    }
+
+    #[tokio::test]
+    async fn pending_platform_write_keeps_its_original_length() -> Result<()> {
+        use futures::FutureExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let tcp = TcpStream::connect(listener.local_addr()?).await?;
+        let (mut peer, local) = listener.accept().await?;
+        let backend = Arc::new(MockStream {
+            inner: tcp.into(),
+            local,
+        });
+        let mut stream = TokioSeamStream::new(backend.clone());
+        let held = backend.inner.lock().await;
+        assert!(stream.write(b"abc").now_or_never().is_none());
+        drop(held);
+        let queued = b"abcdef";
+        let sent = stream.write(queued).await?;
+        assert_eq!(sent, 3);
+        stream.write_all(&queued[sent..]).await?;
+        let mut buf = [0; 6];
+        peer.read_exact(&mut buf).await?;
+        assert_eq!(&buf, queued);
+        Ok(())
     }
 
     #[tokio::test]
