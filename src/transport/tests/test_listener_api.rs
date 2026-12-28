@@ -112,8 +112,7 @@ async fn test_websocket_listener_closed_on_cancel() -> Result<()> {
 }
 
 #[cfg(feature = "rustls")]
-#[tokio::test]
-async fn test_tls_listener_closed_on_cancel() -> Result<()> {
+async fn tls_listener(addr: SocketAddr) -> Result<SipConnection> {
     use crate::transport::{TlsConfig, TlsListenerConnection};
 
     let (cert, key) = super::test_tls_reload::generate_test_cert("localhost")?;
@@ -122,10 +121,57 @@ async fn test_tls_listener_closed_on_cancel() -> Result<()> {
         key: Some(key.into_bytes()),
         ..Default::default()
     };
+    Ok(TlsListenerConnection::new(addr, None, config).await?.into())
+}
+
+#[cfg(feature = "rustls")]
+#[tokio::test]
+async fn test_tls_listener_closed_on_cancel() -> Result<()> {
     let addr = free_port();
-    let listener = TlsListenerConnection::new(addr, None, config).await?;
-    assert_listener_closed_on_cancel(listener.into(), addr).await;
+    assert_listener_closed_on_cancel(tls_listener(addr).await?, addr).await;
     Ok(())
+}
+
+async fn assert_handshake_timeout(listener: SipConnection, addr: SocketAddr) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let cancel = CancellationToken::new();
+    let layer = TransportLayer::new(cancel.clone());
+    layer.add_transport(listener);
+    layer.serve_listens().await?;
+    let mut client = tokio::net::TcpStream::connect(addr).await?;
+    tokio::time::pause();
+    let mut buf = [0];
+    assert!(
+        tokio::time::timeout(Duration::from_secs(9), client.read(&mut buf))
+            .await
+            .is_err()
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    let n = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
+        .await
+        .expect("listener closes silent connection")?;
+    assert_eq!(n, 0);
+    cancel.cancel();
+    Ok(())
+}
+
+#[cfg(feature = "websocket")]
+#[tokio::test]
+async fn test_websocket_handshake_timeout() -> Result<()> {
+    let addr = free_port();
+    let listener = WebSocketListenerConnection::new(addr, None, false).await?;
+    assert_handshake_timeout(listener.into(), addr).await
+}
+
+#[cfg(feature = "rustls")]
+#[tokio::test]
+async fn test_tls_handshake_timeout() -> Result<()> {
+    #[cfg(all(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let addr = free_port();
+    assert_handshake_timeout(tls_listener(addr).await?, addr).await
 }
 
 /// A listener on `::` accepts IPv4 clients too; their connections have the

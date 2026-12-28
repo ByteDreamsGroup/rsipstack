@@ -6,7 +6,7 @@ use super::{
 };
 use crate::platform::CancellationToken;
 use crate::sip::SipMessage;
-use crate::transport::tcp_listener::{accept_or_cancelled, set_tcp_options};
+use crate::transport::tcp_listener::{accept_or_cancelled, set_tcp_options, HANDSHAKE_TIMEOUT};
 use crate::{error::Error, transport::transport_layer::TransportLayerInnerRef, Result};
 use core::future::Future;
 use core::pin::Pin;
@@ -376,9 +376,15 @@ impl TlsListenerConnection {
 
                 crate::platform::spawn(async move {
                     // Perform TLS handshake
-                    let tls_stream = match acceptor_clone.accept(stream).await {
-                        Ok(stream) => stream,
-                        Err(e) => {
+                    let handshake = acceptor_clone.accept(stream);
+                    let tls_stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Err(_) => {
+                            warn!(remote = %remote_addr, "TLS handshake timed out");
+                            return;
+                        }
+                        Ok(Err(e)) => {
                             warn!(error = %e, "TLS handshake failed");
                             return;
                         }
