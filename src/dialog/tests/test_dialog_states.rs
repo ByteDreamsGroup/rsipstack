@@ -808,7 +808,7 @@ fn peer_tag_parameters() {
         ("", false),
         ("x;tag=y", false),
         ("\"x\"", false),
-        ("a b", false),
+        ("private-value bad", false),
         ("a,b", false),
         ("a<b", false),
         ("a>b", false),
@@ -836,6 +836,12 @@ fn peer_tag_parameters() {
                         TransactionRole::Client
                     },
                 ))
+                .inspect_err(|err| {
+                    let message = err.to_string();
+                    assert!(message.contains(name));
+                    assert!(value.is_empty() || !message.contains(value));
+                    assert!(!message.contains("private-value"));
+                })
                 .ok(),
                 _ => None,
             });
@@ -847,7 +853,7 @@ fn peer_tag_parameters() {
         }
     }
     for name in ["From", "To"] {
-        for extra in [";tag", ";tag;tag=t", ";tag=t;tag"] {
+        for extra in [";tag", ";tag;tag=hidden", ";tag=hidden;tag"] {
             let mut req = create_invite_request("local", "local", "tags");
             let address = format!("<sip:peer@example.org>{extra}");
             req.headers.unique_push(if name == "From" {
@@ -855,13 +861,21 @@ fn peer_tag_parameters() {
             } else {
                 Header::To(address.into())
             });
-            assert!(DialogId::try_from((&req, TransactionRole::Server)).is_err());
+            let error = DialogId::try_from((&req, TransactionRole::Server)).unwrap_err();
+            assert!(error.to_string().contains(name));
+            assert!(!error.to_string().contains("hidden"));
         }
     }
     for extra in ["From", "f", "To", "t"] {
         let wire = format!("INVITE sip:a@example.org SIP/2.0\r\nFrom: <sip:b@example.org>\r\nTo: <sip:a@example.org>\r\n{extra}: <sip:b@example.org>;tag=hidden\r\nCall-ID: tags\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n");
         let req = Request::try_from(wire.as_str()).unwrap();
         let error = DialogId::try_from((&req, TransactionRole::Server)).unwrap_err();
+        let name = if matches!(extra, "From" | "f") {
+            "From"
+        } else {
+            "To"
+        };
+        assert!(error.to_string().contains(name));
         assert!(!error.to_string().contains("hidden"));
     }
 }

@@ -60,32 +60,31 @@ pub struct DialogId {
 
 fn header_tag(message: &impl HeadersExt, from: bool) -> Result<Option<String>> {
     use crate::sip::{prelude::ToTypedHeader, Header, Param};
-    let mut headers = message
-        .headers()
-        .iter()
-        .filter(|h| matches!((from, h), (true, Header::From(_)) | (false, Header::To(_))));
-    let header = headers
+    let name = if from { "From" } else { "To" };
+    let mut headers = message.headers().iter().filter_map(|h| match (from, h) {
+        (true, Header::From(h)) => Some(h.typed().map(|h| h.params)),
+        (false, Header::To(h)) => Some(h.typed().map(|h| h.params)),
+        _ => None,
+    });
+    let params = headers
         .next()
-        .ok_or_else(|| Error::Error("missing dialog header".into()))?;
+        .ok_or_else(|| Error::Error(format!("missing {name} header")))?
+        .map_err(|_| Error::Error(format!("invalid {name} header")))?;
     if headers.next().is_some() {
-        return Err(Error::Error("repeated dialog header".into()));
+        return Err(Error::Error(format!("repeated {name} header")));
     }
-    let params = match header {
-        Header::From(h) => h.typed()?.params,
-        Header::To(h) => h.typed()?.params,
-        _ => unreachable!(),
-    };
     let mut tag = None;
     for param in params {
         match param {
             Param::Tag(t) => {
-                t.check()?;
+                t.check()
+                    .map_err(|_| Error::Error(format!("invalid {name} tag")))?;
                 if tag.replace(t.to_string()).is_some() {
-                    return Err(Error::Error("repeated tag".into()));
+                    return Err(Error::Error(format!("repeated {name} tag")));
                 }
             }
-            Param::Other(name, None) if name.eq_ignore_ascii_case("tag") => {
-                return Err(Error::Error("bare tag".into()))
+            Param::Other(key, None) if key.eq_ignore_ascii_case("tag") => {
+                return Err(Error::Error(format!("bare {name} tag")))
             }
             _ => {}
         }

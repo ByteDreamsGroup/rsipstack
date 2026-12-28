@@ -10,10 +10,11 @@ pub(super) struct DialogIdentity {
 }
 
 enum Peer {
+    // An empty remote tag means the peer is not known yet.
     Awaited {
         others: BTreeMap<String, RemoteSequence>,
     },
-    // A peer without a final tag may still use its provisional tag.
+    // An empty remote tag means no final tag. The peer may still use its provisional tag.
     Settled {
         early: Option<String>,
     },
@@ -138,9 +139,7 @@ mod tests {
             ("0 =", vec!["", "0"]),
             ("t -", vec![]),
             ("=", vec![""]),
-            ("t refused", vec!["t"]),
             ("= u restart", vec![""]),
-            ("t ended -", vec![]),
             ("restored", vec![""]),
             ("server", vec!["t"]),
         ] {
@@ -151,7 +150,6 @@ mod tests {
                     "restart" => seq = id.restart(seq),
                     "restored" => id = DialogIdentity::settled(request("")),
                     "server" => id = DialogIdentity::settled(request("t")),
-                    "refused" | "ended" => (),
                     "-" => seq = id.hear("", seq),
                     _ if event.starts_with('=') => seq = id.settle(&event[1..], seq),
                     _ if event.starts_with('+') => id.fork_answered(&event[1..]),

@@ -918,7 +918,7 @@ fn peer_replaces_parameters() {
         ("a@b", true),
         ("", false),
         ("\"x\"", false),
-        ("a b", false),
+        ("private-value bad", false),
         ("x,y", false),
         ("x<y", false),
         ("x>y", false),
@@ -945,7 +945,8 @@ fn peer_replaces_parameters() {
                 }
                 Err(e) => {
                     assert!(!valid, "{value:?}");
-                    assert!(!e.to_string().contains("ours"));
+                    assert!(!e.to_string().contains("private-value"));
+                    assert!(value.is_empty() || !e.to_string().contains(value));
                 }
             }
         }

@@ -9,7 +9,7 @@ use crate::dialog::dialog_layer::DialogLayerInner;
 use crate::platform::mpsc::{error, unbounded_channel};
 use crate::platform::sync::Mutex;
 use crate::platform::sync::RwMap;
-use crate::platform::CancellationToken;
+use crate::platform::{CancellationToken, Instant};
 use crate::prelude::*;
 use crate::sip::{prelude::HeadersExt, SipMessage};
 use crate::{
@@ -132,7 +132,8 @@ pub struct EndpointInner {
     pub timers: Timer<TransactionTimer>,
     pub transport_layer: TransportLayer,
     pub finished_transactions: RwMap<TransactionKey, Option<SipMessage>>,
-    pub(crate) finished_invite_acks: RwMap<TransactionKey, super::ack_cache::AckCache>,
+    pub(crate) finished_invite_acks:
+        RwMap<TransactionKey, (Option<Instant>, super::ack_cache::AckCache)>,
     pub transactions: RwMap<TransactionKey, TransactionEventSender>,
     pub(crate) record_receipt_times: core::sync::atomic::AtomicBool,
     pub(crate) receipt_times: RwMap<TransactionKey, Arc<super::receipt::ReceiptTimes>>,
@@ -532,7 +533,10 @@ impl EndpointInner {
                     // A finished INVITE may have acknowledged several forks.
                     // Never rewrite one fork's ACK to stand in for another.
                     let cached = self.finished_invite_acks.with(|caches| {
-                        caches.get(&key).map(|cache| {
+                        caches.get(&key).map(|(deadline, cache)| {
+                            if deadline.is_some_and(|end| end <= Instant::now()) {
+                                return None;
+                            }
                             super::ack_cache::response_key(resp)
                                 .ok()
                                 .and_then(|identity| cache.get(&identity))
@@ -776,18 +780,26 @@ impl EndpointInner {
     }
 
     pub fn detach_transaction(&self, key: &TransactionKey, last_message: Option<SipMessage>) {
+        self.detach_transaction_at(key, last_message, None);
+    }
+
+    pub(super) fn detach_transaction_at(
+        &self,
+        key: &TransactionKey,
+        last_message: Option<SipMessage>,
+        deadline: Option<Instant>,
+    ) {
         trace!(%key, "detach transaction");
         if last_message.is_none() {
             self.legacy_ack_tags.remove(key);
         }
         if let Some(msg) = last_message {
-            self.timers.timeout(
-                self.option.t1x64,
-                TransactionTimer::TimerCleanup(key.clone()), // maybe use TimerK ???
-            );
-
             // Publish the response before removal so a repeat cannot miss both tables.
             self.finished_transactions.insert(key.clone(), Some(msg));
+            self.timers.timeout_at(
+                deadline.unwrap_or_else(|| Instant::now() + self.option.t1x64),
+                TransactionTimer::TimerCleanup(key.clone()),
+            );
         }
         self.receipt_times.remove(key);
         self.transactions.remove(key);

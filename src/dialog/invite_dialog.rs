@@ -56,7 +56,7 @@ impl Drop for InitialAckGuard {
 #[derive(PartialEq)]
 enum Answerer {
     Tag(Option<String>),
-    Faulty(String),
+    Faulty(Vec<String>),
 }
 
 impl Answerer {
@@ -68,7 +68,15 @@ impl Answerer {
         }
         Some(match super::to_tag(resp) {
             Ok(tag) => Self::Tag(tag),
-            Err(_) => Self::Faulty(resp.to_header().ok()?.value().to_string()),
+            Err(_) => Self::Faulty(
+                resp.headers
+                    .iter()
+                    .filter_map(|h| match h {
+                        Header::To(to) => Some(to.value().to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
         })
     }
 }
@@ -351,9 +359,8 @@ impl InviteDialog {
         });
     }
 
-    /// End the session a 2xx to a cancelled INVITE established: the CANCEL
-    /// had no effect on it (RFC 3261 §9.1, §15). The transaction ACKs the
-    /// 2xx (unless `auto_ack_2xx` is off), then a BYE follows.
+    /// A 2xx after cancellation, after teardown or with a faulty tag still
+    /// needs a BYE after the ACK (RFC 3261 §9.1, §15).
     pub(super) fn bye_2xx_of_cancelled(&self, resp: Response) {
         let dialog = self.clone();
         crate::platform::spawn_detached(async move {
@@ -514,16 +521,7 @@ impl InviteDialog {
                         // the transition for a cancel() racing this one.
                         self.send_deferred_cancel();
                         if let Ok(Some(tag)) = super::to_tag(&resp) {
-                            let tag_changed = self.inner.update_peer(|id, seq| id.hear(&tag, seq));
-                            // RFC 3261 §12.1.2 / RFC 3262 §4: establish (or refresh
-                            // when the To tag changes) the early dialog route set
-                            // from Record-Route so PRACK and early UPDATE traverse
-                            // the proxy chain. Keep an already-learned early route
-                            // set if a later provisional in the same early dialog
-                            // omits Record-Route.
-                            if tag_changed || !resp.record_route_headers().is_empty() {
-                                self.inner.update_route_set_from_response(&resp);
-                            }
+                            self.inner.hear_provisional(&tag, &resp);
                         }
                         let prack = if resp.header_contains_token("Require", "100rel") {
                             let guard = self.inner.outgoing.lock().await;
@@ -644,21 +642,18 @@ impl InviteDialog {
             .ok_or_else(|| crate::Error::Error("missing Contact header".into()))
     }
 
-    /// End the session a 2xx established after we cancelled the INVITE.
-    ///
-    /// A CANCEL that crosses a 2xx has no effect on the INVITE (RFC 3261
-    /// §9.1, §15), so the UAC has to send a BYE once the 2xx is ACKed. The
-    /// dialog was already abandoned, so no `Confirmed` state is reported.
+    /// End a session we cannot keep without publishing Confirmed. The
+    /// INVITE was cancelled, the dialog ended or the tag was faulty.
     pub(super) async fn bye_2xx_after_cancel(&self, resp: &Response) -> Result<()> {
         let Ok(tag) = super::to_tag(resp) else {
             return self.inner.bye_forked_branch(resp).await;
         };
         let contact = Self::contact_uri(resp)?;
-        self.inner.update_route_set_from_response(resp);
-        self.inner
-            .set_remote_target(contact, Some(resp.contact_header()?.clone()));
-        self.inner
-            .update_peer(|id, seq| id.hear(tag.as_deref().unwrap_or_default(), seq));
+        {
+            let _state = self.inner.state.lock();
+            self.inner
+                .apply_answer(resp, tag.as_deref().unwrap_or_default(), contact, false);
+        }
         self.inner.send_cleanup_bye().await?;
         Ok(())
     }
@@ -1253,7 +1248,7 @@ impl InviteDialog {
             TransactionRole::Server => TerminatedReason::UacBye,
             TransactionRole::Client => TerminatedReason::UasBye,
         };
-        self.inner.terminate_from_remote_bye(self.id(), reason, tx);
+        self.inner.terminate_from_remote_bye(reason, tx);
         tx.reply(StatusCode::OK).await?;
         Ok(())
     }

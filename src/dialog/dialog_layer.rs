@@ -700,7 +700,7 @@ impl DialogLayer {
         }
     }
 
-    /// Match a received Replaces (RFC 3891 §3). A from-tag of 0 can
+    /// Match a received Replaces (RFC 3891 §3). A from-tag of 0 (§6.1) can
     /// identify a literal 0 or a peer without a tag. Ambiguous matches fail.
     pub fn match_replaces(&self, replaces: &crate::sip::typed::Replaces) -> Option<Dialog> {
         let id = DialogId::from(replaces);

@@ -420,21 +420,34 @@ async fn peer_fork_answers() -> crate::Result<()> {
         } else {
             assert!(call.out.is_empty() && !call.owns(""));
         }
+        let (sender, mut proxy) = unbounded_channel();
+        let (_incoming, receiver) = unbounded_channel();
+        let addr = crate::transport::SipAddr::try_from(&Uri::try_from("sip:127.0.0.1:5061")?)?;
+        let conn = ChannelConnection::create_connection(receiver, sender, addr, None).await?;
+        call.layer
+            .endpoint
+            .transport_layer
+            .add_connection(conn.into());
         let mut b = call.answer(StatusCode::OK, second);
         b.headers
-            .push(Header::RecordRoute("<sip:proxy@127.0.0.1:5060;lr>".into()));
+            .push(Header::RecordRoute("<sip:proxy@127.0.0.1:5061;lr>".into()));
         call.deliver(b.clone()).await;
         call.sent(Method::Ack).await;
-        let bye = call.sent(Method::Bye).await;
+        tokio::task::yield_now().await;
+        let TransportEvent::Incoming(SipMessage::Request(bye), _, _) = proxy.try_recv().unwrap()
+        else {
+            panic!("expected BYE at the second proxy");
+        };
+        assert_eq!(bye.method, Method::Bye);
         assert_eq!(bye.to_header()?.value(), b.to_header()?.value());
         assert_eq!(
             bye.route_header().unwrap().value(),
-            "<sip:proxy@127.0.0.1:5060;lr>"
+            "<sip:proxy@127.0.0.1:5061;lr>"
         );
         call.deliver(b).await;
         call.sent(Method::Ack).await;
         tokio::task::yield_now().await;
-        assert!(call.out.is_empty());
+        assert!(call.out.is_empty() && proxy.is_empty());
     }
     Ok(())
 }
@@ -534,5 +547,132 @@ async fn peer_answer_after_early_bye() -> crate::Result<()> {
     call.sent(Method::Ack).await;
     let bye = call.sent(Method::Bye).await;
     assert!(bye.to_header()?.tag()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_termination_publishes_the_registered_id() -> crate::Result<()> {
+    use crate::dialog::dialog::{DialogState, TerminatedReason};
+    let mut call = Call::new().await?;
+    call.provisional(";tag=t").await;
+    let stale = DialogState::Terminated(call.dialog.id(), TerminatedReason::UasBye);
+    call.deliver(call.answer(StatusCode::OK, "")).await;
+    call.pending.as_mut().now_or_never().unwrap()?;
+    let registered = call.dialog.id();
+    assert!(registered.remote_tag.is_empty());
+    while call.states.try_recv().is_ok() {}
+    call.dialog.inner.transition(stale);
+    assert_eq!(call.dialog.state().id(), &registered);
+    let event = call.states.try_recv().unwrap();
+    assert_eq!(event.id(), &registered);
+    assert!(call.layer.get_dialog(&registered).is_some());
+    call.layer.remove_dialog(event.id());
+    assert!(call.layer.get_dialog(&registered).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_late_update_after_invite_retry() -> crate::Result<()> {
+    let mut call = Call::new().await?;
+    call.deliver(call.answer(StatusCode::SessionProgress, ";tag=t"))
+        .await;
+    assert!(call.pending.as_mut().now_or_never().is_none());
+    let dialog = call.dialog.clone();
+    let mut update = core::pin::pin!(dialog.update(None, None));
+    assert!(update.as_mut().now_or_never().is_none());
+    let request = call.sent(Method::Update).await;
+    assert!(request.to_header()?.value().ends_with(";tag=t"));
+    let mut challenge = call.answer(StatusCode::ProxyAuthenticationRequired, ";tag=proxy");
+    challenge.headers.push(Header::ProxyAuthenticate(
+        r#"Digest realm="example.com", nonce="nonce", algorithm=MD5"#.into(),
+    ));
+    call.deliver(challenge).await;
+    assert!(call.pending.as_mut().now_or_never().is_none());
+    call.sent(Method::Ack).await;
+    assert!(call.pending.as_mut().now_or_never().is_none());
+    call.invite = call.sent(Method::Invite).await;
+    call.deliver(call.answer(StatusCode::OK, "")).await;
+    call.pending.as_mut().now_or_never().unwrap()?;
+    call.sent(Method::Ack).await;
+    while call.states.try_recv().is_ok() {}
+    let mut foreign =
+        call.layer
+            .endpoint
+            .make_response(&request, StatusCode::SessionProgress, None);
+    foreign
+        .headers
+        .unique_push(Header::To("<sip:bob@127.0.0.1>;tag=other".into()));
+    call.deliver(foreign).await;
+    assert!(update.as_mut().now_or_never().is_none());
+    assert!(call.states.try_recv().is_err());
+    let mut late = call
+        .layer
+        .endpoint
+        .make_response(&request, StatusCode::OK, None);
+    late.headers
+        .unique_push(Header::Contact("<sip:early@127.0.0.1:5060>".into()));
+    call.deliver(late).await;
+    assert!(update.as_mut().now_or_never().unwrap()?.is_some());
+    let mut bye = core::pin::pin!(dialog.bye());
+    assert!(bye.as_mut().now_or_never().is_none());
+    assert_eq!(call.sent(Method::Bye).await.uri.user(), Some("answered"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_fork_bye_retry_has_its_own_sequence() -> crate::Result<()> {
+    for tag in [";tag=fork", ""] {
+        let mut call = Call::new().await?;
+        call.deliver(call.answer(StatusCode::OK, ";tag=kept")).await;
+        call.pending.as_mut().now_or_never().unwrap()?;
+        call.sent(Method::Ack).await;
+        let dialog = call.dialog.clone();
+        let mut update = core::pin::pin!(dialog.update(None, None));
+        assert!(update.as_mut().now_or_never().is_none());
+        let request = call.sent(Method::Update).await;
+        let next = request.cseq_header()?.seq()? + 1;
+        call.deliver(
+            call.layer
+                .endpoint
+                .make_response(&request, StatusCode::OK, None),
+        )
+        .await;
+        update.as_mut().now_or_never().unwrap()?;
+        call.deliver(call.answer(StatusCode::OK, tag)).await;
+        call.sent(Method::Ack).await;
+        let bye = call.sent(Method::Bye).await;
+        assert_eq!(bye.cseq_header()?.seq()?, next);
+        assert_eq!(dialog.inner.get_local_seq(), next - 1);
+        let mut challenge =
+            call.layer
+                .endpoint
+                .make_response(&bye, StatusCode::ProxyAuthenticationRequired, None);
+        challenge.headers.push(Header::ProxyAuthenticate(
+            r#"Digest realm="example.com", nonce="nonce", algorithm=MD5"#.into(),
+        ));
+        call.deliver(challenge).await;
+        assert_eq!(call.sent(Method::Bye).await.cseq_header()?.seq()?, next + 1);
+        let mut kept = core::pin::pin!(dialog.bye());
+        assert!(kept.as_mut().now_or_never().is_none());
+        assert_eq!(call.sent(Method::Bye).await.cseq_header()?.seq()?, next);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_faulty_answers_differ_in_the_second_to() -> crate::Result<()> {
+    let mut call = Call::new().await?;
+    call.deliver(call.answer(StatusCode::OK, ";tag=kept")).await;
+    call.pending.as_mut().now_or_never().unwrap()?;
+    call.sent(Method::Ack).await;
+    for tag in ["a", "b"] {
+        let mut answer = call.answer(StatusCode::OK, ";tag=t");
+        answer
+            .headers
+            .push(Header::To(format!("<sip:bob@127.0.0.1>;tag={tag}").into()));
+        call.deliver(answer).await;
+        call.sent(Method::Ack).await;
+        call.sent(Method::Bye).await;
+    }
     Ok(())
 }

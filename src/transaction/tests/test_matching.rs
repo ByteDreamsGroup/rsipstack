@@ -744,3 +744,73 @@ async fn endpoint_routes_cancel_response_to_client_cancel_only() {
         Ok(TransactionEvent::Received(_, _))
     ));
 }
+
+#[tokio::test]
+async fn queued_final_without_connection_survives_for_repeat() -> crate::Result<()> {
+    for (verb, status) in [
+        (Method::Invite, StatusCode::OK),
+        (Method::Invite, StatusCode::BusyHere),
+        (Method::Options, StatusCode::OK),
+    ] {
+        let ep = EndpointBuilder::new().build().inner;
+        let req = method(request("z9hG4bK-queued"), verb);
+        let mut tx = Transaction::new_server(server(&req), req.clone(), ep.clone(), None);
+        let response = ep.make_response(&req, status, None);
+        assert!(tx.respond(response.clone()).await.is_err());
+        assert!(tx.last_response.is_none());
+        tx.dispatch_event(TransactionEvent::Respond(response.clone()))
+            .await;
+        let (conn, addr, mut out) = channel().await;
+        ep.on_received_message(req.into(), conn, &addr).await?;
+        let TransportEvent::Incoming(SipMessage::Response(repeat), _, _) = out.try_recv().unwrap()
+        else {
+            panic!("expected the queued final response");
+        };
+        assert_eq!(repeat.status_code, response.status_code);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn successful_acks_end_at_timer_m() -> crate::Result<()> {
+    use crate::transaction::TransactionTimer;
+    for tag in ["", ";tag=b"] {
+        for early_drop in [false, true] {
+            let ep = EndpointBuilder::new().build().inner;
+            let req = request("z9hG4bK-timer-m");
+            let key = client(&req);
+            let (conn, addr, mut out) = channel().await;
+            let mut tx =
+                Transaction::new_client(key.clone(), req.clone(), ep.clone(), Some(conn.clone()));
+            tx.send().await?;
+            out.try_recv().unwrap();
+            let mut ok = ep.make_response(&req, StatusCode::OK, None);
+            ok.headers
+                .unique_push(headers::To::new(format!("<sip:b@example.com>{tag}")).into());
+            ok.headers
+                .push(headers::Contact::new("<sip:b@127.0.0.1:5060>").into());
+            ep.on_received_message(ok.clone().into(), conn.clone(), &addr)
+                .await?;
+            assert!(tx.receive().await.is_some());
+            out.try_recv().unwrap();
+            let deadline = ep.timers.next_deadline().unwrap();
+            if early_drop {
+                drop(tx);
+                ep.on_received_message(ok.clone().into(), conn.clone(), &addr)
+                    .await?;
+                out.try_recv().unwrap();
+                assert_eq!(ep.timers.next_deadline(), Some(deadline));
+            } else {
+                tx.dispatch_event(TransactionEvent::Timer(TransactionTimer::TimerM(
+                    key.clone(),
+                )))
+                .await;
+                assert!(ep.finished_transactions.get(&key).is_none());
+                assert!(ep.finished_invite_acks.get(&key).is_none());
+                ep.on_received_message(ok.into(), conn, &addr).await?;
+                assert!(out.is_empty());
+            }
+        }
+    }
+    Ok(())
+}

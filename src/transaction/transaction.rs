@@ -197,6 +197,7 @@ pub struct Transaction {
     pub timer_k: Option<u64>, // server invite only
     pub timer_g: Option<u64>, // server invite only (non-2xx final response retransmits per RFC 6026 §7.1)
     pub timer_l: Option<u64>, // server invite only (Accepted-state 64*T1 per RFC 6026 §7.1)
+    timer_m_deadline: Option<Instant>,
     pub timer_m: Option<u64>, // client invite only (Accepted-state 64*T1 per RFC 6026 §7.2)
     pub(crate) original_received_at: Option<crate::dialog::lifecycle::LifecycleTime>,
     receipt_times: Option<Arc<super::receipt::ReceiptTimes>>,
@@ -266,6 +267,7 @@ impl Transaction {
             retransmission: true,
             request_written: false,
             timer_l: None,
+            timer_m_deadline: None,
             timer_m: None,
             tu_receiver,
             tu_sender,
@@ -1096,19 +1098,25 @@ impl Transaction {
             }
             TransactionEvent::Respond(response) => {
                 let code = response.status_code.code();
+                let queued_final = (200..=699).contains(&code)
+                    && self.role() == TransactionRole::Server
+                    && matches!(
+                        self.state,
+                        TransactionState::Trying | TransactionState::Proceeding
+                    );
+                if queued_final && self.connection.is_none() {
+                    // A repeat may supply the connection missing from this delivery.
+                    self.last_response = Some(response);
+                    self.transition(TransactionState::Terminated).ok();
+                    return None;
+                }
                 let target = self.response_state(&response.status_code);
                 if let Err(e) = self.respond(response).await {
                     // The TU has given us its final response. A failed write
                     // must not leave us waiting for another one (RFC 3261
                     // §17.2.1 and §17.2.2, RFC 6026 §7.1). A
                     // transaction that cannot enter that state ends here.
-                    if (200..=699).contains(&code)
-                        && self.role() == TransactionRole::Server
-                        && matches!(
-                            self.state,
-                            TransactionState::Trying | TransactionState::Proceeding
-                        )
-                    {
+                    if queued_final {
                         warn!(key = %self.key, code, error = %e, "failed to send queued final response");
                         if self.transition(target).is_err() {
                             self.transition(TransactionState::Terminated).ok();
@@ -1325,6 +1333,7 @@ impl Transaction {
                             .ok()
                             != Some(id)
                         {
+                            debug!(key = %self.key, "ignoring ACK for another dialog");
                             return None;
                         }
                     }
@@ -1728,6 +1737,9 @@ impl Transaction {
                 match (&self.transaction_type, &timer) {
                     (TransactionType::ServerInvite, TransactionTimer::TimerL(_))
                     | (TransactionType::ClientInvite, TransactionTimer::TimerM(_)) => {
+                        if matches!(timer, TransactionTimer::TimerM(_)) {
+                            self.timer_m_deadline = Some(Instant::now());
+                        }
                         self.transition(TransactionState::Terminated)?;
                     }
                     (TransactionType::ServerInvite, TransactionTimer::TimerG(key, duration)) => {
@@ -1914,10 +1926,12 @@ impl Transaction {
                         // for the disclaimer. 3xx-6xx ACKs continue to be
                         // sent by the transaction layer through the
                         // Completed → Terminated path.
-                        let timer_m = self.endpoint_inner.timers.timeout(
-                            self.endpoint_inner.option.t1x64,
-                            TransactionTimer::TimerM(self.key.clone()),
-                        );
+                        let deadline = Instant::now() + self.endpoint_inner.option.t1x64;
+                        self.timer_m_deadline = Some(deadline);
+                        let timer_m = self
+                            .endpoint_inner
+                            .timers
+                            .timeout_at(deadline, TransactionTimer::TimerM(self.key.clone()));
                         self.timer_m.replace(timer_m);
                         debug!(
                             key = %self.key,
@@ -2095,6 +2109,14 @@ impl Transaction {
             }
         }
 
+        // RFC 6026 §7.2: dropping the owner early must not restart Timer M.
+        if self
+            .timer_m_deadline
+            .is_some_and(|end| end <= Instant::now())
+        {
+            self.endpoint_inner.detach_transaction(&self.key, None);
+            return;
+        }
         let last_message = {
             match self.transaction_type {
                 TransactionType::ClientInvite => {
@@ -2146,12 +2168,16 @@ impl Transaction {
                 .map(|ack| SipMessage::Request(ack.request.clone()))
         });
         if !self.successful_acks.is_empty() {
-            self.endpoint_inner
-                .finished_invite_acks
-                .insert(self.key.clone(), core::mem::take(&mut self.successful_acks));
+            self.endpoint_inner.finished_invite_acks.insert(
+                self.key.clone(),
+                (
+                    self.timer_m_deadline,
+                    core::mem::take(&mut self.successful_acks),
+                ),
+            );
         }
         self.endpoint_inner
-            .detach_transaction(&self.key, last_message);
+            .detach_transaction_at(&self.key, last_message, self.timer_m_deadline);
     }
 }
 

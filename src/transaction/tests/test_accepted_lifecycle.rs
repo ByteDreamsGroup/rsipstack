@@ -340,8 +340,8 @@ async fn test_client_accepted_transaction_detaches_on_timer_m() -> crate::Result
         !endpoint.inner.transactions.contains_key(&key),
         "Timer M must detach the Accepted transaction from the endpoint's table"
     );
-    // The stored ACK stays cached so late 2xx retransmissions are absorbed.
-    assert!(endpoint.inner.finished_transactions.contains_key(&key));
+    // RFC 6026 §§7.2, 8.9: a late 2xx no longer has a transaction.
+    assert!(!endpoint.inner.finished_transactions.contains_key(&key));
 
     serve.abort();
     token.cancel();

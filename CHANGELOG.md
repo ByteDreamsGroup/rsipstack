@@ -10,7 +10,9 @@
 - `DialogId::try_from` now accepts a missing peer tag as an empty
   `remote_tag`. Applications relying on a conversion error to refuse these
   callers now accept them. All four conversions reject malformed tags and
-  repeated From or To headers.
+  repeated From or To headers. A ringing server dialog accepts requests
+  from its caller without a tag. A client still waiting for an answer
+  requires a matching provisional tag.
 - Use `match_dialog` for received requests, then use the returned dialog's
   id with `get_dialog` or `remove_dialog`. Passing a request id directly can
   find or cancel a client INVITE still waiting for an answer.
@@ -23,12 +25,22 @@
 - A malformed tag or missing Contact on the first 2xx makes `do_invite`
   return an error and report `Terminated(UacOther(400))` unless cancelled.
 - An ACK on the INVITE branch must identify the dialog of the 2xx.
-- Header values and parameters trim only space and horizontal tab at the
-  edges. Control characters in checked parameter values reject the message.
-  Other values retain these characters and non-ASCII whitespace.
+- A late UPDATE response, or a delayed application reply to an incoming
+  UPDATE, no longer changes the target of a different answering branch.
+- A BYE to another answering phone follows that answer's Record-Route
+  and uses its own CSeq, including on authentication retry. A first 2xx
+  after an early BYE gets an ACK and a BYE.
+- Stored ACKs used to answer retransmitted 2xx responses after Timer M.
+  They now expire at Timer M even if the transaction owner drops it early
+  (RFC 6026 §§7.2, 8.9).
+- A queued final response without a connection is saved for a repeated request.
+- Raw header values, From and To addresses and shared parameter parsing
+  trim only space and horizontal tab at the edges. Checked parameter values
+  reject other controls. Via and Contact still trim additional whitespace.
 - `DialogLayer::match_replaces` matches `from-tag=0` against a literal
   `0` or an absent peer tag and returns no dialog for ambiguous matches
-  (RFC 3891 §3). Conversion to `DialogId` remains literal.
+  (RFC 3891 §6.1 for zero, §3 for comparison and ambiguity).
+  Conversion to `DialogId` remains literal.
 
 ## 0.8.13
 

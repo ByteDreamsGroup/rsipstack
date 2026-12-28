@@ -831,10 +831,8 @@ async fn test_in_dialog_cseq_follows_transport_order_without_waiting_for_respons
             invite.clone(),
             "sip:sender@example.com",
         ));
-        inner.transition(DialogState::Confirmed(
-            inner.id.lock().clone(),
-            Response::default(),
-        ));
+        let id = inner.id.lock().clone();
+        inner.transition(DialogState::Confirmed(id, Response::default()));
         let dialog = InviteDialog::from_inner(inner);
         let mut first = Box::pin(async {
             if automatic_bye {
@@ -1027,11 +1025,12 @@ async fn initial_send_retry_case(cancel: bool) {
             response
                 .headers
                 .push(crate::sip::headers::make_header("RSeq", "1".into()));
-            inner.transition(DialogState::Early(
-                inner.id.lock().clone(),
-                response.clone(),
-            ));
-            inner.handle_provisional_response(&response).await.unwrap();
+            let id = inner.id.lock().clone();
+            inner.transition(DialogState::Early(id, response.clone()));
+            inner
+                .handle_provisional_response(&response, None)
+                .await
+                .unwrap();
         } else {
             first_dialog.info(None, None).await.unwrap();
         }

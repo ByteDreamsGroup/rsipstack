@@ -140,7 +140,11 @@ async fn peer_snapshot_without_tag() -> crate::Result<()> {
         let bye = dialog.inner.make_request_with_vias(
             Method::Bye,
             None,
-            vec![create_invite_request("a", "b", "c").via_header()?.typed()?],
+            |_, _| {
+                Ok(vec![create_invite_request("a", "b", "c")
+                    .via_header()?
+                    .typed()?])
+            },
             None,
             None,
         )?;

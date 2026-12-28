@@ -353,10 +353,7 @@ async fn prack_if_reliable(dialog: &InviteDialog, resp: &Response) {
     }
     let guard = dialog.inner.outgoing.lock().await;
     if let Ok(Some(tag)) = super::to_tag(resp) {
-        let tag_changed = dialog.inner.update_peer(|id, seq| id.hear(&tag, seq));
-        if tag_changed || !resp.record_route_headers().is_empty() {
-            dialog.inner.update_route_set_from_response(resp);
-        }
+        dialog.inner.hear_provisional(&tag, resp);
     }
     match dialog.inner.prepare_prack_request(resp) {
         Ok(Some(prack)) => dialog.inner.spawn_prack_request(prack, guard).await,
