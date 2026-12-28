@@ -1086,8 +1086,8 @@ impl Transaction {
                 if let Err(e) = self.respond(response).await {
                     // The TU has given us its final response. A failed write
                     // must not leave us waiting for another one (RFC 3261
-                    // §17.2.1 and §17.2.2, RFC 6026 §7.1). Without a
-                    // connection or a dialog to wait on, it ends here.
+                    // §17.2.1 and §17.2.2, RFC 6026 §7.1). A
+                    // transaction that cannot enter that state ends here.
                     if (200..=699).contains(&code)
                         && self.role() == TransactionRole::Server
                         && matches!(
@@ -1934,11 +1934,14 @@ impl Transaction {
                         self.timer_g.replace(timer_g);
                     }
                     debug!(key=%self.key, last = self.last_response.is_none(), "entered completed state, waiting for ACK");
+                    // The ACK to a non-2xx matches by branch, so a response
+                    // without a dialog can wait too (RFC 3261 §17.2.3).
                     if let Some(ref resp) = self.last_response {
-                        let dialog_id = DialogId::try_from((resp, TransactionRole::Server))?;
-                        self.endpoint_inner
-                            .waiting_ack
-                            .insert(dialog_id, self.key.clone());
+                        if let Ok(dialog_id) = DialogId::try_from((resp, TransactionRole::Server)) {
+                            self.endpoint_inner
+                                .waiting_ack
+                                .insert(dialog_id, self.key.clone());
+                        }
                     }
                     // Wait for the ACK until Timer D (64*T1) — Timer H for a
                     // non-2xx (RFC 3261 §17.2.1). Timer G resends the response on UDP.
