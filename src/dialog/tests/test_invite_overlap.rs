@@ -946,7 +946,10 @@ async fn queued_ok_fails_when_487_answers_the_reinvite() {
         panic!("expected re-INVITE response");
     };
     assert_eq!(response.status_code, StatusCode::RequestTerminated);
-    assert!(matches!(ok.now_or_never(), Some(Err(_))));
+    assert!(handle.is_closed());
+    assert!(
+        matches!(ok.now_or_never(), Some(Err(crate::Error::Error(message))) if message == "the response was dropped")
+    );
 }
 
 #[tokio::test]

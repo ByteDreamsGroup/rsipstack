@@ -379,12 +379,15 @@ impl DialogInner {
         use crate::platform::{select3, Which3};
         let target = match Self::parse_target_refresh_contact(&tx.original) {
             Ok(target) => target,
-            Err(_) => return tx.reply(StatusCode::BadRequest).await,
+            Err(_) => {
+                drop(commands);
+                return tx.reply(StatusCode::BadRequest).await;
+            }
         };
         let cseq = tx.original.cseq_header()?.seq()?;
         let mut deadline =
             core::pin::pin!(crate::platform::sleep(self.endpoint_inner.option.t1x64));
-        loop {
+        let fallback = loop {
             let selected = {
                 let command = commands.recv().boxed();
                 let event = core::pin::pin!(tx.tu_receiver.recv());
@@ -397,6 +400,7 @@ impl DialogInner {
                     body,
                     flushed,
                 })) => {
+                    let is_final = status.kind() != StatusCodeKind::Provisional;
                     let response = self.make_response(&tx.original, status, headers, body);
                     let refresh = Self::accepts_target_refresh(&tx.original.method, &response);
                     tx.respond(response).await?;
@@ -405,29 +409,31 @@ impl DialogInner {
                             self.accept_target_refresh(cseq, target);
                         }
                     }
+                    if is_final {
+                        commands.close();
+                    }
                     if let Some(flushed_tx) = flushed {
                         let _ = flushed_tx.try_send(());
                     }
+                    if is_final {
+                        return Ok(());
+                    }
                 }
-                Which3::A(None) => {
-                    return tx
-                        .reply(self.unanswered_request_status(&tx.original.method))
-                        .await
-                }
+                Which3::A(None) => break self.unanswered_request_status(&tx.original.method),
                 Which3::B(Some(event)) => match tx.dispatch_event(event).await {
                     Some(Some(SipMessage::Request(request)))
                         if request.method == Method::Cancel =>
                     {
                         control.cancellation.cancel();
                         if !control.observed.load(Ordering::SeqCst) {
-                            return tx.reply(StatusCode::RequestTerminated).await;
+                            break StatusCode::RequestTerminated;
                         }
                     }
                     Some(None) => return Ok(()),
                     _ => {}
                 },
                 Which3::B(None) => return Ok(()),
-                Which3::C(_) => return tx.reply(StatusCode::ServerTimeOut).await,
+                Which3::C(_) => break StatusCode::ServerTimeOut,
             }
             if tx
                 .last_response
@@ -436,7 +442,9 @@ impl DialogInner {
             {
                 return Ok(());
             }
-        }
+        };
+        drop(commands);
+        tx.reply(fallback).await
     }
 
     pub(super) async fn answer_reinvite(

@@ -64,6 +64,12 @@ impl TransactionHandle {
         )
     }
 
+    /// Whether the dialog has stopped accepting responses through this handle.
+    /// This includes a final response or a reply the dialog took over itself.
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
     pub async fn reply(
         &self,
         status: StatusCode,
@@ -106,6 +112,7 @@ impl TransactionHandle {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<()> {
+        #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
         let (flushed_tx, mut flushed_rx) = mpsc::channel(1);
         self.sender
             .send(TransactionCommand::Respond {
@@ -2726,7 +2733,10 @@ impl DialogInner {
         let target = if Self::is_target_refresh(&tx.original.method) {
             match Self::parse_target_refresh_contact(&tx.original) {
                 Ok(target) => target,
-                Err(_) => return tx.reply(StatusCode::BadRequest).await,
+                Err(_) => {
+                    drop(rx);
+                    return tx.reply(StatusCode::BadRequest).await;
+                }
             }
         } else {
             None
@@ -2768,6 +2778,9 @@ impl DialogInner {
                                 self.accept_target_refresh(cseq, target);
                             }
                         }
+                        if is_final {
+                            rx.close();
+                        }
                         if let Some(flushed_tx) = flushed {
                             let _ = flushed_tx.try_send(());
                         }
@@ -2784,6 +2797,7 @@ impl DialogInner {
             ))
         })
         .await;
+        drop(rx);
 
         match result {
             Some(Ok(())) => Ok(()),

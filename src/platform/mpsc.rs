@@ -247,12 +247,18 @@ pub mod bounded {
     }
 
     impl<T> Receiver<T> {
+        pub fn close(&mut self) {
+            critical_section::with(|_| self.inner.closed.store(true, Ordering::Release));
+        }
+
         pub async fn recv(&self) -> Option<T> {
             poll_fn(|cx| {
                 // Register before checking the count so the last sender
                 // cannot disappear between the check and the wait.
                 self.inner.receiver.register(cx.waker());
-                if self.inner.senders.load(Ordering::Acquire) == 0 {
+                if self.inner.closed.load(Ordering::Acquire)
+                    || self.inner.senders.load(Ordering::Acquire) == 0
+                {
                     return Poll::Ready(self.inner.channel.try_receive().ok());
                 }
                 self.inner.channel.poll_receive(cx).map(Some)
@@ -265,7 +271,7 @@ pub mod bounded {
         fn drop(&mut self) {
             // Exclude a concurrent enqueue, then drop queued values outside
             // the critical section even if senders still hold the channel.
-            critical_section::with(|_| self.inner.closed.store(true, Ordering::Release));
+            self.close();
             while self.inner.channel.try_receive().is_ok() {}
         }
     }
