@@ -3,7 +3,7 @@ use super::key::TransactionRole;
 use crate::{
     dialog::DialogId,
     sip::{HeadersExt, Request, Response},
-    transport::SipAddr,
+    transport::{SipAddr, SipConnection},
 };
 use alloc::collections::BTreeMap;
 
@@ -13,6 +13,7 @@ pub(crate) type AckCache = BTreeMap<AckKey, CachedAck>;
 pub(crate) struct CachedAck {
     pub(crate) request: Request,
     pub(crate) destination: Option<SipAddr>,
+    pub(crate) connection: Option<SipConnection>,
 }
 pub(crate) fn request_key(request: &Request) -> crate::Result<AckKey> {
     Ok((

@@ -760,7 +760,10 @@ impl DialogInner {
     /// DNS or TargetLocator (which can lag or pick another peer). Reliable flows
     /// already reuse their exact connection via `resolve_affinity_connection()`.
     /// Symmetric UDP also uses this address without changing the Request-URI.
-    pub(super) fn record_invite_destination(&self, tx: &Transaction) {
+    pub(super) fn record_invite_destination(self: &Arc<Self>, tx: &Transaction) {
+        if tx.connection.is_none() && self.endpoint_inner.option.strict_connection_affinity {
+            *tx.initial_dialog.lock() = Some(Arc::downgrade(self));
+        }
         if let (Some(conn), Some(dest)) = (&tx.connection, &tx.destination) {
             if !conn.is_reliable() {
                 *self.invite_destination.lock() = Some(dest.clone());
@@ -1472,7 +1475,8 @@ impl DialogInner {
     /// Returns `Some(connection)` when all of the following hold:
     /// * the recorded connection uses a reliable transport (WS/WSS/TCP/TLS)
     ///   — UDP dialogs keep the classic destination-based routing,
-    /// * the flow is still alive.
+    /// * the flow is still alive or strict affinity requires the send to
+    ///   fail on that flow instead of looking up another connection.
     ///
     /// Applies to both dialog roles: a UAS dialog rides the flow the initial
     /// request arrived on; a UAC dialog rides the flow its initial INVITE
@@ -1488,6 +1492,7 @@ impl DialogInner {
         let reason = match &conn {
             None => "no-recorded-connection",
             Some(c) if !c.is_reliable() => "connection-not-reliable",
+            Some(_) if self.endpoint_inner.option.strict_connection_affinity => return conn,
             Some(c) => match c.cancel_token() {
                 Some(token) if token.is_cancelled() => "connection-cancelled",
                 _ => return conn,
@@ -1628,6 +1633,13 @@ impl DialogInner {
             };
         }
         tx.dialog_route_set = Some(self.route_set.lock().clone());
+        if method == Method::Subscribe
+            && self.role == TransactionRole::Client
+            && self.endpoint_inner.option.strict_connection_affinity
+            && self.server_connection.lock().is_none()
+        {
+            *tx.initial_dialog.lock() = Some(Arc::downgrade(self));
+        }
         let need_fallback_retry;
         let mut send_error = None;
         match tx.send().await {
@@ -1645,7 +1657,9 @@ impl DialogInner {
                 // Hard transport-resolution failures must not abort server
                 // legs whose remote target cannot be routed the classic way;
                 // fall through to the dial-back retry below.
-                need_fallback_retry = self.role == TransactionRole::Server && method != Method::Ack;
+                need_fallback_retry = tx.connection.is_none()
+                    && self.role == TransactionRole::Server
+                    && method != Method::Ack;
                 if !need_fallback_retry {
                     warn!(
                         id = self.id.lock().to_string(),

@@ -208,6 +208,16 @@ impl SipConnection {
         !matches!(self, SipConnection::Udp(_))
     }
 
+    pub(crate) fn ensure_open(&self) -> Result<()> {
+        if self
+            .cancel_token()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(crate::Error::Error("Connection closed".into()));
+        }
+        Ok(())
+    }
+
     /// Whether this is a connection-oriented stream (TCP, TLS or WebSocket).
     pub(crate) fn is_stream(&self) -> bool {
         match self {

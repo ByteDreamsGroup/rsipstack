@@ -356,7 +356,29 @@ impl Transaction {
         };
         Transaction::new(tx_type, key, original, connection, endpoint_inner)
     }
-    // send client request
+
+    fn affinity_connection(&self) -> Option<&SipConnection> {
+        self.connection.as_ref().filter(|conn| {
+            self.endpoint_inner.option.strict_connection_affinity && conn.is_reliable()
+        })
+    }
+
+    // Timer A can be the first successful lookup for a dialog-forming request.
+    fn set_resolved(&mut self, connection: SipConnection, destination: SipAddr) {
+        if self.endpoint_inner.option.strict_connection_affinity && connection.is_reliable() {
+            if let Some(dialog) = self
+                .initial_dialog
+                .lock()
+                .as_ref()
+                .and_then(alloc::sync::Weak::upgrade)
+            {
+                dialog.set_server_connection(Some(connection.clone()));
+            }
+        }
+        self.connection = Some(connection);
+        self.destination = Some(destination);
+    }
+
     pub async fn send(&mut self) -> Result<()> {
         match self.transaction_type {
             TransactionType::ClientInvite | TransactionType::ClientNonInvite => {}
@@ -368,6 +390,8 @@ impl Transaction {
             }
         }
 
+        let pinned = (self.dialog_route_set.is_some() || self.original.method == Method::Cancel)
+            && self.affinity_connection().is_some();
         let lookup_result = if self.connection.is_none() {
             let target_uri = self.resolve_target_uri().await?;
 
@@ -384,8 +408,7 @@ impl Transaction {
         // Apply successful lookup result before before_send
         // so inspectors see the resolved destination address
         if let Some(Ok((connection, resolved_addr))) = &lookup_result {
-            self.connection.replace(connection.clone());
-            self.destination.replace(resolved_addr.clone());
+            self.set_resolved(connection.clone(), resolved_addr.clone());
         }
         // Failed lookups stay non-fatal (DNS failure → Calling + retry;
         // see test_before_send).
@@ -420,12 +443,20 @@ impl Transaction {
             self.original.to_owned().into()
         };
 
-        // Try to send if we have a connection; log errors instead of returning
-        // so the transaction always enters the state machine (Calling) and
-        // timers (Timer A / Timer B) handle retries and timeouts.
+        // A pinned request cannot retry on another flow. Otherwise report
+        // stream failures to the TU and leave retries to the timers.
         let mut stream_failed = false;
         if let Some(connection) = self.connection.as_ref() {
+            if pinned {
+                connection.ensure_open()?;
+            }
             match connection.send(message, self.destination.as_ref()).await {
+                Err(e) if pinned => {
+                    self.endpoint_inner
+                        .transport_layer
+                        .retire_connection(connection);
+                    return Err(e);
+                }
                 Ok(()) => self.request_written = true,
                 Err(e) => {
                     warn!(key = %self.key, error = %e, "send failed");
@@ -748,6 +779,9 @@ impl Transaction {
                         cancel.to_owned().into()
                     };
 
+                    if let Some(flow) = self.affinity_connection() {
+                        flow.ensure_open()?;
+                    }
                     connection.send(cancel, self.destination.as_ref()).await?;
                 }
                 Ok(())
@@ -774,8 +808,8 @@ impl Transaction {
     /// the INVITE. A 2xx ACK follows the route set, then Contact unless
     /// symmetric UDP selects the INVITE destination instead of Contact.
     /// For connection-oriented transports the ACK reuses
-    /// the flow the response arrived on (RFC 7118 §5) instead of dialing
-    /// the Record-Route/Contact target. The ACK is recorded as `last_ack`
+    /// the flow the response arrived on (RFC 7118 §5), or the INVITE flow
+    /// with strict connection affinity. The ACK is recorded as `last_ack`
     /// regardless of send outcome.
     ///
     /// State transitions per RFC 6026 §7.2 + RFC 3261 §17.1.1.3:
@@ -842,15 +876,16 @@ impl Transaction {
             }
         };
 
+        let pinned = self
+            .affinity_connection()
+            .cloned()
+            .filter(|_| self.state == TransactionState::Accepted);
         // Capture locator + transport lookup result
         // so before_send is called regardless of lookup outcome
         if let Some(resp) = self.last_response.as_ref() {
             if resp.status_code.kind() == StatusCodeKind::Successful {
-                // Per RFC 7118 §5 and general connection-oriented transport handling,
-                // the 2xx ACK must reuse the existing flow the response arrived on
-                // instead of dialing the Record-Route/Contact target (which may be
-                // unreachable from the client) via lookup(). Only resolve a new
-                // destination for UDP (connectionless) or when no connection is given.
+                // RFC 7118 §5: reuse the response flow unless bound to the INVITE flow.
+                connection = pinned.clone().or(connection);
                 let reuse_existing = connection
                     .as_ref()
                     .map(|conn| conn.is_reliable())
@@ -930,6 +965,7 @@ impl Transaction {
                         CachedAck {
                             request: request.clone(),
                             destination: self.destination.clone(),
+                            connection: pinned.clone(),
                         },
                     );
                 }
@@ -940,9 +976,12 @@ impl Transaction {
         // Try to send if we have a connection; log errors instead of propagating
         // so the transaction always transitions to Terminated.
         if let Some(ref conn) = connection {
+            if pinned.is_some() {
+                conn.ensure_open()?;
+            }
             if let Err(e) = conn.send(ack, self.destination.as_ref()).await {
                 warn!(key = %self.key, error = %e, "ack send failed");
-                if self.defer_success_ack {
+                if self.defer_success_ack || pinned.is_some() {
                     return Err(e);
                 }
             } else {
@@ -1593,8 +1632,7 @@ impl Transaction {
                                     .lookup(&target, Some(&self.key))
                                     .await
                                 {
-                                    self.connection.replace(connection);
-                                    self.destination.replace(resolved_addr);
+                                    self.set_resolved(connection, resolved_addr);
                                 }
                             }
                         }

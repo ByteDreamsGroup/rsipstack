@@ -2,6 +2,8 @@
 
 ## 0.8.13
 
+- `EndpointOption::strict_connection_affinity` keeps dialog requests and 2xx
+  ACKs on the original reliable connection, failing if it closes.
 - Invalid UTF-8 in display names, reason phrases, descriptive fields and unknown
   headers becomes U+FFFD in replies and forwarded messages. SIP-ETag and
   SIP-If-Match reject invalid UTF-8. UDP now checks later

@@ -597,6 +597,107 @@ async fn test_server_request_without_route_fails_unless_dialed_back() -> crate::
     Ok(())
 }
 
+async fn flow_endpoint(strict: bool) -> crate::transaction::endpoint::Endpoint {
+    let tl = TransportLayer::new(CancellationToken::new());
+    let udp = UdpConnection::create_connection("127.0.0.1:0".parse().unwrap(), None, None)
+        .await
+        .unwrap();
+    tl.add_transport(udp.into());
+    let mut builder = EndpointBuilder::new();
+    if strict {
+        builder.with_option(crate::transaction::endpoint::EndpointOption {
+            strict_connection_affinity: true,
+            ..Default::default()
+        });
+    }
+    builder
+        .with_transport_layer(tl)
+        .with_target_locator(Box::new(NoRoute))
+        .build()
+}
+
+#[tokio::test]
+async fn test_bye_after_flow_closes() {
+    for (strict, queued) in [(true, false), (true, true), (false, false)] {
+        let endpoint = flow_endpoint(strict).await;
+        let mut first = create_wss_flow(&endpoint.inner, wss_flow_addr(38017)).await;
+        let mut second = create_wss_flow(&endpoint.inner, first.addr.clone()).await;
+        let inner = server_dialog(
+            endpoint.inner.clone(),
+            TransactionRole::Server,
+            create_wss_invite_request("a", "b", "closed-flow", "z9hG4bKclosed"),
+            "sip:bob@127.0.0.1:5060",
+        );
+        inner.set_server_connection(Some(first.sip_conn.clone()));
+        let dialog = InviteDialog::from_inner(Arc::new(inner));
+        dialog
+            .inner
+            .transition(DialogState::Confirmed(dialog.id(), Response::default()));
+
+        let mut bye = Box::pin(dialog.bye());
+        if queued {
+            let guard = dialog.inner.outgoing.lock().await;
+            assert!(futures::poll!(&mut bye).is_pending());
+            first.cancel.cancel();
+            drop(guard);
+        } else {
+            first.cancel.cancel();
+        }
+        if strict {
+            let result = tokio::time::timeout(Duration::from_secs(2), bye)
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(crate::Error::Error(e)) if e == "Connection closed"));
+            assert!(second.wire_rx.try_recv().is_err());
+        } else {
+            assert!(futures::poll!(&mut bye).is_pending());
+            assert!(matches!(second.wire_rx.try_recv(),
+                Ok(TransportEvent::Incoming(SipMessage::Request(req), _, _)) if req.method == Method::Bye));
+        }
+        assert!(first.wire_rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn test_2xx_ack_stays_on_invite_flow() -> crate::Result<()> {
+    let endpoint = flow_endpoint(true).await;
+    let mut first = create_wss_flow(&endpoint.inner, wss_flow_addr(38018)).await;
+    let mut second = create_wss_flow(&endpoint.inner, first.addr.clone()).await;
+    let invite = create_wss_invite_request("a", "b", "ack-flow", "z9hG4bKack");
+    let key = TransactionKey::from_request(&invite, TransactionRole::Client)?;
+    let mut response = endpoint.inner.make_response(&invite, StatusCode::OK, None);
+    response
+        .headers
+        .push(Contact::new("<sip:bob@example.com>").into());
+    let mut tx = Transaction::new_client(
+        key,
+        invite,
+        endpoint.inner.clone(),
+        Some(first.sip_conn.clone()),
+    );
+    tx.send().await?;
+    first.wire_rx.try_recv().unwrap();
+    let receive = || {
+        endpoint.inner.on_received_message(
+            response.clone().into(),
+            second.sip_conn.clone(),
+            &second.addr,
+        )
+    };
+    receive().await?;
+    tx.receive().await.unwrap();
+    drop(tx);
+    receive().await?;
+    for _ in 0..2 {
+        assert!(matches!(first.wire_rx.try_recv(),
+            Ok(TransportEvent::Incoming(SipMessage::Request(req), _, _)) if req.method == Method::Ack));
+    }
+    first.cancel.cancel();
+    assert!(matches!(receive().await, Err(crate::Error::Error(e)) if e == "Connection closed"));
+    assert!(second.wire_rx.try_recv().is_err());
+    Ok(())
+}
+
 /// A cancelled (dead) WebSocket flow must not cause affinity retransmissions
 /// into a dead socket, and the dial-back ladder must still deliver the BYE
 /// through tier 1 — the address captured from the connection at creation —

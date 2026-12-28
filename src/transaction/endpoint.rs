@@ -64,6 +64,9 @@ pub struct EndpointOption {
     /// This local policy (RFC 3261 section 8.1.2) overrides the target
     /// locator, but not an outbound proxy or a route set.
     pub symmetric_udp: bool,
+    /// Keep dialog requests and 2xx ACKs on the recorded reliable connection
+    /// even if it closes. By default a dialog may fall back to address lookup.
+    pub strict_connection_affinity: bool,
     /// The Max-Forwards value of each request this endpoint originates
     /// (default 70, the value RFC 3261 section 8.1.1.6 recommends).
     /// An application header that replaces Max-Forwards still wins.
@@ -83,6 +86,7 @@ impl Default for EndpointOption {
             history_info_enabled: false,
             auto_ack_2xx: true,
             symmetric_udp: false,
+            strict_connection_affinity: false,
             max_forwards: 70,
         }
     }
@@ -541,6 +545,12 @@ impl EndpointInner {
                     });
                     if let Some(cached) = cached {
                         if let Some(ack) = cached {
+                            if let Some(flow) = ack.connection {
+                                flow.ensure_open()?;
+                                return flow
+                                    .send(ack.request.into(), ack.destination.as_ref())
+                                    .await;
+                            }
                             connection
                                 .send(ack.request.into(), ack.destination.as_ref())
                                 .await?;
