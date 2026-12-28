@@ -263,7 +263,7 @@ where
         loop {
             let (chunk, is_last) = tokio::select! {
                 chunk = read_stream_chunk(&mut read_half, &mut read_buf, idle_timeout) => {
-                    (chunk, false)
+                    (chunk, matches!(*self.write_half.lock(), WriteHalf::Failed))
                 }
                 _ = poll_fn(|cx| self.poll_writes(cx)) => {
                     if matches!(*self.write_half.lock(), WriteHalf::Closed) {
@@ -419,18 +419,15 @@ mod tests {
     use bytes::BytesMut;
     use tokio_util::codec::Decoder;
 
-    /// Input that never pauses. It allows this many reads.
-    struct Keepalives(u32);
+    struct NoMoreReads;
 
-    impl AsyncRead for Keepalives {
+    impl AsyncRead for NoMoreReads {
         fn poll_read(
-            mut self: core::pin::Pin<&mut Self>,
+            self: core::pin::Pin<&mut Self>,
             _: &mut Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
-            self.0 = self.0.checked_sub(1).expect("kept reading");
-            buf.put_slice(KEEPALIVE_RESPONSE);
-            Poll::Ready(Ok(()))
+            panic!("read again after the last read")
         }
     }
 
@@ -440,7 +437,7 @@ mod tests {
         let (addr, conn) = crate::transport::tests::test_stream_write::test_connection().await?;
         let pending = [KEEPALIVE_REQUEST, &invite_bytes("")].concat();
         let (write, receiver) = tokio::io::duplex(1);
-        let read = AsyncReadExt::chain(std::io::Cursor::new(pending), Keepalives(64));
+        let read = AsyncReadExt::chain(std::io::Cursor::new(pending), NoMoreReads);
         let stream = StreamConnectionInner::new(addr.clone(), addr, read, write);
         stream.send_raw(b"ab").await?;
         drop(receiver);

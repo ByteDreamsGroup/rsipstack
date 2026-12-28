@@ -88,9 +88,10 @@ impl TransactionHandle {
     }
 
     /// Send a status reply and wait until the server transaction has handed
-    /// the response to the transport. Use this before sending a follow-up
-    /// in-dialog request (e.g. `NOTIFY` after `REFER` `202 Accepted`) so the
-    /// follow-up cannot race ahead of the reply on the wire.
+    /// the response to the transport or given up on it. Use this before
+    /// sending a follow-up in-dialog request (e.g. `NOTIFY` after `REFER`
+    /// `202 Accepted`) so the follow-up cannot race ahead of the reply on the
+    /// wire.
     pub async fn reply_and_wait(
         &self,
         status: StatusCode,
@@ -99,9 +100,9 @@ impl TransactionHandle {
     }
 
     /// Send a response with optional headers/body and wait until the server
-    /// transaction has handed it to the transport. When this returns, any
-    /// target refresh accepted by the response is already in effect for the
-    /// next in-dialog request.
+    /// transaction has handed it to the transport or given up on it. When this
+    /// returns, any target refresh accepted by the response is already in
+    /// effect for the next in-dialog request.
     pub async fn respond_and_wait(
         &self,
         status: StatusCode,

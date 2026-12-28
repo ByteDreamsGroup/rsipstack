@@ -168,14 +168,17 @@ mod tls {
             .expect("socket still open");
         assert!(conn.send_raw(b"late").await.is_err());
 
-        other
-            .write_all(INVITE.replace("test", "other").as_bytes())
-            .await?;
-        let mut other_tx = incoming.recv().await.unwrap();
-        other_tx.reply(StatusCode::OK).await?;
-        let mut status = [0; 14];
-        other.read_exact(&mut status).await?;
-        assert_eq!(&status, b"SIP/2.0 200 OK");
-        Ok(())
+        let exchange = async {
+            other
+                .write_all(INVITE.replace("test", "other").as_bytes())
+                .await?;
+            let mut other_tx = incoming.recv().await.unwrap();
+            other_tx.reply(StatusCode::OK).await?;
+            let mut status = [0; 14];
+            other.read_exact(&mut status).await?;
+            assert_eq!(&status, b"SIP/2.0 200 OK");
+            Ok(())
+        };
+        timeout(LIMIT, exchange).await.expect("other peer blocked")
     }
 }
