@@ -9,6 +9,7 @@ use crate::dialog::{
 };
 use crate::sip::{Header, HeadersExt, Method, Request, SipMessage, StatusCode};
 use crate::transaction::{
+    endpoint::EndpointInnerRef,
     key::{TransactionKey, TransactionRole},
     transaction::{Transaction, TransactionEvent},
     TransactionState, TransactionTimer,
@@ -41,6 +42,20 @@ impl Fixture {
                 .unwrap()
                 .into();
         endpoint.inner.transport_layer.add_transport(conn.clone());
+        let (dialog, states) = Self::new_dialog(role, endpoint.inner, &conn);
+        Self {
+            dialog,
+            states,
+            conn,
+            wire,
+        }
+    }
+
+    fn new_dialog(
+        role: TransactionRole,
+        endpoint: EndpointInnerRef,
+        conn: &SipConnection,
+    ) -> (InviteDialog, UnboundedReceiver<DialogState>) {
         let (sender, states) = unbounded_channel();
         let (tu, _) = unbounded_channel();
         let id = DialogId {
@@ -63,7 +78,7 @@ impl Fixture {
                 role,
                 id.clone(),
                 request(Method::Invite, 1),
-                endpoint.inner,
+                endpoint,
                 sender,
                 None,
                 Some("sip:bob@127.0.0.1:5060".try_into().unwrap()),
@@ -74,12 +89,7 @@ impl Fixture {
         inner.set_remote_target("sip:peer@127.0.0.1:5060".try_into().unwrap(), None);
         inner.set_server_connection(Some(conn.clone()));
         *inner.state.lock() = DialogState::Confirmed(id, Default::default());
-        Self {
-            dialog: InviteDialog::from_inner(inner),
-            states,
-            conn,
-            wire,
-        }
+        (InviteDialog::from_inner(inner), states)
     }
 
     fn transaction(&self, method: Method, cseq: u32) -> Transaction {
@@ -1729,8 +1739,11 @@ async fn early_update_registry_lookup_requires_the_learned_remote_tag() {
 /// BYE. Whichever wins, one of them must go out.
 #[tokio::test]
 async fn hangup_racing_a_2xx_sends_cancel_or_bye() {
+    let mut fixture = Fixture::new(TransactionRole::Client).await;
+    let endpoint = fixture.dialog.inner.endpoint_inner.clone();
     for round in 0..20_000 {
-        let mut fixture = Fixture::new(TransactionRole::Client).await;
+        (fixture.dialog, fixture.states) =
+            Fixture::new_dialog(TransactionRole::Client, endpoint.clone(), &fixture.conn);
         let id = fixture.dialog.id();
         let inner = fixture.dialog.inner.clone();
         *inner.state.lock() = DialogState::Early(id.clone(), Default::default());
