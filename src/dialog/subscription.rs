@@ -117,6 +117,8 @@ impl ServerSubscriptionDialog {
         &self.inner.cancel_token
     }
 
+    /// Queue 200 OK for the SUBSCRIBE and confirm the dialog. The transaction
+    /// ends even if the transport cannot send the response.
     pub fn accept(&self, headers: Option<Vec<Header>>, body: Option<Vec<u8>>) -> Result<()> {
         let resp = self.inner.make_response(
             &self.inner.initial_request.lock(),

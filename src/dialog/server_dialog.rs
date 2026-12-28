@@ -238,7 +238,8 @@ impl ServerInviteDialog {
     /// Reject the incoming INVITE request
     ///
     /// Defaults to 603 Decline. Once a final response has been queued,
-    /// a later rejection leaves the dialog unchanged.
+    /// a later rejection leaves the dialog unchanged. Even if the write
+    /// fails, the transaction waits for the ACK or Timer H.
     ///
     /// # Examples
     ///

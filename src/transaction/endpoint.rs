@@ -666,7 +666,7 @@ impl EndpointInner {
         Ok(())
     }
 
-    async fn repeat_response(
+    pub(super) async fn repeat_response(
         &self,
         req: &crate::sip::Request,
         response: SipMessage,

@@ -181,7 +181,8 @@ impl InviteDialog {
         self.accept(Some(final_headers), body)
     }
 
-    /// Reject the incoming INVITE (default `603 Decline`).
+    /// Reject the incoming INVITE (default `603 Decline`). Even if the write
+    /// fails, the transaction waits for the ACK or Timer H.
     /// No-op for UAC dialogs or once a final response has been queued.
     pub fn reject(&self, code: Option<StatusCode>, reason: Option<String>) -> Result<()> {
         let headers = reason.map(|reason| vec![Header::Reason(reason.into())]);

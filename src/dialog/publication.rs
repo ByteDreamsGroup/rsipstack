@@ -158,6 +158,8 @@ impl ServerPublicationDialog {
         self.etag.lock().clone()
     }
 
+    /// Queue 200 OK for the PUBLISH and confirm the dialog. The transaction
+    /// ends even if the transport cannot send the response.
     pub fn accept(
         &self,
         etag: String,
