@@ -182,6 +182,7 @@ where
     }
 
     /// Hands `data` to the connection. `serve_loop` writes what the socket does not take now.
+    /// Data that no longer fits in the write queue ends the connection.
     pub async fn send_raw(&self, data: &[u8]) -> Result<()> {
         let mut write_half = self.write_half.lock();
         let WriteHalf::Open { writer, queue } = &mut *write_half else {
@@ -190,7 +191,7 @@ where
         if !queue.is_empty() {
             if queue.len() + data.len() > MAX_WRITE_QUEUE_SIZE {
                 *write_half = WriteHalf::Closed;
-                self.serve_task.wake();
+                self.stop_reading();
                 error!(remote = %self.remote_addr, "Closing connection: write queue full");
                 return Err(crate::Error::Error("Write queue full".into()));
             }
@@ -215,6 +216,14 @@ where
             None => self.serve_task.wake(),
         }
         Ok(())
+    }
+
+    /// Ends `serve_loop`, or drops the read half if no loop has taken it.
+    fn stop_reading(&self) {
+        self.serve_task.wake();
+        if let Ok(mut read) = self.read_half.try_lock() {
+            read.take();
+        }
     }
 
     fn poll_writes(&self, cx: &mut Context<'_>) -> Poll<()> {
@@ -252,18 +261,20 @@ where
         let mut read_buf = BytesMut::with_capacity(MAX_SIP_MESSAGE_SIZE);
         read_buf.resize(MAX_SIP_MESSAGE_SIZE, 0);
         loop {
-            let chunk = tokio::select! {
-                chunk = read_stream_chunk(&mut read_half, &mut read_buf, idle_timeout) => chunk,
+            let (chunk, is_last) = tokio::select! {
+                chunk = read_stream_chunk(&mut read_half, &mut read_buf, idle_timeout) => {
+                    (chunk, false)
+                }
                 _ = poll_fn(|cx| self.poll_writes(cx)) => {
                     if matches!(*self.write_half.lock(), WriteHalf::Closed) {
                         break;
                     }
-                    // After a write error, deliver only input that is already available.
+                    // After a write error, one last read delivers input that is already available.
                     let read = read_stream_chunk(&mut read_half, &mut read_buf, Duration::ZERO);
                     let Some(chunk) = unconstrained(read).now_or_never() else {
                         break;
                     };
-                    chunk
+                    (chunk, true)
                 }
             };
             match chunk {
@@ -318,16 +329,16 @@ where
                     break;
                 }
             }
+            if is_last {
+                break;
+            }
         }
         Ok(())
     }
 
     pub async fn close(&self) -> Result<()> {
         let half = core::mem::replace(&mut *self.write_half.lock(), WriteHalf::Closed);
-        self.serve_task.wake();
-        if let Ok(mut read) = self.read_half.try_lock() {
-            read.take();
-        }
+        self.stop_reading();
         if let WriteHalf::Open {
             mut writer,
             mut queue,
@@ -351,8 +362,10 @@ pub trait StreamConnection: Send + Sync + 'static {
     fn get_remote_addr(&self) -> &SipAddr;
     async fn send_message(&self, msg: SipMessage) -> Result<()>;
     async fn send_raw(&self, data: &[u8]) -> Result<()>;
-    /// Serve the connection until the peer closes, an error occurs, or no
-    /// bytes arrive for `idle_timeout` (`Duration::ZERO` = wait forever).
+    /// Read requests and write what the socket did not take at once, until
+    /// the peer closes, `close` is called, the write queue is full, an error
+    /// occurs, or no bytes arrive for `idle_timeout` (`Duration::ZERO` = wait
+    /// forever).
     async fn serve_loop(&self, sender: TransportSender, idle_timeout: Duration) -> Result<()>;
     async fn close(&self) -> Result<()>;
 }
@@ -406,16 +419,30 @@ mod tests {
     use bytes::BytesMut;
     use tokio_util::codec::Decoder;
 
+    /// Input that never pauses. It allows this many reads.
+    struct Keepalives(u32);
+
+    impl AsyncRead for Keepalives {
+        fn poll_read(
+            mut self: core::pin::Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.0 = self.0.checked_sub(1).expect("kept reading");
+            buf.put_slice(KEEPALIVE_RESPONSE);
+            Poll::Ready(Ok(()))
+        }
+    }
+
     #[tokio::test]
     async fn write_error_delivers_pending_request_then_stops() -> Result<()> {
-        use tokio::{io::AsyncWriteExt, sync::mpsc::unbounded_channel};
+        use tokio::{io::AsyncReadExt, sync::mpsc::unbounded_channel};
         let (addr, conn) = crate::transport::tests::test_stream_write::test_connection().await?;
-        let (read, mut peer) = tokio::io::duplex(1024);
+        let pending = [KEEPALIVE_REQUEST, &invite_bytes("")].concat();
         let (write, receiver) = tokio::io::duplex(1);
+        let read = AsyncReadExt::chain(std::io::Cursor::new(pending), Keepalives(64));
         let stream = StreamConnectionInner::new(addr.clone(), addr, read, write);
         stream.send_raw(b"ab").await?;
-        peer.write_all(KEEPALIVE_REQUEST).await?;
-        peer.write_all(&invite_bytes("")).await?;
         drop(receiver);
         poll_fn(|cx| stream.poll_writes(cx)).await;
         assert!(stream.send_raw(b"late").await.is_err());

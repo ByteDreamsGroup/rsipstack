@@ -40,7 +40,7 @@ pub enum TransactionCommand {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
         /// Notifies the caller once `tx.respond(...)` has handed the response
-        /// to the transport, preventing follow-up in-dialog requests (e.g.
+        /// to the transport or failed, preventing follow-up in-dialog requests (e.g.
         /// REFER `NOTIFY`) from racing ahead of `202 Accepted` on the wire.
         flushed: Option<crate::platform::BoundedSender<()>>,
     },

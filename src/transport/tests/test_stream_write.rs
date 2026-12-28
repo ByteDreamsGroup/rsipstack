@@ -3,11 +3,15 @@ use crate::transport::{
     TransportEvent,
 };
 use crate::Result;
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc::unbounded_channel,
+    time::timeout,
 };
+
+/// Far below the 32 seconds after which the kernel ends such a connection itself.
+const LIMIT: Duration = Duration::from_secs(10);
 
 const INVITE: &str = "INVITE sip:bob@localhost SIP/2.0\r\n\
     Via: SIP/2.0/TLS 127.0.0.1:5061;branch=z9hG4bK-test\r\n\
@@ -35,14 +39,23 @@ async fn late_reader_gets_every_answer() -> Result<()> {
     let (addr, conn) = test_connection().await?;
     let (socket, mut peer) = tokio::io::duplex(1024);
     let (read, write) = tokio::io::split(socket);
-    let stream = StreamConnectionInner::new(addr.clone(), addr, read, write);
+    let stream = Arc::new(StreamConnectionInner::new(addr.clone(), addr, read, write));
     let (sender, mut events) = unbounded_channel();
+    let served = stream.clone();
+    tokio::spawn(async move { served.serve_loop(sender, conn, Duration::ZERO).await });
+    // The serve loop now waits. Only a send can tell it that bytes are left to write.
+    tokio::task::yield_now().await;
     let exchange = async {
-        for index in 0..2048 {
+        for index in 0..4096 {
             stream
                 .send_raw(&[index as u8; 1024])
                 .now_or_never()
                 .expect("send waited")?;
+        }
+        let mut buf = [0; 1024];
+        for index in 0..2 {
+            peer.read_exact(&mut buf).await?;
+            assert_eq!(buf, [index as u8; 1024]);
         }
         peer.write_all(b"\r\n\r\n").await?;
         peer.write_all(INVITE.as_bytes()).await?;
@@ -50,8 +63,7 @@ async fn late_reader_gets_every_answer() -> Result<()> {
             events.recv().await,
             Some(TransportEvent::Incoming(..))
         ));
-        let mut buf = [0; 1024];
-        for index in 0..2048 {
+        for index in 2..4096 {
             peer.read_exact(&mut buf).await?;
             assert_eq!(buf, [index as u8; 1024]);
         }
@@ -59,10 +71,7 @@ async fn late_reader_gets_every_answer() -> Result<()> {
         assert_eq!(&buf[..2], b"\r\n");
         Ok(())
     };
-    tokio::select! {
-        result = stream.serve_loop(sender, conn, Duration::ZERO) => panic!("early close: {result:?}"),
-        result = exchange => result,
-    }
+    timeout(LIMIT, exchange).await.expect("answers missing")
 }
 
 #[cfg(feature = "rustls")]
@@ -114,7 +123,7 @@ mod tls {
         listener
             .serve_listener(endpoint.inner.transport_layer.inner.clone())
             .await?;
-        Ok((addr, TlsConnector::from(std::sync::Arc::new(config))))
+        Ok((addr, TlsConnector::from(Arc::new(config))))
     }
 
     #[tokio::test]
@@ -143,14 +152,20 @@ mod tls {
         };
         tx.reply_with(StatusCode::Ringing, vec![], Some(vec![b'a'; 32768]))
             .await?;
-        peer.write_all(INVITE.repeat(512).as_bytes()).await?;
-        peer.flush().await?;
+        // Each repeat makes the server send its answer again.
+        let repeat = async {
+            while peer.write_all(INVITE.as_bytes()).await.is_ok() {}
+            closed.cancelled().await;
+        };
         tokio::select! {
-            _ = closed.cancelled() => {}
+            result = timeout(LIMIT, closed.cancelled()) => result.expect("connection still open"),
+            _ = repeat => {}
             msg = tx.receive() => panic!("unexpected transaction event: {msg:?}"),
         }
         // Even a retained connection handle must not keep the socket open.
-        let _ = tokio::io::copy(&mut peer, &mut tokio::io::sink()).await;
+        let _ = timeout(LIMIT, tokio::io::copy(&mut peer, &mut tokio::io::sink()))
+            .await
+            .expect("socket still open");
         assert!(conn.send_raw(b"late").await.is_err());
 
         other
