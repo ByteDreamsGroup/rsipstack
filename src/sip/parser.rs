@@ -51,8 +51,14 @@ pub(crate) fn content_length(headers: &Headers) -> Result<Option<usize>, Error> 
     Ok(length)
 }
 
+pub(crate) fn stream_content_length(data: &[u8]) -> crate::Result<usize> {
+    let (_, headers, _) = parse_headers(data)?;
+    content_length(&headers)?
+        .ok_or_else(|| crate::Error::Error("Missing Content-Length on SIP stream".into()))
+}
+
 /// Read the header block for stream framing before validating the message.
-pub(crate) fn parse_headers(data: &[u8]) -> Result<(Cow<'_, str>, Headers, usize), Error> {
+fn parse_headers(data: &[u8]) -> Result<(Cow<'_, str>, Headers, usize), Error> {
     let sep = find_double_crlf(data)
         .ok_or_else(|| Error::ParseError("SIP message: missing \\r\\n\\r\\n separator".into()))?;
 

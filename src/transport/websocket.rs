@@ -375,7 +375,7 @@ impl StreamConnection for WebSocketConnection {
                             ) {
                                 Ok(msg) => msg,
                                 Err(e) => {
-                                    warn!(error = ?e, "Error updating received SIP message");
+                                    warn!(error = ?e, src = %remote_addr, "Error updating received SIP message");
                                     continue;
                                 }
                             };

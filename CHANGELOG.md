@@ -3,7 +3,8 @@
 ## 0.8.13
 
 - Invalid UTF-8 in SIP text no longer hides later headers. Call-ID, tags, Via and Contact addresses reject replacement characters.
-- A refused SIP message with a valid Content-Length no longer closes the stream (RFC 3261 §18.3).
+- Stream readers skip a refused SIP message when they can read its header block
+  and Content-Length (RFC 3261 §18.3).
 - Server transactions no longer wait indefinitely when a queued final response fails to send.
 - Typed `Session-Expires` and `Min-SE` headers (RFC 4028) expose the session
   interval, the optional refresher on `Session-Expires` and other parameters.
