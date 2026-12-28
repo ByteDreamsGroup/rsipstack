@@ -288,7 +288,17 @@ pub fn close<T>(rx: &Receiver<T>) {
 #[cfg(test)]
 #[test]
 fn bounded_receiver_drains_then_closes_with_the_last_sender() {
+    use alloc::task::Wake;
+    use core::future::Future;
+    use core::task::Context;
     use futures::FutureExt;
+
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 
     let (tx, rx) = channel(1);
     let last = tx.clone();
@@ -301,7 +311,11 @@ fn bounded_receiver_drains_then_closes_with_the_last_sender() {
 
     let (tx, rx) = channel::<()>(1);
     let mut waiting = core::pin::pin!(rx.recv());
-    assert!(waiting.as_mut().now_or_never().is_none());
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = woken.clone().into();
+    let mut cx = Context::from_waker(&waker);
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
     drop(tx);
+    assert!(woken.0.load(Ordering::SeqCst));
     assert_eq!(waiting.now_or_never(), Some(None));
 }
