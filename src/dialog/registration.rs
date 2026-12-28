@@ -582,9 +582,11 @@ impl Registration {
 
                             // The retry clones the previous request. Only a generated
                             // Contact should follow the address learned from Via.
-                            if let (None, Some(pa)) = (&self.contact, &self.public_address) {
-                                sent_contact.uri.host_with_port = pa.clone();
-                                tx.original.headers.unique_push(sent_contact.clone().into());
+                            if self.contact.is_none() {
+                                if let Some(ref pa) = self.public_address {
+                                    sent_contact.uri.host_with_port = pa.clone();
+                                    tx.original.headers.unique_push(sent_contact.clone().into());
+                                }
                             }
 
                             tx.send().await?;
