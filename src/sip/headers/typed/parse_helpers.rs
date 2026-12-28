@@ -189,7 +189,11 @@ pub(crate) fn validate_display_name(display_raw: &str) -> Result<Option<String>,
     if !display_raw.split_whitespace().all(is_token) {
         return Err(Error::ParseError("invalid display name".into()));
     }
-    Ok(Some(display_raw.to_string()))
+    // RFC 3261 §25.1: LWS between the tokens means one space. A quoted string
+    // that kept a stray CR would not parse again.
+    Ok(Some(
+        display_raw.split_whitespace().collect::<Vec<_>>().join(" "),
+    ))
 }
 
 /// Unescape RFC 3261 quoted-pairs (`\X` → `X`) inside a quoted string.

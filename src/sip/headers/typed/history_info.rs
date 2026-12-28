@@ -172,6 +172,16 @@ mod tests {
     }
 
     #[test]
+    fn display_name_tokens_are_joined_by_one_space() {
+        let entry =
+            HistoryInfoEntry::parse("Alice\r Sales <sip:alice@example.com>;index=1").unwrap();
+        assert_eq!(
+            entry.to_string(),
+            r#""Alice Sales" <sip:alice@example.com>;index=1"#
+        );
+    }
+
+    #[test]
     fn parse_single_entry() {
         let h = HistoryInfo::parse("<sip:bob@biloxi.example.com>;index=1").unwrap();
         assert_eq!(h.entries.len(), 1);
