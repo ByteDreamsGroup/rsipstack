@@ -605,7 +605,7 @@ impl EndpointInner {
             msg
         };
 
-        if let Some(tu) = self.transactions.get(&key) {
+        let (msg, connection) = if let Some(tu) = self.transactions.get(&key) {
             if let (Some(time), Some(receipts)) = (received_at, self.receipt_times.get(&key)) {
                 receipts.record(&msg, time);
             }
@@ -618,11 +618,16 @@ impl EndpointInner {
                     }
                 }
             }
-            tu.send(TransactionEvent::Received(msg, Some(connection)))
-                .map_err(|e| Error::TransactionError(e.to_string(), key))?;
-            return Ok(());
-        }
-        // if the transaction is not exist, create a new transaction
+            match tu.send(TransactionEvent::Received(msg, Some(connection))) {
+                Ok(()) => return Ok(()),
+                Err(error::SendError(TransactionEvent::Received(msg, Some(connection)))) => {
+                    (msg, connection)
+                }
+                Err(_) => unreachable!(),
+            }
+        } else {
+            (msg, connection)
+        };
         let request = match msg {
             SipMessage::Request(req) => req,
             SipMessage::Response(resp) => {
@@ -642,6 +647,7 @@ impl EndpointInner {
             _ => {}
         }
 
+        // The transaction may have ended since the first lookup, even during tu.send.
         if let Some(response) = self.finished_transactions.get(&key).flatten() {
             return self.repeat_response(&request, response, &connection).await;
         }
@@ -774,6 +780,7 @@ impl EndpointInner {
                 TransactionTimer::TimerCleanup(key.clone()), // maybe use TimerK ???
             );
 
+            // Publish the response before removal so a repeat cannot miss both tables.
             self.finished_transactions.insert(key.clone(), Some(msg));
         }
         self.receipt_times.remove(key);
