@@ -63,9 +63,13 @@ impl InviteDialog {
         self.inner.role
     }
 
-    /// Use this connection and its peer address for subsequent dialog requests.
-    /// The initial INVITE transaction keeps its own connection.
+    /// Use this connection for subsequent dialog requests. A UDP peer address
+    /// applies only with `symmetric_udp` and without a route set or outbound proxy.
+    /// Ignored on unconfirmed client dialogs so CANCEL follows the INVITE.
     pub fn set_connection(&self, connection: crate::transport::SipConnection) {
+        if self.role() == TransactionRole::Client && !self.inner.is_confirmed() {
+            return;
+        }
         self.inner.set_server_connection(Some(connection));
     }
 
