@@ -547,6 +547,19 @@ impl Transaction {
         }
     }
 
+    fn store_response(&mut self, response: Response, new_state: &TransactionState) {
+        if self.transaction_type == TransactionType::ServerInvite
+            && self.state != *new_state
+            && matches!(
+                new_state,
+                TransactionState::Accepted | TransactionState::Completed
+            )
+        {
+            self.ack_dialog = DialogId::try_from((&response, TransactionRole::Server)).ok();
+        }
+        self.last_response = Some(response);
+    }
+
     /// Send a server response.
     ///
     /// Validates the state transition, stores the response as `last_response`,
@@ -589,7 +602,11 @@ impl Transaction {
     /// inside `tokio::select!` / `tokio::time::timeout` unless this hazard
     /// is acceptable. Prefer the `TransactionEvent::Respond` channel for
     /// cancellation-aware integration.
-    pub async fn respond(&mut self, mut response: Response) -> Result<()> {
+    pub async fn respond(&mut self, response: Response) -> Result<()> {
+        self.send_response(response, false).await
+    }
+
+    async fn send_response(&mut self, mut response: Response, queued_final: bool) -> Result<()> {
         match self.transaction_type {
             TransactionType::ServerInvite | TransactionType::ServerNonInvite => {}
             _ => {
@@ -603,10 +620,16 @@ impl Transaction {
         let new_state = self.response_state(&response.status_code);
         self.can_transition(&new_state)?;
 
-        let connection = self.connection.as_ref().ok_or(Error::TransactionError(
-            "no connection found".to_string(),
-            self.key.clone(),
-        ))?;
+        let Some(connection) = self.connection.clone() else {
+            if queued_final {
+                // A repeated INVITE can supply the connection for Timer G.
+                self.store_response(response, &new_state);
+            }
+            return Err(Error::TransactionError(
+                "no connection found".to_string(),
+                self.key.clone(),
+            ));
+        };
 
         // RFC 3261 §8.2.6.1: a 100 carries the request's Timestamp, and only that.
         if response.status_code.code() == StatusCode::Trying.code() {
@@ -628,10 +651,9 @@ impl Transaction {
         };
         trace!(key = %self.key, response = %response, "responding");
 
-        match response.clone() {
-            SipMessage::Response(resp) => self.last_response.replace(resp),
-            _ => None,
-        };
+        if let SipMessage::Response(resp) = &response {
+            self.store_response(resp.clone(), &new_state);
+        }
         if self.key.is_legacy() && self.transaction_type == TransactionType::ServerInvite {
             if let Some(resp) = self
                 .last_response
@@ -648,18 +670,6 @@ impl Transaction {
         // the route the ACK takes (new branch, matched by dialog and CSeq)
         // before sending, so that ACK waits in this transaction's queue.
         // The guard removes it again if the send fails or is cancelled.
-        if self.transaction_type == TransactionType::ServerInvite
-            && self.state != new_state
-            && matches!(
-                new_state,
-                TransactionState::Accepted | TransactionState::Completed
-            )
-        {
-            self.ack_dialog = self
-                .last_response
-                .as_ref()
-                .and_then(|resp| DialogId::try_from((resp, TransactionRole::Server)).ok());
-        }
         let ack_route = self
             .ack_dialog
             .as_ref()
@@ -1104,14 +1114,8 @@ impl Transaction {
                         self.state,
                         TransactionState::Trying | TransactionState::Proceeding
                     );
-                if queued_final && self.connection.is_none() {
-                    // A repeat may supply the connection missing from this delivery.
-                    self.last_response = Some(response);
-                    self.transition(TransactionState::Terminated).ok();
-                    return None;
-                }
                 let target = self.response_state(&response.status_code);
-                if let Err(e) = self.respond(response).await {
+                if let Err(e) = self.send_response(response, queued_final).await {
                     // The TU has given us its final response. A failed write
                     // must not leave us waiting for another one (RFC 3261
                     // §17.2.1 and §17.2.2, RFC 6026 §7.1). A

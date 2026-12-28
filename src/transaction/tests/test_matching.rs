@@ -747,26 +747,50 @@ async fn endpoint_routes_cancel_response_to_client_cancel_only() {
 
 #[tokio::test]
 async fn queued_final_without_connection_survives_for_repeat() -> crate::Result<()> {
+    use crate::transaction::TransactionState;
     for (verb, status) in [
         (Method::Invite, StatusCode::OK),
         (Method::Invite, StatusCode::BusyHere),
         (Method::Options, StatusCode::OK),
     ] {
         let ep = EndpointBuilder::new().build().inner;
+        let accepted = verb == Method::Invite && status == StatusCode::OK;
         let req = method(request("z9hG4bK-queued"), verb);
         let mut tx = Transaction::new_server(server(&req), req.clone(), ep.clone(), None);
-        let response = ep.make_response(&req, status, None);
+        let mut response = ep.make_response(&req, status, None);
+        response.to_header_mut()?.mut_tag("server".into())?;
         assert!(tx.respond(response.clone()).await.is_err());
         assert!(tx.last_response.is_none());
         tx.dispatch_event(TransactionEvent::Respond(response.clone()))
             .await;
         let (conn, addr, mut out) = channel().await;
-        ep.on_received_message(req.into(), conn, &addr).await?;
+        ep.on_received_message(req.into(), conn.clone(), &addr)
+            .await?;
+        if accepted {
+            assert_eq!(tx.state, TransactionState::Accepted);
+            let repeat = tx.tu_receiver.try_recv().unwrap();
+            assert!(tx.dispatch_event(repeat).await.is_none());
+            assert!(out.is_empty());
+            let timer = ep.timers.cancel(tx.timer_g.take().unwrap()).unwrap();
+            tx.dispatch_event(TransactionEvent::Timer(timer)).await;
+            assert_eq!(tx.state, TransactionState::Accepted);
+            assert!(tx.timer_l.is_some());
+        }
         let TransportEvent::Incoming(SipMessage::Response(repeat), _, _) = out.try_recv().unwrap()
         else {
             panic!("expected the queued final response");
         };
         assert_eq!(repeat.status_code, response.status_code);
+        if accepted {
+            let mut ack = method(request("z9hG4bK-new-branch"), Method::Ack);
+            *ack.to_header_mut()? = repeat.to_header()?.clone();
+            ep.on_received_message(ack.into(), conn, &addr).await?;
+            let event = tx.tu_receiver.try_recv().unwrap();
+            assert!(
+                matches!(tx.dispatch_event(event).await, Some(Some(SipMessage::Request(r))) if r.method == Method::Ack)
+            );
+        }
+        assert_eq!(tx.state, TransactionState::Terminated);
     }
     Ok(())
 }

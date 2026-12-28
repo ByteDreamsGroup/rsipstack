@@ -33,7 +33,9 @@
 - Stored ACKs used to answer retransmitted 2xx responses after Timer M.
   They now expire at Timer M even if the transaction owner drops it early
   (RFC 6026 §§7.2, 8.9).
-- A queued final response without a connection is saved for a repeated request.
+- With no connection, a queued INVITE 2xx stays in `Accepted` until ACK
+  or Timer L. A repeated INVITE supplies the connection for Timer G to
+  send the stored 2xx. Other queued final responses are saved for repeats.
 - Raw header values, From and To addresses and shared parameter parsing
   trim only space and horizontal tab at the edges. Checked parameter values
   reject other controls. Via and Contact still trim additional whitespace.
