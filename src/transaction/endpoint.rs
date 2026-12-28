@@ -515,25 +515,10 @@ impl EndpointInner {
                                 if !key.cancels(k) {
                                     return None;
                                 }
-                                match v {
-                                    Some(SipMessage::Response(r))
-                                        if r.status_code.kind()
-                                            != crate::sip::StatusCodeKind::Provisional =>
-                                    {
-                                        Some(r.clone())
-                                    }
-                                    _ => None,
-                                }
+                                Self::final_response(v.as_ref()).cloned()
                             })
                         });
-                        let status = if response.is_some() {
-                            crate::sip::StatusCode::OK
-                        } else {
-                            crate::sip::StatusCode::CallTransactionDoesNotExist
-                        };
-                        return self
-                            .reply_cancel(req, status, response.as_ref(), &connection)
-                            .await;
+                        return self.reply_cancel(req, response.as_ref(), &connection).await;
                     }
                 }
             }
@@ -640,8 +625,9 @@ impl EndpointInner {
 
         match request.method {
             crate::sip::Method::Cancel => {
-                let status = crate::sip::StatusCode::CallTransactionDoesNotExist;
-                return self.reply_cancel(&request, status, None, &connection).await;
+                let message = self.finished_transactions.get(&key).flatten();
+                let response = Self::final_response(message.as_ref());
+                return self.reply_cancel(&request, response, &connection).await;
             }
             crate::sip::Method::Ack => return Ok(()),
             _ => {}
@@ -741,14 +727,29 @@ impl EndpointInner {
         }
     }
 
+    fn final_response(message: Option<&SipMessage>) -> Option<&crate::sip::Response> {
+        match message? {
+            SipMessage::Response(resp)
+                if resp.status_code.kind() != crate::sip::StatusCodeKind::Provisional =>
+            {
+                Some(resp)
+            }
+            _ => None,
+        }
+    }
+
     /// Answer a CANCEL that no live transaction handles.
     async fn reply_cancel(
         &self,
         req: &crate::sip::Request,
-        status: crate::sip::StatusCode,
         invite_response: Option<&crate::sip::Response>,
         connection: &SipConnection,
     ) -> Result<()> {
+        let status = if invite_response.is_some() {
+            crate::sip::StatusCode::OK
+        } else {
+            crate::sip::StatusCode::CallTransactionDoesNotExist
+        };
         let resp = self.make_cancel_response(req, status, invite_response);
         let resp = if let Some(ref inspector) = self.message_inspector {
             inspector.before_send(resp.into(), None)

@@ -54,12 +54,13 @@ async fn channel() -> (SipConnection, SipAddr, UnboundedReceiver<TransportEvent>
 #[tokio::test]
 async fn repeated_request_while_transaction_finishes() -> crate::Result<()> {
     for stale_sender in [false, true] {
-        repeat_during_detach(stale_sender).await?;
+        repeat_during_detach(stale_sender, Method::Invite).await?;
+        repeat_during_detach(stale_sender, Method::Cancel).await?;
     }
     Ok(())
 }
 
-async fn repeat_during_detach(stale_sender: bool) -> crate::Result<()> {
+async fn repeat_during_detach(stale_sender: bool, method: Method) -> crate::Result<()> {
     use crate::transaction::endpoint::MessageInspector;
     use crate::transport::{udp::UdpConnection, TransportLayer};
     use std::sync::{Arc, Mutex};
@@ -129,11 +130,27 @@ async fn repeat_during_detach(stale_sender: bool) -> crate::Result<()> {
     let len = timeout(wait, peer.recv(&mut buf)).await.unwrap()?;
     let answer = buf[..len].to_vec();
     *first.lock().unwrap() = Some(tx);
-    peer.send_to(&packet, local).await?;
-    tokio::select! {
-        _ = incoming.recv() => panic!("repeated INVITE reached the application twice"),
-        received = timeout(wait, peer.recv(&mut buf)) => {
-            assert_eq!(&buf[..received.unwrap()?], answer);
+    if method == Method::Cancel {
+        let invite = SipMessage::try_from(answer.as_slice())?;
+        let tag = invite.to_header()?.tag()?.unwrap();
+        let cancel = endpoint.inner.make_cancel(&req)?.to_bytes();
+        for _ in 0..2 {
+            peer.send_to(&cancel, local).await?;
+            let len = timeout(wait, peer.recv(&mut buf)).await.unwrap()?;
+            let SipMessage::Response(response) = SipMessage::try_from(&buf[..len])? else {
+                panic!("expected a CANCEL response");
+            };
+            assert_eq!(response.status_code, StatusCode::OK);
+            assert_eq!(response.cseq_header()?.method()?, Method::Cancel);
+            assert_eq!(response.to_header()?.tag()?.as_ref(), Some(&tag));
+        }
+    } else {
+        peer.send_to(&packet, local).await?;
+        tokio::select! {
+            _ = incoming.recv() => panic!("repeated INVITE reached the application twice"),
+            received = timeout(wait, peer.recv(&mut buf)) => {
+                assert_eq!(&buf[..received.unwrap()?], answer);
+            }
         }
     }
     assert!(first.lock().unwrap().is_none());
