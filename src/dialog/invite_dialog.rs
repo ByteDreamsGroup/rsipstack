@@ -740,6 +740,9 @@ impl InviteDialog {
     /// Once queued, the BYE continues if the caller stops waiting. Dropping
     /// the future while it still waits for an ACK to go out cancels this
     /// hang-up. A later call can still send the BYE.
+    ///
+    /// Hang up before cancelling the endpoint's token because after cancellation
+    /// only a BYE that can be written immediately goes out.
     pub async fn bye_with_headers(&self, headers: Option<Vec<Header>>) -> Result<()> {
         let confirmed_or_waiting_ack = self.inner.is_confirmed()
             || (self.role() == TransactionRole::Server && self.inner.waiting_ack());

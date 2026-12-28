@@ -161,6 +161,9 @@ impl ClientInviteDialog {
     /// Once queued, the BYE continues if the caller stops waiting. Dropping
     /// the future while it still waits for an ACK to go out cancels this
     /// hang-up. A later call can still send the BYE.
+    ///
+    /// Hang up before cancelling the endpoint's token because after cancellation
+    /// only a BYE that can be written immediately goes out.
     pub async fn bye_with_headers(&self, headers: Option<Vec<crate::sip::Header>>) -> Result<()> {
         InviteDialog::from(self.clone())
             .bye_with_headers(headers)
