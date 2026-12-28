@@ -133,11 +133,7 @@ impl ReloadableCertResolver {
         Ok(Self::from_certified_key(certified_key, provider))
     }
 
-    /// `provider` reads the private key of a later [`Self::reload`].
-    pub fn from_certified_key(
-        certified_key: Arc<CertifiedKey>,
-        provider: Arc<CryptoProvider>,
-    ) -> Self {
+    fn from_certified_key(certified_key: Arc<CertifiedKey>, provider: Arc<CryptoProvider>) -> Self {
         Self {
             key_and_cert: crate::platform::sync::RwLock::new(TlsKeyAndCert { certified_key }),
             provider,
@@ -320,6 +316,10 @@ impl TlsListenerConnection {
 
     /// Like [`Self::new`], for an application that has already loaded its
     /// certificate chain and private key into rustls's own type.
+    ///
+    /// The handshakes and a later [`Self::reload_tls_config`] use rustls's
+    /// process-wide crypto provider, as described at [`TlsConfig`]. If rustls has none,
+    /// this call panics. A reload still takes PEM with a PKCS#8 or PKCS#1 key.
     pub async fn with_certified_key(
         local_addr: SocketAddr,
         external: Option<SocketAddr>,
