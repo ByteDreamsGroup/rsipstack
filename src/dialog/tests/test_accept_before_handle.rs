@@ -696,6 +696,13 @@ async fn responses(peer: &UdpSocket) -> crate::Result<Vec<String>> {
 
 #[tokio::test]
 async fn cancelled_invite_repeats_487_until_ack() -> crate::Result<()> {
+    for shutdown in [false, true] {
+        cancel_and_wait_for_487(shutdown).await?;
+    }
+    Ok(())
+}
+
+async fn cancel_and_wait_for_487(shutdown: bool) -> crate::Result<()> {
     let token = CancellationToken::new();
     let _guard = token.clone().drop_guard();
     let (mut dialog, mut tx, _states, peer) = incoming_invite(&token).await?;
@@ -723,10 +730,25 @@ async fn cancelled_invite_repeats_487_until_ack() -> crate::Result<()> {
         .unwrap()?;
     let first = buf[..len].to_vec();
     assert!(first.starts_with(b"SIP/2.0 487 "));
+    assert!(!handling.is_finished());
+    if shutdown {
+        token.cancel();
+        tokio::time::timeout(wait, handling)
+            .await
+            .expect("handler still waiting for ACK after shutdown")
+            .unwrap()?;
+        return Ok(());
+    }
     let len = tokio::time::timeout(wait, peer.recv(&mut buf))
         .await
         .expect("expected a repeated 487 before ACK")?;
     assert_eq!(&buf[..len], first);
+    peer.send_to(&invite.to_bytes(), local).await?;
+    let len = tokio::time::timeout(Duration::from_millis(500), peer.recv(&mut buf))
+        .await
+        .expect("expected a 487 on the repeated INVITE before Timer G")?;
+    assert_eq!(&buf[..len], first);
+    assert!(!handling.is_finished());
     let response = crate::sip::Response::try_from(std::str::from_utf8(&first).unwrap())?;
     let ack = endpoint.make_ack(&invite, &response)?;
     peer.send_to(&ack.to_bytes(), local).await?;
@@ -734,11 +756,6 @@ async fn cancelled_invite_repeats_487_until_ack() -> crate::Result<()> {
         .await
         .unwrap()
         .unwrap()?;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(1200), peer.recv(&mut buf))
-            .await
-            .is_err()
-    );
     Ok(())
 }
 

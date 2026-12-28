@@ -1288,10 +1288,18 @@ impl InviteDialog {
                             if tx
                                 .connection
                                 .as_ref()
-                                .is_some_and(|conn| conn.is_reliable())
+                                .is_some_and(|conn| !conn.is_reliable())
                             {
-                                break;
+                                // In Completed only ACK reaches the dialog. Timers stop
+                                // with the endpoint, so stop waiting then as well.
+                                let shutdown = tx.endpoint_inner.cancel_token.clone();
+                                crate::platform::select2(
+                                    core::pin::pin!(shutdown.cancelled()),
+                                    core::pin::pin!(tx.receive()),
+                                )
+                                .await;
                             }
+                            break;
                         }
                         _ => {}
                     },
