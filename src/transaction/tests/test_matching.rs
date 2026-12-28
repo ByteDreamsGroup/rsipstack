@@ -53,12 +53,22 @@ async fn channel() -> (SipConnection, SipAddr, UnboundedReceiver<TransportEvent>
 
 #[tokio::test]
 async fn repeated_request_while_transaction_finishes() -> crate::Result<()> {
+    for stale_sender in [false, true] {
+        repeat_during_detach(stale_sender).await?;
+    }
+    Ok(())
+}
+
+async fn repeat_during_detach(stale_sender: bool) -> crate::Result<()> {
     use crate::transaction::endpoint::MessageInspector;
     use crate::transport::{udp::UdpConnection, TransportLayer};
     use std::sync::{Arc, Mutex};
     use tokio_util::sync::CancellationToken;
 
-    struct Finish(Arc<Mutex<Option<Transaction>>>);
+    struct Finish {
+        first: Arc<Mutex<Option<Transaction>>>,
+        stale_sender: bool,
+    }
 
     impl MessageInspector for Finish {
         fn before_send(&self, msg: SipMessage, _: Option<&SipAddr>) -> SipMessage {
@@ -66,8 +76,17 @@ async fn repeated_request_while_transaction_finishes() -> crate::Result<()> {
         }
 
         fn after_received(&self, msg: SipMessage, _: Option<&SipAddr>) -> SipMessage {
-            let first = self.0.lock().unwrap().take();
-            drop(first);
+            let first = self.first.lock().unwrap().take();
+            if let Some(tx) = first {
+                let endpoint = tx.endpoint_inner.clone();
+                let key = tx.key.clone();
+                let sender = tx.tu_sender.clone();
+                drop(tx);
+                if self.stale_sender {
+                    // Model a sender obtained just before the receiver was dropped.
+                    endpoint.attach_transaction(&key, sender);
+                }
+            }
             msg
         }
     }
@@ -84,7 +103,10 @@ async fn repeated_request_while_transaction_finishes() -> crate::Result<()> {
     let endpoint = EndpointBuilder::new()
         .with_transport_layer(layer)
         .with_cancel_token(token.child_token())
-        .with_inspector(Box::new(Finish(first.clone())))
+        .with_inspector(Box::new(Finish {
+            first: first.clone(),
+            stale_sender,
+        }))
         .build();
     let mut incoming = endpoint.incoming_transactions()?;
     let inner = endpoint.inner.clone();
