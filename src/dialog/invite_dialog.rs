@@ -63,6 +63,12 @@ impl InviteDialog {
         self.inner.role
     }
 
+    /// Use this connection and its peer address for subsequent dialog requests.
+    /// The initial INVITE transaction keeps its own connection.
+    pub fn set_connection(&self, connection: crate::transport::SipConnection) {
+        self.inner.set_server_connection(Some(connection));
+    }
+
     pub fn id(&self) -> DialogId {
         self.inner.id.lock().clone()
     }
