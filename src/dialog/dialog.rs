@@ -1886,6 +1886,9 @@ impl DialogInner {
         headers: Option<Vec<Header>>,
         body: Option<Vec<u8>>,
     ) -> futures::future::BoxFuture<'_, Result<Option<Response>>> {
+        if method == Method::Bye {
+            return self.send_bye_request(headers, body, None).boxed();
+        }
         async move {
             let reservation = if method == Method::Invite {
                 Some(
@@ -1903,10 +1906,7 @@ impl DialogInner {
             if !self.can_send(&method) {
                 return Ok(None);
             }
-            let request = self.make_request(method.clone(), None, None, None, headers, body)?;
-            if method == Method::Bye {
-                self.bye_sent.store(true, Ordering::SeqCst);
-            }
+            let request = self.make_request(method, None, None, None, headers, body)?;
             self.send_dialog_request(request, None, guard, reservation)
                 .await
         }
@@ -1986,7 +1986,7 @@ impl DialogInner {
     ) -> Result<()> {
         {
             let state = self.state.lock();
-            if state.is_terminated() {
+            if state.is_terminated() || self.bye_sent.load(Ordering::SeqCst) {
                 return Ok(());
             }
             self.record_local_termination();
@@ -2003,10 +2003,47 @@ impl DialogInner {
                 return Err(crate::Error::Error("INVITE ACK was interrupted".into()));
             }
         }
-        let result = self.send_request(Method::Bye, headers, None).await;
-        let id = self.id.lock().clone();
-        self.transition(DialogState::Terminated(id, reason));
-        result.map(|_| ())
+        self.send_bye_request(headers, None, Some(reason))
+            .await
+            .map(|_| ())
+    }
+
+    async fn send_bye_request(
+        &self,
+        headers: Option<Vec<Header>>,
+        body: Option<Vec<u8>>,
+        reason: Option<TerminatedReason>,
+    ) -> Result<Option<Response>> {
+        let guard = self.outgoing.lock().await;
+        let request = {
+            // Timer L can end the dialog before its BYE gets to the front
+            // of the queue. Decide under the same lock as that transition.
+            let state = self.state.lock();
+            if self.bye_sent.load(Ordering::SeqCst) || (reason.is_some() && state.is_terminated()) {
+                return Ok(None);
+            }
+            let request = self.make_request(Method::Bye, None, None, None, headers, body);
+            if request.is_ok() {
+                self.bye_sent.store(true, Ordering::SeqCst);
+            }
+            request
+        };
+        // A transaction can return Ok(None) too. Only the sender gets here.
+        let result = match request {
+            Ok(request) => {
+                self.send_dialog_request(request, None, Some(guard), None)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Some(reason) = reason {
+            let id = self.id.lock().clone();
+            self.transition(DialogState::Terminated(id, reason));
+        } else if self.is_session_over() {
+            // Timer L already published Terminated before queuing its BYE.
+            self.abort_active_client_txs();
+        }
+        result
     }
 
     /// End a dialog a forked 2xx established (RFC 3261 §13.2.2.4).
@@ -2074,22 +2111,24 @@ impl DialogInner {
     /// ACK. The dialog is terminated with [`TerminatedReason::Timeout`] and the
     /// session is ended with a BYE.
     pub(super) async fn end_session_without_ack(&self, tx: &Transaction, answered_2xx: bool) {
-        if !answered_2xx
-            || tx.state != crate::transaction::TransactionState::Terminated
-            || self.is_terminated()
-        {
+        if !answered_2xx || tx.state != crate::transaction::TransactionState::Terminated {
             return;
         }
         let id = self.id.lock().clone();
-        warn!(%id, "no ACK for the 2xx within 64*T1, ending the session");
-        self.transition(DialogState::Terminated(
-            id.clone(),
-            TerminatedReason::Timeout,
-        ));
+        {
+            let mut state = self.state.lock();
+            if state.is_terminated() || self.bye_sent.load(Ordering::SeqCst) {
+                return;
+            }
+            warn!(%id, "no ACK for the 2xx within 64*T1, ending the session");
+            self.transition_locked(
+                &mut state,
+                DialogState::Terminated(id.clone(), TerminatedReason::Timeout),
+            );
+        }
         if let Err(e) = self.send_request(Method::Bye, None, None).await {
             warn!(%id, error = %e, "BYE after missing ACK failed");
         }
-        self.abort_active_client_txs();
     }
 
     pub fn snapshot(&self) -> DialogSnapshot {

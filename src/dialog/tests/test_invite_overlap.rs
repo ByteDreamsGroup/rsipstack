@@ -802,6 +802,62 @@ async fn dialog_token_is_cancelled_when_terminated_is_published() {
     assert!(token.is_cancelled());
 }
 
+#[tokio::test]
+async fn simultaneous_byes_send_one_request() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let dialog = f.dialog.clone();
+    let queue = dialog.inner.outgoing.lock().await;
+    let mut first = Box::pin(dialog.bye());
+    assert!(first.as_mut().now_or_never().is_none());
+    let mut second = Box::pin(dialog.bye());
+    assert!(second.as_mut().now_or_never().is_none());
+    drop(queue);
+    assert!(first.as_mut().now_or_never().is_none());
+    let bye = f.next_request(Method::Bye);
+    assert!(matches!(second.now_or_never(), Some(Ok(()))));
+    assert_eq!(
+        dialog.inner.get_local_seq(),
+        bye.cseq_header().unwrap().seq().unwrap()
+    );
+    assert!(f.wire.try_recv().is_err());
+    assert!(f.states.try_recv().is_err());
+    f.respond(&bye, StatusCode::OK, vec![]);
+    first.await.unwrap();
+    assert!(matches!(
+        f.states.try_recv(),
+        Ok(DialogState::Terminated(_, TerminatedReason::UacBye))
+    ));
+}
+
+#[tokio::test]
+async fn timer_l_does_not_send_a_second_bye() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let dialog = f.dialog.clone();
+    let mut update = Box::pin(dialog.update(None, None));
+    assert!(update.as_mut().now_or_never().is_none());
+    f.next_request(Method::Update);
+    let mut sending = Box::pin(dialog.bye());
+    assert!(sending.as_mut().now_or_never().is_none());
+    let bye = f.next_request(Method::Bye);
+    let mut expired = f.transaction(Method::Invite, 2);
+    expired.state = TransactionState::Terminated;
+    assert!(dialog
+        .inner
+        .end_session_without_ack(&expired, true)
+        .now_or_never()
+        .is_some());
+    assert!(f.wire.try_recv().is_err());
+    assert!(f.states.try_recv().is_err());
+    assert!(update.as_mut().now_or_never().is_none());
+    f.respond(&bye, StatusCode::OK, vec![]);
+    sending.await.unwrap();
+    assert!(matches!(update.now_or_never(), Some(Ok(None))));
+    assert!(matches!(
+        f.states.try_recv(),
+        Ok(DialogState::Terminated(_, TerminatedReason::UasBye))
+    ));
+}
+
 /// RFC 3261 §15.1.1: the session is over once our BYE is handed to its
 /// transaction, although the dialog is confirmed until the BYE is answered.
 #[tokio::test]
@@ -1472,11 +1528,10 @@ async fn early_update_registry_lookup_requires_the_learned_remote_tag() {
 /// BYE. Whichever wins, one of them must go out.
 #[tokio::test]
 async fn hangup_racing_a_2xx_sends_cancel_or_bye() {
-    let mut fixture = Fixture::new(TransactionRole::Client).await;
-    let id = fixture.dialog.id();
-    let inner = fixture.dialog.inner.clone();
     for round in 0..20_000 {
-        inner.cancel_requested.store(false, Ordering::SeqCst);
+        let mut fixture = Fixture::new(TransactionRole::Client).await;
+        let id = fixture.dialog.id();
+        let inner = fixture.dialog.inner.clone();
         *inner.state.lock() = DialogState::Early(id.clone(), Default::default());
         let start = Barrier::new(2);
         std::thread::scope(|scope| {
@@ -1495,6 +1550,5 @@ async fn hangup_racing_a_2xx_sends_cancel_or_bye() {
             fixture.wire.try_recv().is_ok(),
             "round {round}: hangup() sent neither CANCEL nor BYE"
         );
-        while fixture.wire.try_recv().is_ok() {}
     }
 }
