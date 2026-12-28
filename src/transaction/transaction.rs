@@ -774,12 +774,10 @@ impl Transaction {
     /// Send an ACK for a final response on a client INVITE transaction.
     ///
     /// Reuses an ACK cached by dialog identity and INVITE CSeq, or builds one
-    /// from `last_response` +
-    /// the original INVITE, resolves the destination (Contact for 2xx
-    /// per RFC 3261 §13.2.2.4; Via/Record-Route for 3xx-6xx per §17.1.1.3),
-    /// and sends through either the supplied `connection` argument or, for
-    /// 2xx responses, a transport-layer connection looked up from the
-    /// resolved Contact. For connection-oriented transports the ACK reuses
+    /// from `last_response` and the original INVITE. A non-2xx ACK follows
+    /// the INVITE. A 2xx ACK follows the route set, then Contact unless
+    /// symmetric UDP selects the INVITE destination instead of Contact.
+    /// For connection-oriented transports the ACK reuses
     /// the flow the response arrived on (RFC 7118 §5) instead of dialing
     /// the Record-Route/Contact target. The ACK is recorded as `last_ack`
     /// regardless of send outcome.

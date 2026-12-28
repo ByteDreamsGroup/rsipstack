@@ -96,15 +96,20 @@ async fn test_symmetric_udp_dialog_routing() -> crate::Result<()> {
             )
             .await?;
             let local = udp.get_addr().get_socketaddr()?;
-            layer.add_transport(udp.into());
-            let mut builder = EndpointBuilder::new();
-            if symmetric {
-                builder.with_option(crate::transaction::endpoint::EndpointOption {
-                    symmetric_udp: true,
-                    ..Default::default()
-                });
+            if server && symmetric && !routed {
+                let tcp = TcpListenerConnection::new("127.0.0.1:0".parse()?, None).await?;
+                layer.add_transport(tcp.into());
             }
-            let endpoint = builder
+            layer.add_transport(udp.into());
+            let mut option = crate::transaction::endpoint::EndpointOption {
+                t1: Duration::from_secs(60),
+                ..Default::default()
+            };
+            if symmetric {
+                option.symmetric_udp = true;
+            }
+            let endpoint = EndpointBuilder::new()
+                .with_option(option)
                 .with_transport_layer(layer)
                 .with_cancel_token(token.child_token())
                 .build();
@@ -117,7 +122,12 @@ async fn test_symmetric_udp_dialog_routing() -> crate::Result<()> {
             let contact = UdpSocket::bind("127.0.0.1:0").await?;
             let route = UdpSocket::bind("127.0.0.1:0").await?;
             let source = peer.local_addr()?;
-            let target = format!("sip:bob@{}", contact.local_addr()?);
+            let callee = format!("sip:bob@{}", contact.local_addr()?);
+            let target = if symmetric {
+                format!("{callee};transport=tcp")
+            } else {
+                callee.clone()
+            };
             let contact_header = format!("Contact: <{target}>\r\n");
             let mut headers = contact_header.clone();
             let next = if routed {
@@ -171,7 +181,7 @@ async fn test_symmetric_udp_dialog_routing() -> crate::Result<()> {
             } else {
                 let option = InviteOption {
                     caller: Uri::try_from("sip:alice@example.com")?,
-                    callee: Uri::try_from(target.as_str())?,
+                    callee: Uri::try_from(callee.as_str())?,
                     contact: Uri::try_from(format!("sip:alice@{local}").as_str())?,
                     destination: Some(crate::transport::SipAddr {
                         r#type: None,
@@ -196,6 +206,14 @@ async fn test_symmetric_udp_dialog_routing() -> crate::Result<()> {
                 }
                 let inviting = tokio::spawn(async move { dialogs.do_invite(option, sender).await });
                 let invite = udp_request(&peer, Method::Invite).await?;
+                if symmetric && !routed {
+                    let early = format!("{headers}Require: 100rel\r\nRSeq: 1\r\n");
+                    let progress = response(&invite, 183, "Session Progress", &early);
+                    peer.send_to(progress.as_bytes(), local).await?;
+                    let prack = udp_request(&peer, Method::PRack).await?;
+                    peer.send_to(response(&prack, 200, "OK", "").as_bytes(), local)
+                        .await?;
+                }
                 peer.send_to(response(&invite, 200, "OK", &headers).as_bytes(), local)
                     .await?;
                 udp_request(next, Method::Ack).await?;

@@ -61,7 +61,8 @@ pub struct EndpointOption {
     pub auto_ack_2xx: bool,
     /// Send unrouted UDP dialog requests and 2xx ACKs to the peer's source
     /// or the INVITE destination instead of its Contact (default `false`).
-    /// This local policy (RFC 3261 section 8.1.2) reaches peers behind NAT.
+    /// This local policy (RFC 3261 section 8.1.2) overrides the target
+    /// locator, but not an outbound proxy or a route set.
     pub symmetric_udp: bool,
     /// The Max-Forwards value of each request this endpoint originates
     /// (default 70, the value RFC 3261 section 8.1.1.6 recommends).
