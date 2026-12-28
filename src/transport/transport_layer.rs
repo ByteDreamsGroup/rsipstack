@@ -287,19 +287,16 @@ impl TransportLayer {
         self.inner.lookup(target, self.outbound.as_ref(), key).await
     }
 
-    /// Start registered listeners. Endpoint owns startup after claiming the event receiver.
-    fn pending_listeners(&self) -> Vec<SipConnection> {
-        self.inner
-            .listens
-            .read()
-            .iter()
-            .filter(|listener| !listener.served)
-            .map(|listener| listener.transport.clone())
-            .collect()
+    fn take_unserved_listener(&self) -> Option<SipConnection> {
+        let mut listens = self.inner.listens.write();
+        let listener = listens.iter_mut().find(|listener| !listener.served)?;
+        listener.served = true;
+        Some(listener.transport.clone())
     }
 
+    /// Start registered listeners. Endpoint owns startup after claiming the event receiver.
     pub(crate) async fn serve_listens(&self) -> Result<()> {
-        for transport in self.pending_listeners() {
+        while let Some(transport) = self.take_unserved_listener() {
             let addr = transport.get_addr().clone();
             match TransportLayerInner::serve_listener(self.inner.clone(), transport).await {
                 Ok(()) => {}
@@ -957,20 +954,26 @@ mod tests {
         use crate::transport::TcpListenerConnection;
 
         let token = tokio_util::sync::CancellationToken::new();
+        let _guard = token.clone().drop_guard();
         let tl = super::TransportLayer::new(token.clone());
         let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = occupied.local_addr()?;
         let listener = TcpListenerConnection::new(addr, None).await?;
-        assert!(tl.serve_transport(listener.clone().into()).await.is_err());
+        assert!(matches!(
+            tl.serve_transport(listener.clone().into()).await,
+            Err(crate::Error::IoError(err)) if err.kind() == std::io::ErrorKind::AddrInUse
+        ));
         assert!(tl.get_listen_addrs().is_empty());
 
         drop(occupied);
         tl.serve_transport(listener.clone().into()).await?;
         assert_eq!(tl.get_listen_addrs(), [listener.get_addr().clone()]);
-        assert!(tl.pending_listeners().is_empty());
+        assert!(tl.take_unserved_listener().is_none());
+        let lazy = TcpListenerConnection::new("127.0.0.1:0".parse()?, None).await?;
+        tl.add_transport(lazy.into());
         tl.serve_listens().await?;
+        assert!(tl.take_unserved_listener().is_none());
         tokio::net::TcpStream::connect(addr).await?;
-        token.cancel();
         Ok(())
     }
 
