@@ -96,7 +96,7 @@ impl TcpListenerConnection {
 const TCP_USER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(32);
 
 /// Sends small messages at once. On Linux and Android the kernel also ends a
-/// connection whose peer has stopped reading, so no write waits for it for ever.
+/// connection whose peer has stopped reading, even if the write queue is empty.
 pub(crate) fn set_tcp_options(stream: &TcpStream) {
     let socket = socket2::SockRef::from(stream);
     let result = socket.set_tcp_nodelay(true);
