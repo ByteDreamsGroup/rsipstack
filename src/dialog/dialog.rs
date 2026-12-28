@@ -1841,6 +1841,14 @@ impl DialogInner {
                 _ => break,
             }
         }
+        // A BYE does not end a re-INVITE that crosses it. The peer still answers
+        // (RFC 3261 §15.1.2), and its final response needs our ACK (§17.1.1.2).
+        if method == Method::Invite && !tx.is_terminated() {
+            tx.stop_retransmissions();
+            tx.defer_success_ack = false;
+            tx.force_success_ack = true;
+            crate::platform::spawn_detached(async move { while tx.receive().await.is_some() {} });
+        }
         Ok(None)
     }
 
