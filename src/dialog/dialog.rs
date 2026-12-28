@@ -1856,7 +1856,16 @@ impl DialogInner {
         {
             tx.stop_retransmissions();
             tx.force_success_ack = true;
-            crate::platform::spawn_detached(async move { while tx.receive().await.is_some() {} });
+            // Timers stop with the endpoint, so the task ends with it as well.
+            let shutdown = self.endpoint_inner.cancel_token.clone();
+            crate::platform::spawn_detached(async move {
+                let finished = async { while tx.receive().await.is_some() {} };
+                crate::platform::select2(
+                    core::pin::pin!(shutdown.cancelled()),
+                    core::pin::pin!(finished),
+                )
+                .await;
+            });
         }
         Ok(None)
     }
