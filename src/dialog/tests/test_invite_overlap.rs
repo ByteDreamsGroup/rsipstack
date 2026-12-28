@@ -1,6 +1,7 @@
 use super::test_dialog_states::create_invite_request;
 use crate::dialog::{
     dialog::{Dialog, DialogInner, DialogState, InviteAck, TerminatedReason, TransactionHandle},
+    dialog_layer::DialogLayer,
     invite_dialog::InviteDialog,
     reinvite::ReinviteOptions,
     subscription::ClientSubscriptionDialog,
@@ -15,7 +16,7 @@ use crate::transaction::{
 use crate::transport::{channel::ChannelConnection, SipAddr, SipConnection, TransportEvent};
 use crate::EndpointBuilder;
 use futures::FutureExt;
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc, Barrier};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 struct Fixture {
@@ -380,6 +381,122 @@ async fn prepared_reinvite_takes_no_cseq_while_the_peers_invite_is_open() {
     assert_eq!(f.dialog.inner.get_local_seq(), sent);
 }
 
+/// The endpoint takes the initial ACK and a re-INVITE behind it in order, but
+/// their handlers can run in either order. Here the re-INVITE's runs first.
+#[tokio::test]
+async fn reinvite_right_behind_the_initial_ack_is_accepted() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let id = f.dialog.id();
+    let endpoint = f.dialog.inner.endpoint_inner.clone();
+    let layer = DialogLayer::new(endpoint.clone());
+    let registered = Dialog::Invite(f.dialog.clone());
+    layer.inner.dialogs.insert(id.clone(), registered);
+    *f.dialog.inner.state.lock() = DialogState::WaitAck(id, Default::default());
+
+    let mut initial = f.transaction(Method::Invite, 1);
+    *initial.initial_dialog.lock() = Some(Arc::downgrade(&f.dialog.inner));
+    initial.reply(StatusCode::OK).await.unwrap();
+    let mut dialog = f.dialog.clone();
+    let mut handling_initial = Box::pin(dialog.handle(&mut initial));
+    assert!(handling_initial.as_mut().now_or_never().is_none());
+
+    let ack = request(Method::Ack, 1);
+    endpoint
+        .on_received_message(ack.clone().into(), f.conn.clone(), f.conn.get_addr())
+        .await
+        .unwrap();
+    let mut reinvite = f.transaction(Method::Invite, 2);
+    let mut dialog = f.dialog.clone();
+    let mut handling = Box::pin(dialog.handle(&mut reinvite));
+    assert!(
+        handling.as_mut().now_or_never().is_none(),
+        "re-INVITE was refused"
+    );
+
+    // The application sees the ACK's answer, one Confirmed, then the re-INVITE.
+    assert_eq!(f.dialog.last_remote_ack().unwrap().body, ack.body);
+    let confirmed = f.states.try_recv();
+    assert!(matches!(confirmed, Ok(DialogState::Confirmed(..))));
+    let updated = f.states.try_recv();
+    assert!(matches!(updated, Ok(DialogState::Updated(..))));
+    let initial_done = handling_initial.as_mut().now_or_never();
+    assert!(matches!(initial_done, Some(Ok(()))));
+    assert!(f.states.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn terminated_dialog_delivers_no_mid_dialog_events_and_answers_late_bye() {
+    for role in [TransactionRole::Client, TransactionRole::Server] {
+        let mut f = Fixture::new(role).await;
+        let id = f.dialog.id();
+        *f.dialog.inner.state.lock() = DialogState::Terminated(id, TerminatedReason::UacBye);
+
+        for (seq, method) in (2..).zip([
+            Method::Invite,
+            Method::Update,
+            Method::Info,
+            Method::Options,
+            Method::Refer,
+            Method::Message,
+        ]) {
+            let mut tx = f.transaction(method.clone(), seq);
+            f.dialog.clone().handle(&mut tx).await.unwrap();
+            let TransportEvent::Incoming(SipMessage::Response(resp), _, _) =
+                f.wire.try_recv().unwrap()
+            else {
+                panic!("expected a response to {method} on {role:?}");
+            };
+            assert_eq!(resp.status_code, StatusCode::CallTransactionDoesNotExist);
+            assert!(f.states.try_recv().is_err());
+        }
+
+        let mut bye = f.transaction(Method::Bye, 20);
+        f.dialog.clone().handle(&mut bye).await.unwrap();
+        let TransportEvent::Incoming(SipMessage::Response(resp), _, _) = f.wire.try_recv().unwrap()
+        else {
+            panic!("expected 200 OK for late BYE on {role:?}");
+        };
+        assert_eq!(resp.status_code, StatusCode::OK);
+        assert!(f.dialog.remote_termination_request().is_none());
+        assert!(f.states.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn legacy_client_dialog_handles_early_requests_without_confirming() {
+    use crate::dialog::client_dialog::ClientInviteDialog;
+
+    for method in [Method::Update, Method::Info, Method::Options] {
+        let mut f = Fixture::new(TransactionRole::Client).await;
+        *f.dialog.inner.state.lock() = DialogState::Early(f.dialog.id(), Default::default());
+        let mut legacy = ClientInviteDialog::try_from(f.dialog.clone()).unwrap();
+        let mut tx = f.transaction(method.clone(), 2);
+        let handler = async { legacy.handle(&mut tx).await.unwrap() };
+        let application = async {
+            let handle = match f.states.recv().await.unwrap() {
+                DialogState::Updated(_, _, h)
+                | DialogState::Info(_, _, h)
+                | DialogState::Options(_, _, h) => h,
+                other => panic!("expected {method} event, got {other}"),
+            };
+            handle.reply(StatusCode::OK).await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(handler, application);
+        })
+        .await
+        .unwrap();
+        assert!(matches!(legacy.state(), DialogState::Early(..)));
+        assert!(f.states.try_recv().is_err());
+        let TransportEvent::Incoming(SipMessage::Response(resp), _, _) = f.wire.try_recv().unwrap()
+        else {
+            panic!("expected response to {method}");
+        };
+        assert_eq!(resp.status_code, StatusCode::OK);
+    }
+}
+
 #[tokio::test]
 async fn server_ack_timeout_releases_reservation() {
     for status in [StatusCode::OK, StatusCode::NotAcceptableHere] {
@@ -531,7 +648,9 @@ async fn non_invite_requests_and_bye_remain_available_while_invite_pending() {
     assert!(matches!(bye.as_mut().now_or_never(), Some(Ok(()))));
     assert!(dialog.inner.is_terminated());
     f.respond(&invite, StatusCode::NotAcceptableHere, vec![]);
-    assert!(matches!(sending.as_mut().now_or_never(), Some(Ok(Some(_)))));
+    // BYE already terminated the dialog and aborted the in-flight re-INVITE
+    // via `TransactionEvent::Terminate`, releasing the invite reservation.
+    assert!(matches!(sending.as_mut().now_or_never(), Some(Ok(None))));
     assert!(dialog.inner.is_terminated());
     assert!(matches!(
         dialog.reinvite(None, None).now_or_never(),
@@ -1095,6 +1214,50 @@ async fn early_update_preserves_invite_lifecycle_and_refreshes_target() {
 }
 
 #[tokio::test]
+async fn early_requests_get_a_response_in_both_roles() {
+    for role in [TransactionRole::Client, TransactionRole::Server] {
+        for method in [
+            Method::Info,
+            Method::Options,
+            Method::Refer,
+            Method::Message,
+            Method::Notify,
+        ] {
+            let mut fixture = Fixture::new(role).await;
+            *fixture.dialog.inner.state.lock() =
+                DialogState::Early(fixture.dialog.id(), Default::default());
+            let mut tx = fixture.transaction(method.clone(), 2);
+            let mut dialog = fixture.dialog.clone();
+            let handler = async { dialog.handle(&mut tx).await.unwrap() };
+            let application = async {
+                let (request, handle) = match fixture.states.recv().await.unwrap() {
+                    DialogState::Info(_, request, handle)
+                    | DialogState::Options(_, request, handle)
+                    | DialogState::Refer(_, request, handle)
+                    | DialogState::Message(_, request, handle)
+                    | DialogState::Notify(_, request, handle) => (request, handle),
+                    state => panic!("expected {method}, got {state}"),
+                };
+                assert_eq!(request.method, method);
+                handle.reply(StatusCode::OK).await.unwrap();
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(handler, application);
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{method} got no response"));
+            assert!(matches!(fixture.dialog.state(), DialogState::Early(..)));
+            let TransportEvent::Incoming(SipMessage::Response(response), _, _) =
+                fixture.wire.try_recv().unwrap()
+            else {
+                panic!("expected a {method} response");
+            };
+            assert_eq!(response.status_code, StatusCode::OK);
+        }
+    }
+}
+
+#[tokio::test]
 async fn early_update_response_does_not_overwrite_racing_invite_state() {
     for confirmed in [false, true] {
         let mut fixture = Fixture::new(TransactionRole::Client).await;
@@ -1289,4 +1452,35 @@ async fn early_update_registry_lookup_requires_the_learned_remote_tag() {
     layer.remove_dialog(&id);
     assert!(layer.is_empty());
     assert!(layer.get_dialog(&pending_id).is_none());
+}
+
+/// A 2xx can confirm the dialog while `hangup()` chooses between CANCEL and
+/// BYE. Whichever wins, one of them must go out.
+#[tokio::test]
+async fn hangup_racing_a_2xx_sends_cancel_or_bye() {
+    let mut fixture = Fixture::new(TransactionRole::Client).await;
+    let id = fixture.dialog.id();
+    let inner = fixture.dialog.inner.clone();
+    for round in 0..20_000 {
+        inner.cancel_requested.store(false, Ordering::SeqCst);
+        *inner.state.lock() = DialogState::Early(id.clone(), Default::default());
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                let mut state = inner.state.lock();
+                if !inner.cancel_requested.load(Ordering::SeqCst) {
+                    *state = DialogState::Confirmed(id.clone(), Default::default());
+                }
+            });
+            start.wait();
+            // Polling sends the request; dropping the future drops its transaction.
+            let _ = tokio::task::unconstrained(fixture.dialog.hangup()).now_or_never();
+        });
+        assert!(
+            fixture.wire.try_recv().is_ok(),
+            "round {round}: hangup() sent neither CANCEL nor BYE"
+        );
+        while fixture.wire.try_recv().is_ok() {}
+    }
 }

@@ -9,8 +9,7 @@
 //! - `cancelled()` polls the chain, registering its waker on every node so
 //!   a cancel at any ancestor level wakes it;
 //! - `child_token()` creates a linked child (weak parent → no cycles, and
-//!   nothing to clean up on drop);
-//! - `drop_guard()` cancels the token when the guard is dropped.
+//!   nothing to clean up on drop).
 //!
 //! Wake storage is a `CriticalSectionRawMutex` mutex: waking from an ISR /
 //! critical section is safe and the waiter count per dialog is tiny.
@@ -98,11 +97,6 @@ impl CancellationToken {
         }
     }
 
-    /// Creates a guard that cancels this token when it is dropped.
-    pub fn drop_guard(self) -> DropGuard {
-        DropGuard { token: self }
-    }
-
     /// Resolves when this token or any ancestor is cancelled.
     pub fn cancelled(&self) -> Cancelled<'_> {
         Cancelled { token: self }
@@ -112,18 +106,6 @@ impl CancellationToken {
 impl Default for CancellationToken {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Guard returned by [`CancellationToken::drop_guard`].
-#[must_use]
-pub struct DropGuard {
-    token: CancellationToken,
-}
-
-impl Drop for DropGuard {
-    fn drop(&mut self) {
-        self.token.cancel();
     }
 }
 

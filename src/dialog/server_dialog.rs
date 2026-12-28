@@ -1,4 +1,4 @@
-use super::dialog::{build_refer_notify, Dialog, DialogInnerRef, DialogState, TerminatedReason};
+use super::dialog::{Dialog, DialogInnerRef, DialogState, TerminatedReason};
 use super::invite_dialog::InviteDialog;
 use super::subscription::ServerSubscriptionDialog;
 use super::DialogId;
@@ -6,7 +6,7 @@ use crate::platform::CancellationToken;
 use crate::prelude::*;
 use crate::sip::{Header, Request};
 use crate::{transaction::transaction::Transaction, Result};
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// Server-side INVITE Dialog (UAS)
 ///
@@ -366,16 +366,8 @@ impl ServerInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        if !self.inner.is_confirmed() {
-            return Ok(None);
-        }
-        debug!(
-            id = %self.id(),
-            body = ?body.as_deref().map(String::from_utf8_lossy),
-            "sending re-invite request"
-        );
-        self.inner
-            .send_request(crate::sip::Method::Invite, headers, body)
+        InviteDialog::from(self.clone())
+            .reinvite(headers, body)
             .await
     }
 
@@ -412,17 +404,7 @@ impl ServerInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        if !self.inner.is_confirmed() {
-            return Ok(None);
-        }
-        debug!(
-            id = %self.id(),
-            body = ?body.as_deref().map(String::from_utf8_lossy),
-            "sending update request"
-        );
-        self.inner
-            .send_request(crate::sip::Method::Update, headers, body)
-            .await
+        InviteDialog::from(self.clone()).update(headers, body).await
     }
 
     /// Send an INFO request for mid-dialog information
@@ -462,17 +444,7 @@ impl ServerInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        if !self.inner.is_confirmed() {
-            return Ok(None);
-        }
-        debug!(
-            id = %self.id(),
-            body = ?body.as_deref().map(String::from_utf8_lossy),
-            "sending info request"
-        );
-        self.inner
-            .send_request(crate::sip::Method::Info, headers, body)
-            .await
+        InviteDialog::from(self.clone()).info(headers, body).await
     }
 
     /// Send a generic in-dialog request
@@ -482,11 +454,9 @@ impl ServerInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        if !self.inner.is_confirmed() {
-            return Ok(None);
-        }
-        debug!(id = %self.id(), %method, "sending request");
-        self.inner.send_request(method, headers, body).await
+        InviteDialog::from(self.clone())
+            .request(method, headers, body)
+            .await
     }
 
     /// Send a NOTIFY request
@@ -506,9 +476,8 @@ impl ServerInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        let mut headers = headers.unwrap_or_default();
-        headers.push(crate::sip::Header::ReferTo(refer_to.into()));
-        self.request(crate::sip::Method::Refer, Some(headers), body)
+        InviteDialog::from(self.clone())
+            .refer(refer_to, headers, body)
             .await
     }
 
@@ -526,8 +495,9 @@ impl ServerInviteDialog {
         status: crate::sip::StatusCode,
         sub_state: &str,
     ) -> Result<Option<crate::sip::Response>> {
-        let (headers, body) = build_refer_notify(None, status, sub_state.into());
-        self.notify(Some(headers), Some(body)).await
+        InviteDialog::from(self.clone())
+            .notify_refer(status, sub_state)
+            .await
     }
 
     /// Convert this INVITE dialog to a subscription dialog

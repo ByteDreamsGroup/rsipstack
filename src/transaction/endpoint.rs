@@ -279,6 +279,14 @@ impl EndpointInner {
         layers.push(Arc::downgrade(layer));
     }
 
+    fn live_dialog_layers(&self) -> Vec<Arc<DialogLayerInner>> {
+        self.dialog_layers
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
     pub async fn serve(self: &Arc<Self>) -> Result<()> {
         use crate::platform::select::Which3;
         let mut cancelled_f = core::pin::pin!(self.cancel_token.cancelled());
@@ -433,7 +441,7 @@ impl EndpointInner {
                 TransactionKey::from_response(resp, super::key::TransactionRole::Client)?
             }
         };
-        let mut ack_route = None;
+        let mut is_2xx_ack = false;
         match &msg {
             SipMessage::Request(req) => {
                 if key.is_legacy() && req.method != crate::sip::Method::Ack {
@@ -447,13 +455,14 @@ impl EndpointInner {
                     let accepted = DialogId::try_from((req, super::key::TransactionRole::Server))
                         .ok()
                         .and_then(|id| {
-                            let route = (id, req.cseq_header().and_then(|c| c.seq()).ok()?);
-                            let accepted = self.waiting_ack_cseq.get(&route)?;
-                            Some((route, accepted))
+                            req.cseq_header()
+                                .and_then(|c| c.seq())
+                                .ok()
+                                .and_then(|seq| self.waiting_ack_cseq.get(&(id, seq)))
                         });
-                    if let Some((route, accepted)) = accepted {
+                    if let Some(accepted) = accepted {
                         key = accepted;
-                        ack_route = Some(route);
+                        is_2xx_ack = true;
                     } else if key.is_legacy() {
                         let candidate = self.legacy_ack_tags.with(|m| {
                             key.candidates(m).find_map(|(candidate, tag)| {
@@ -624,12 +633,12 @@ impl EndpointInner {
             if let (Some(time), Some(receipts)) = (received_at, self.receipt_times.get(&key)) {
                 receipts.record(&msg, time);
             }
-            // Another task takes the ACK from this queue. Record it here while
-            // requests are still in Endpoint order.
-            if let Some((id, cseq)) = &ack_route {
-                for layer in self.live_dialog_layers() {
-                    if layer.record_ack_received(id, *cseq) {
-                        break;
+            // Save the initial ACK while requests are still in Endpoint order:
+            // a re-INVITE right behind it may be handled first.
+            if let (true, SipMessage::Request(ack)) = (is_2xx_ack, &msg) {
+                if let Ok(id) = DialogId::try_from((ack, super::key::TransactionRole::Server)) {
+                    for layer in self.live_dialog_layers() {
+                        layer.save_initial_ack(&id, ack);
                     }
                 }
             }
@@ -676,14 +685,6 @@ impl EndpointInner {
         }
         self.incoming_sender.send(tx).ok();
         Ok(())
-    }
-
-    fn live_dialog_layers(&self) -> Vec<Arc<DialogLayerInner>> {
-        self.dialog_layers
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect()
     }
 
     fn match_legacy_request(&self, incoming: &TransactionKey) -> Option<TransactionKey> {
