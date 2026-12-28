@@ -1852,8 +1852,13 @@ impl Transaction {
                         );
                         self.timer_g.replace(timer_g);
 
-                        if let Some(ref resp) = self.last_response {
-                            let dialog_id = DialogId::try_from((resp, TransactionRole::Server))?;
+                        // Without a dialog tag no ACK can match, and Timer L
+                        // ends the wait.
+                        if let Some(Ok(dialog_id)) = self
+                            .last_response
+                            .as_ref()
+                            .map(|resp| DialogId::try_from((resp, TransactionRole::Server)))
+                        {
                             // Route the ACK by dialog AND INVITE CSeq: the ACK
                             // of an earlier re-INVITE can arrive after a newer
                             // one was answered, and must reach its own
