@@ -328,3 +328,21 @@ async fn challenge_resets_an_untagged_early_dialog() -> crate::Result<()> {
     assert_eq!(peer(&req), None);
     Ok(())
 }
+
+#[tokio::test]
+async fn dropped_invite_cancels_after_reading_first_reliable_progress() -> crate::Result<()> {
+    let mut call = Call::new().await?;
+    let dialog = call.dialog.clone();
+    let guard = dialog.inner.outgoing.lock().await;
+    call.progress(call.reliable(";tag=t")).await;
+    assert!(matches!(dialog.state(), DialogState::Calling(_)));
+    drop(core::mem::replace(
+        &mut call.pending,
+        Box::pin(futures::future::pending()),
+    ));
+    call.sent(Method::Cancel).await;
+    drop(guard);
+    let prack = call.sent(Method::PRack).await;
+    assert_eq!(prack.rack_value().unwrap().0, 1);
+    Ok(())
+}

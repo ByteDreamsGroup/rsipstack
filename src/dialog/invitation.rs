@@ -255,7 +255,16 @@ impl Drop for DialogGuardForUnconfirmed {
                     if calling {
                         invite_tx.stop_retransmissions();
                         let window = invite_tx.endpoint_inner.option.t1x64;
-                        let first = wait_response(&mut invite_tx, window, false, None).await;
+                        // The INVITE may have read its first 1xx and still be
+                        // waiting to send PRACK. Identical repeats are filtered.
+                        let first = match invite_tx.last_response.as_ref() {
+                            Some(resp)
+                                if resp.status_code.kind() == StatusCodeKind::Provisional =>
+                            {
+                                Some(resp.clone())
+                            }
+                            _ => wait_response(&mut invite_tx, window, false, None).await,
+                        };
                         if !first
                             .as_ref()
                             .is_some_and(|r| r.status_code.kind() == StatusCodeKind::Provisional)
