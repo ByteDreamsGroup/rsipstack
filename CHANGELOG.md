@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Server transactions (RFC 6026 §7.1)
+
+- With no connection, a queued INVITE 2xx stays in `Accepted` until ACK
+  or Timer L. A repeated INVITE supplies the connection for Timer G to
+  send the stored 2xx. Other queued final responses are saved for repeats.
+
 ## 0.8.13
 
 - Server transactions no longer wait indefinitely when a queued final response fails to send.

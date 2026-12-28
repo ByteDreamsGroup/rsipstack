@@ -176,6 +176,8 @@ pub struct Transaction {
     pub endpoint_inner: EndpointInnerRef,
     pub connection: Option<SipConnection>,
     pub last_response: Option<Response>,
+    // A later forwarded 2xx may replace last_response without moving the ACK route.
+    pub(crate) ack_dialog: Option<DialogId>,
     pub last_ack: Option<Request>,
     last_ack_sent: bool,
     last_response_connection: Option<SipConnection>,
@@ -240,6 +242,7 @@ impl Transaction {
             destination: None,
             state,
             last_response: None,
+            ack_dialog: None,
             last_ack: None,
             last_ack_sent: false,
             last_response_connection: None,
@@ -542,6 +545,19 @@ impl Transaction {
         }
     }
 
+    fn store_response(&mut self, response: Response, new_state: &TransactionState) {
+        if self.transaction_type == TransactionType::ServerInvite
+            && self.state != *new_state
+            && matches!(
+                new_state,
+                TransactionState::Accepted | TransactionState::Completed
+            )
+        {
+            self.ack_dialog = DialogId::try_from((&response, TransactionRole::Server)).ok();
+        }
+        self.last_response = Some(response);
+    }
+
     /// Send a server response.
     ///
     /// Validates the state transition, stores the response as `last_response`,
@@ -584,7 +600,11 @@ impl Transaction {
     /// inside `tokio::select!` / `tokio::time::timeout` unless this hazard
     /// is acceptable. Prefer the `TransactionEvent::Respond` channel for
     /// cancellation-aware integration.
-    pub async fn respond(&mut self, mut response: Response) -> Result<()> {
+    pub async fn respond(&mut self, response: Response) -> Result<()> {
+        self.send_response(response, false).await
+    }
+
+    async fn send_response(&mut self, mut response: Response, queued_final: bool) -> Result<()> {
         match self.transaction_type {
             TransactionType::ServerInvite | TransactionType::ServerNonInvite => {}
             _ => {
@@ -598,10 +618,16 @@ impl Transaction {
         let new_state = self.response_state(&response.status_code);
         self.can_transition(&new_state)?;
 
-        let connection = self.connection.as_ref().ok_or(Error::TransactionError(
-            "no connection found".to_string(),
-            self.key.clone(),
-        ))?;
+        let Some(connection) = self.connection.clone() else {
+            if queued_final {
+                // A repeated INVITE can supply the connection for Timer G.
+                self.store_response(response, &new_state);
+            }
+            return Err(Error::TransactionError(
+                "no connection found".to_string(),
+                self.key.clone(),
+            ));
+        };
 
         // RFC 3261 §8.2.6.1: a 100 carries the request's Timestamp, and only that.
         if response.status_code.code() == StatusCode::Trying.code() {
@@ -623,10 +649,9 @@ impl Transaction {
         };
         trace!(key = %self.key, response = %response, "responding");
 
-        match response.clone() {
-            SipMessage::Response(resp) => self.last_response.replace(resp),
-            _ => None,
-        };
+        if let SipMessage::Response(resp) = &response {
+            self.store_response(resp.clone(), &new_state);
+        }
         if self.key.is_legacy() && self.transaction_type == TransactionType::ServerInvite {
             if let Some(resp) = self
                 .last_response
@@ -644,13 +669,10 @@ impl Transaction {
         // before sending, so that ACK waits in this transaction's queue.
         // The guard removes it again if the send fails or is cancelled.
         let ack_route = self
-            .last_response
+            .ack_dialog
             .as_ref()
-            .filter(|_| {
-                new_state == TransactionState::Accepted && self.state != TransactionState::Accepted
-            })
-            .and_then(|resp| DialogId::try_from((resp, TransactionRole::Server)).ok())
-            .and_then(|dialog_id| self.add_ack_cseq_route(&dialog_id));
+            .filter(|_| new_state == TransactionState::Accepted && self.state != new_state)
+            .and_then(|id| self.add_ack_cseq_route(id));
         let mut guard = AckRouteGuard(
             ack_route.map(|route| (self.endpoint_inner.clone(), route, self.key.clone())),
         );
@@ -1082,19 +1104,19 @@ impl Transaction {
             }
             TransactionEvent::Respond(response) => {
                 let code = response.status_code.code();
+                let queued_final = (200..=699).contains(&code)
+                    && self.role() == TransactionRole::Server
+                    && matches!(
+                        self.state,
+                        TransactionState::Trying | TransactionState::Proceeding
+                    );
                 let target = self.response_state(&response.status_code);
-                if let Err(e) = self.respond(response).await {
+                if let Err(e) = self.send_response(response, queued_final).await {
                     // The TU has given us its final response. A failed write
                     // must not leave us waiting for another one (RFC 3261
                     // §17.2.1 and §17.2.2, RFC 6026 §7.1). A
                     // transaction that cannot enter that state ends here.
-                    if (200..=699).contains(&code)
-                        && self.role() == TransactionRole::Server
-                        && matches!(
-                            self.state,
-                            TransactionState::Trying | TransactionState::Proceeding
-                        )
-                    {
+                    if queued_final {
                         warn!(key = %self.key, code, error = %e, "failed to send queued final response");
                         if self.transition(target).is_err() {
                             self.transition(TransactionState::Terminated).ok();
@@ -1852,25 +1874,13 @@ impl Transaction {
                         );
                         self.timer_g.replace(timer_g);
 
-                        // Without a dialog tag no ACK can match, and Timer L
-                        // ends the wait.
-                        if let Some(Ok(dialog_id)) = self
-                            .last_response
-                            .as_ref()
-                            .map(|resp| DialogId::try_from((resp, TransactionRole::Server)))
-                        {
-                            // Route the ACK by dialog AND INVITE CSeq: the ACK
-                            // of an earlier re-INVITE can arrive after a newer
-                            // one was answered, and must reach its own
-                            // transaction (RFC 3261 §13.2.2.4). A non-2xx ACK
-                            // matches by branch (§17.2.3) — unreachable here,
-                            // Accepted only carries 2xx. `respond` adds the
-                            // CSeq route before sending the 2xx (an ACK can
-                            // arrive before this transition).
-                            self.add_ack_cseq_route(&dialog_id);
+                        // Without our own To tag there is no dialog route.
+                        // Only a branch match with the INVITE CSeq or Timer L ends the wait.
+                        if let Some(id) = &self.ack_dialog {
+                            self.add_ack_cseq_route(id);
                             self.endpoint_inner
                                 .waiting_ack
-                                .insert(dialog_id, self.key.clone());
+                                .insert(id.clone(), self.key.clone());
                         }
                         debug!(
                             key = %self.key,
@@ -1954,12 +1964,10 @@ impl Transaction {
                     debug!(key=%self.key, last = self.last_response.is_none(), "entered completed state, waiting for ACK");
                     // The ACK to a non-2xx matches by branch, so a response
                     // without a dialog can wait too (RFC 3261 §17.2.3).
-                    if let Some(ref resp) = self.last_response {
-                        if let Ok(dialog_id) = DialogId::try_from((resp, TransactionRole::Server)) {
-                            self.endpoint_inner
-                                .waiting_ack
-                                .insert(dialog_id, self.key.clone());
-                        }
+                    if let Some(id) = &self.ack_dialog {
+                        self.endpoint_inner
+                            .waiting_ack
+                            .insert(id.clone(), self.key.clone());
                     }
                     // Wait for the ACK until Timer D (64*T1) — Timer H for a
                     // non-2xx (RFC 3261 §17.2.1). Timer G resends the response on UDP.
@@ -1973,17 +1981,9 @@ impl Transaction {
             }
             TransactionState::Confirmed => {
                 self.cleanup_timer();
-                // ACK was received; remove waiting_ack entry since it's no longer needed.
-                if self.transaction_type == TransactionType::ServerInvite {
-                    if let Some(ref resp) = self.last_response {
-                        if let Ok(dialog_id) = DialogId::try_from((resp, self.role())) {
-                            self.endpoint_inner.forget_waiting_ack(
-                                dialog_id,
-                                &self.original,
-                                &self.key,
-                            );
-                        }
-                    }
+                if let Some(id) = &self.ack_dialog {
+                    self.endpoint_inner
+                        .forget_waiting_ack(id.clone(), &self.original, &self.key);
                 }
                 let timer_k = self.endpoint_inner.timers.timeout(
                     self.endpoint_inner.option.t4,
@@ -2078,13 +2078,9 @@ impl Transaction {
             matches!(self.transaction_type, TransactionType::ServerInvite)
                 && self.state == TransactionState::Completed;
         if !is_server_invite_waiting_ack {
-            if let Some(Ok(dialog_id)) = self
-                .last_response
-                .as_ref()
-                .map(|resp| DialogId::try_from((resp, self.role())))
-            {
+            if let Some(id) = &self.ack_dialog {
                 self.endpoint_inner
-                    .forget_waiting_ack(dialog_id, &self.original, &self.key);
+                    .forget_waiting_ack(id.clone(), &self.original, &self.key);
             }
         }
 
