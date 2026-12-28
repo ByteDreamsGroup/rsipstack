@@ -872,16 +872,26 @@ impl Transaction {
                                 resp,
                                 self.dialog_route_set.as_deref(),
                             )?;
-                            let target = crate::sip::routing::next_hop(&ack.uri, &routes)?;
-                            match self.endpoint_inner.locator.as_ref() {
-                                Some(locator) => match locator.locate(&target).await {
-                                    Ok(addr) => Some(addr),
-                                    Err(e) => {
-                                        warn!(key = %self.key, error = %e, "ack locator failed");
-                                        None
-                                    }
-                                },
-                                None => (&target).try_into().ok(),
+                            if self.endpoint_inner.option.symmetric_udp
+                                && self.endpoint_inner.transport_layer.outbound.is_none()
+                                && routes.is_empty()
+                                && self.destination.as_ref().is_some_and(|addr| {
+                                    addr.r#type.unwrap_or_default() == crate::sip::Transport::Udp
+                                })
+                            {
+                                self.destination.clone()
+                            } else {
+                                let target = crate::sip::routing::next_hop(&ack.uri, &routes)?;
+                                match self.endpoint_inner.locator.as_ref() {
+                                    Some(locator) => match locator.locate(&target).await {
+                                        Ok(addr) => Some(addr),
+                                        Err(e) => {
+                                            warn!(key = %self.key, error = %e, "ack locator failed");
+                                            None
+                                        }
+                                    },
+                                    None => (&target).try_into().ok(),
+                                }
                             }
                         }
                     };

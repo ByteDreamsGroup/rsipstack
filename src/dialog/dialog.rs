@@ -722,6 +722,21 @@ impl DialogInner {
             }
         }
     }
+
+    fn symmetric_destination(&self) -> Option<SipAddr> {
+        let endpoint = &self.endpoint_inner;
+        if !endpoint.option.symmetric_udp
+            || endpoint.transport_layer.outbound.is_some()
+            || !self.route_set.lock().is_empty()
+        {
+            return None;
+        }
+        let source = self.dialback_target.lock().clone();
+        source
+            .or_else(|| self.invite_destination.lock().clone())
+            .filter(|addr| addr.r#type.unwrap_or_default() == crate::sip::Transport::Udp)
+    }
+
     pub fn can_cancel(&self) -> bool {
         self.state.lock().can_cancel()
     }
@@ -1223,6 +1238,7 @@ impl DialogInner {
 
         let transport = match self.resolve_affinity_connection() {
             Some(connection) => connection.get_addr().r#type,
+            None if self.symmetric_destination().is_some() => None,
             None if self.endpoint_inner.locator.is_some() => None,
             None => match self.endpoint_inner.transport_layer.outbound.as_ref() {
                 Some(outbound) => outbound.r#type,
@@ -1517,8 +1533,12 @@ impl DialogInner {
         tx.set_invite_reservation(reservation);
 
         // A live flow supplies its actual peer address to before_send.
-        if method == Method::Cancel && tx.connection.is_none() {
-            tx.destination = self.invite_destination.lock().clone();
+        if tx.connection.is_none() {
+            tx.destination = if method == Method::Cancel {
+                self.invite_destination.lock().clone()
+            } else {
+                self.symmetric_destination()
+            };
         }
         tx.dialog_route_set = Some(self.route_set.lock().clone());
         let need_fallback_retry;

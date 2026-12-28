@@ -59,6 +59,10 @@ pub struct EndpointOption {
     /// proxies (section 16) must not ACK a 2xx and must see retransmitted 2xx.
     /// `true` keeps the UA behavior the dialog layer relies on.
     pub auto_ack_2xx: bool,
+    /// Send unrouted UDP dialog requests and 2xx ACKs to the peer's source
+    /// or the INVITE destination instead of its Contact (default `false`).
+    /// This local policy (RFC 3261 section 8.1.2) reaches peers behind NAT.
+    pub symmetric_udp: bool,
     /// The Max-Forwards value of each request this endpoint originates
     /// (default 70, the value RFC 3261 section 8.1.1.6 recommends).
     /// An application header that replaces Max-Forwards still wins.
@@ -77,6 +81,7 @@ impl Default for EndpointOption {
             callid_format: CallIdFormat::default(),
             history_info_enabled: false,
             auto_ack_2xx: true,
+            symmetric_udp: false,
             max_forwards: 70,
         }
     }
