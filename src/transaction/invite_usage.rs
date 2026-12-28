@@ -11,15 +11,26 @@ pub(crate) struct InviteUsage {
     /// serves yet, including one that will be refused.
     server_arrived: Vec<Instant>,
     server_pending: bool,
+    first_answer: FirstAnswer,
     server_waiting_ack: usize,
-    /// The ACK for the initial INVITE is in, with its transaction yet to take
-    /// it. One of `server_waiting_ack` no longer holds back our own INVITE.
-    initial_acked: bool,
+}
+
+/// Our final response to the first INVITE of the peer that we answered. In a
+/// server dialog that is the initial INVITE, whose ACK can confirm the dialog
+/// before its transaction takes it. `server_waiting_ack` counts later ones.
+#[derive(Default, PartialEq)]
+enum FirstAnswer {
+    #[default]
+    Unsent,
+    WaitingAck,
+    Acknowledged,
 }
 
 impl InviteUsage {
+    /// The ACK for the initial INVITE has confirmed the dialog, so that INVITE
+    /// no longer prevents one of ours.
     pub(crate) fn acknowledge_initial(&mut self) {
-        self.initial_acked = self.server_waiting_ack != 0;
+        self.first_answer = FirstAnswer::Acknowledged;
     }
 
     /// Whether an INVITE transaction in `role` may start now. The error is the
@@ -39,8 +50,9 @@ impl InviteUsage {
         if self.client_pending {
             return Err(TransactionRole::Client);
         }
-        let waits_for_ack = self.server_waiting_ack > usize::from(self.initial_acked);
-        if self.server_pending || (role == TransactionRole::Client && waits_for_ack) {
+        let waiting_ack =
+            self.server_waiting_ack != 0 || self.first_answer == FirstAnswer::WaitingAck;
+        if self.server_pending || (role == TransactionRole::Client && waiting_ack) {
             return Err(TransactionRole::Server);
         }
         Ok(())
@@ -62,6 +74,7 @@ enum Phase {
     ClientPending,
     ServerArrived(Instant),
     ServerPending,
+    FirstWaitingAck,
     ServerWaitingAck,
 }
 
@@ -149,11 +162,13 @@ impl InviteReservation {
         }
         // A failed write leaves the state as it was. Only a queued 2xx advances
         // it all the same, because Timer G sends that one again.
-        let unwritten = matches!(self.phase, Some(Phase::ServerWaitingAck))
-            && matches!(
-                tx_state,
-                TransactionState::Trying | TransactionState::Proceeding
-            );
+        let unwritten = matches!(
+            self.phase,
+            Some(Phase::FirstWaitingAck | Phase::ServerWaitingAck)
+        ) && matches!(
+            tx_state,
+            TransactionState::Trying | TransactionState::Proceeding
+        );
         Ok(self.phase.is_some() && !unwritten)
     }
 
@@ -173,8 +188,13 @@ impl InviteReservation {
             ) => {
                 let mut usage = self.usage.lock();
                 usage.server_pending = false;
-                usage.server_waiting_ack += 1;
-                self.phase = Some(Phase::ServerWaitingAck);
+                self.phase = Some(if usage.first_answer == FirstAnswer::Unsent {
+                    usage.first_answer = FirstAnswer::WaitingAck;
+                    Phase::FirstWaitingAck
+                } else {
+                    usage.server_waiting_ack += 1;
+                    Phase::ServerWaitingAck
+                });
             }
             _ => (),
         }
@@ -187,10 +207,8 @@ impl InviteReservation {
                 Phase::ClientPending => usage.client_pending = false,
                 Phase::ServerArrived(lapse) => usage.remove_arrived(lapse),
                 Phase::ServerPending => usage.server_pending = false,
-                Phase::ServerWaitingAck => {
-                    usage.server_waiting_ack -= 1;
-                    usage.initial_acked = false;
-                }
+                Phase::FirstWaitingAck => usage.first_answer = FirstAnswer::Acknowledged,
+                Phase::ServerWaitingAck => usage.server_waiting_ack -= 1,
             }
         }
     }

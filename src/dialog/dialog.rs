@@ -2437,6 +2437,7 @@ impl DialogInner {
         if let DialogState::WaitAck(id, response) = &*state {
             let next = DialogState::Confirmed(id.clone(), response.clone());
             self.remote_ack.lock().replace(ack);
+            self.invite_usage.lock().acknowledge_initial();
             self.transition_locked(&mut state, next);
         }
     }
