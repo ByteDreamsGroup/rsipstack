@@ -262,11 +262,6 @@ fn validate_message_headers(message: &SipMessage) -> Result<(), Error> {
                     .parse::<u32>()
                     .map_err(|_| Error::ParseError("Retry-After: invalid value".into()))?;
             }
-            Header::Date(d) => {
-                if !d.value().trim().ends_with(" GMT") {
-                    return Err(Error::ParseError("Date: must end with GMT".into()));
-                }
-            }
             _ => {}
         }
     }
@@ -532,7 +527,7 @@ mod tests {
         );
         assert!(SipMessage::try_from(mismatch).is_err());
 
-        // Out-of-range Max-Forwards / Expires (scalar02) and non-GMT Date (baddate).
+        // Out-of-range Max-Forwards (scalar02).
         let bad_max_forwards = concat!(
             "OPTIONS sip:bob@example.com SIP/2.0\r\n",
             "Via: SIP/2.0/UDP a.example:5060;branch=z9hG4bK-1\r\n",
@@ -545,6 +540,7 @@ mod tests {
         );
         assert!(SipMessage::try_from(bad_max_forwards).is_err());
 
+        // An unused Date can be ignored (RFC 3261 §16.3, RFC 4475 §3.1.2.12).
         let bad_date = concat!(
             "INVITE sip:bob@example.com SIP/2.0\r\n",
             "Via: SIP/2.0/UDP a.example:5060;branch=z9hG4bK-1\r\n",
@@ -555,6 +551,6 @@ mod tests {
             "Date: Fri, 01 Jan 2010 16:00:00 EST\r\n",
             "Content-Length: 0\r\n\r\n"
         );
-        assert!(SipMessage::try_from(bad_date).is_err());
+        assert!(SipMessage::try_from(bad_date).is_ok());
     }
 }
