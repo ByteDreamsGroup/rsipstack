@@ -247,7 +247,7 @@ fn validate_replacements(start_line: &str, headers: &Headers) -> Result<(), Erro
         if !value.contains(REPLACEMENT_CHARACTER) {
             continue;
         }
-        match header {
+        let entries = match header {
             Header::Subject(_)
             | Header::Organization(_)
             | Header::Server(_)
@@ -261,30 +261,28 @@ fn validate_replacements(start_line: &str, headers: &Headers) -> Result<(), Erro
             {
                 continue
             }
-            Header::From(_)
-            | Header::To(_)
-            | Header::Contact(_)
-            | Header::ReplyTo(_)
+            // Split only address lists. A single address is parsed as a whole.
+            Header::Contact(_)
             | Header::PAssertedIdentity(_)
             | Header::PPreferredIdentity(_)
-            | Header::ReferTo(_)
-            | Header::ReferredBy(_)
             | Header::Diversion(_)
-            | Header::HistoryInfo(_) => {
-                for entry in split_comma_entries(value) {
-                    if !entry.contains(REPLACEMENT_CHARACTER) {
-                        continue;
-                    }
-                    let start = find_unquoted_lt(&entry)?.unwrap_or(0);
-                    if entry[start..].contains(REPLACEMENT_CHARACTER) {
-                        return Err(Error::ParseError("invalid UTF-8 in SIP address".into()));
-                    }
-                }
+            | Header::HistoryInfo(_) => split_comma_entries(value),
+            Header::From(_)
+            | Header::To(_)
+            | Header::ReplyTo(_)
+            | Header::ReferTo(_)
+            | Header::ReferredBy(_) => vec![value.to_string()],
+            _ => return Err(Error::ParseError("invalid UTF-8 in SIP header".into())),
+        };
+        for entry in entries {
+            if !entry.contains(REPLACEMENT_CHARACTER) {
                 continue;
             }
-            _ => {}
+            let start = find_unquoted_lt(&entry)?.unwrap_or(0);
+            if entry[start..].contains(REPLACEMENT_CHARACTER) {
+                return Err(Error::ParseError("invalid UTF-8 in SIP address".into()));
+            }
         }
-        return Err(Error::ParseError("invalid UTF-8 in SIP header".into()));
     }
     Ok(())
 }
@@ -506,6 +504,7 @@ mod tests {
         for line in [
             b"Call-ID: c\xfc".as_slice(),
             b"From: <sip:a@a>;tag=a\xfc",
+            b"From: <sip:a@a>;tag=a, \"\xfc\" <sip:b@b>",
             b"Via: SIP/2.0/TCP a;branch=z9hG4bK\xfc",
             b"Contact: <sip:a\xfc@a>",
             b"Contact: sip:a\xfc@a, <sip:b@b>",
