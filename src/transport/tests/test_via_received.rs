@@ -164,9 +164,7 @@ fn test_via_response_not_modified() {
     }
 }
 
-/// RFC 3581 §4: when the client requests rport, the server MUST echo
-/// rport=<actual source port> even when the Via host matches and no
-/// received parameter is needed.
+/// RFC 3581 §4: requesting rport also requires received on a matching Via.
 #[test]
 fn test_via_rport_echoed_when_host_matches_tcp() {
     let mut register_req = create_test_request("SIP/2.0/TCP");
@@ -181,11 +179,11 @@ fn test_via_rport_echoed_when_host_matches_tcp() {
         SipMessage::Request(req) => {
             let typed_via = req.via_header().unwrap().typed().unwrap();
             assert!(
-                !typed_via
+                typed_via
                     .params
                     .iter()
                     .any(|p| matches!(p, crate::sip::Param::Received(_))),
-                "no received when host matches"
+                "requested rport requires received even when the host matches"
             );
             let has_rport = typed_via
                 .params
@@ -197,8 +195,7 @@ fn test_via_rport_echoed_when_host_matches_tcp() {
     }
 }
 
-/// RFC 3581 §4: reliable transport where only the port differs — no received
-/// parameter, but a requested rport must still be echoed.
+/// RFC 3581 §4: on a stream both parameters are required even if only the port differs.
 #[test]
 fn test_via_rport_echoed_when_only_port_differs() {
     let mut register_req = create_test_request("SIP/2.0/TCP");
@@ -213,11 +210,11 @@ fn test_via_rport_echoed_when_only_port_differs() {
         SipMessage::Request(req) => {
             let typed_via = req.via_header().unwrap().typed().unwrap();
             assert!(
-                !typed_via
+                typed_via
                     .params
                     .iter()
                     .any(|p| matches!(p, crate::sip::Param::Received(_))),
-                "host matches: no received param"
+                "requested rport requires received when only the port differs"
             );
             let has_rport = typed_via
                 .params
