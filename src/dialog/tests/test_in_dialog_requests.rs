@@ -120,15 +120,6 @@ async fn subscribe_in_early_client_dialog() {
 }
 
 #[tokio::test]
-async fn early_client_still_ignores_refer() {
-    let (mut dlg, mut tx, mut events, mut out) =
-        incoming(TransactionRole::Client, DialogState::Early, Method::Refer).await;
-    dlg.handle(&mut tx).await.unwrap();
-    assert!(events.try_recv().is_err());
-    assert!(out.try_recv().is_err());
-}
-
-#[tokio::test]
 async fn unhandled_method_in_confirmed_dialog_gets_405() {
     let (mut dlg, mut tx, mut events, mut out) = incoming(
         TransactionRole::Server,

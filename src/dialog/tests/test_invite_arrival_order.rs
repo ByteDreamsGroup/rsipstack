@@ -265,19 +265,24 @@ async fn invites_behind_the_answer_to_our_own_keep_their_order() {
 /// INVITE overlaps the initial one. The 200 does not make it a new one.
 #[tokio::test]
 async fn invite_that_overlaps_the_initial_one_is_refused_before_the_ack() {
-    let mut uas = Uas::new().await;
-    let (dialog, mut first, _states) = uas.invite().await;
-    let mut handler = dialog.clone();
-    let mut answering = Box::pin(handler.handle(&mut first));
-    assert!(answering.as_mut().now_or_never().is_none());
-    let mut tx = reinvite(&mut uas, &dialog.id().local_tag, 2).await;
-    dialog.accept(None, Some(b"answer".to_vec())).unwrap();
-    assert!(answering.as_mut().now_or_never().is_none());
-    assert_final(uas.next_final(), 1, StatusCode::OK);
-    let mut handler = dialog.clone();
-    let refused = handler.handle(&mut tx).now_or_never();
-    assert_refused(uas.next_final(), 2);
-    assert!(matches!(refused, Some(Ok(()))));
+    for offer_in_200 in [false, true] {
+        let mut uas = Uas::new().await;
+        let (dialog, mut first, _states) = uas.invite().await;
+        if offer_in_200 {
+            dialog.inner.initial_request.lock().body.clear();
+        }
+        let mut handler = dialog.clone();
+        let mut answering = Box::pin(handler.handle(&mut first));
+        assert!(answering.as_mut().now_or_never().is_none());
+        let mut tx = reinvite(&mut uas, &dialog.id().local_tag, 2).await;
+        dialog.accept(None, Some(b"answer".to_vec())).unwrap();
+        assert!(answering.as_mut().now_or_never().is_none());
+        assert_final(uas.next_final(), 1, StatusCode::OK);
+        let mut handler = dialog.clone();
+        let refused = handler.handle(&mut tx).now_or_never();
+        assert_refused(uas.next_final(), 2);
+        assert!(matches!(refused, Some(Ok(()))));
+    }
 }
 
 /// Without a dialog task, a reservation ends with its transaction or with the

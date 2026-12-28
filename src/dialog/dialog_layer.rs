@@ -61,15 +61,6 @@ impl DialogLayerInner {
         })
     }
 
-    /// Record, in endpoint order, that the ACK for a 2xx of the dialog arrived.
-    pub(crate) fn record_ack_received(&self, id: &DialogId, cseq: u32) -> bool {
-        let Some(Dialog::Invite(dialog)) = self.get_dialog(id) else {
-            return false;
-        };
-        dialog.inner.record_initial_ack_received(cseq);
-        true
-    }
-
     pub(crate) fn admit_invite_request(
         &self,
         id: &DialogId,
@@ -87,6 +78,12 @@ impl DialogLayerInner {
         }
         tx.remote_cseq_admission = Some((Arc::downgrade(&dialog.inner), cseq, admission));
         true
+    }
+
+    pub(crate) fn save_initial_ack(&self, id: &DialogId, ack: &crate::sip::Request) {
+        if let Some(Dialog::Invite(dialog)) = self.get_dialog(id) {
+            dialog.inner.save_initial_ack(ack);
+        }
     }
 }
 
@@ -254,7 +251,16 @@ impl DialogLayer {
 
         *dlg_inner.remote_contact.lock() = tx.original.contact_header().ok().cloned();
 
-        if let Some(conn) = &tx.connection {
+        // RFC 3261 12.1.1: with a route set, in-dialog requests go to the first
+        // route, and the remote target stays the Contact exactly as received. The
+        // incoming hop's transport says nothing about how the UAC itself is
+        // reached (a proxy may take TCP and forward over UDP), so it is added to
+        // the remote target only when the peer is reached directly.
+        if let Some(conn) = tx
+            .connection
+            .as_ref()
+            .filter(|_| dlg_inner.route_set.lock().is_empty())
+        {
             let transport = conn.transport();
             if !matches!(transport, crate::sip::Transport::Udp) {
                 let mut remote_uri = dlg_inner.remote_uri.lock();

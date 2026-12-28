@@ -1,8 +1,7 @@
 //! A peer may send its next request right behind the ACK for the 2xx. Both
 //! arrive in order, but the application drives the initial INVITE and each
 //! later request from its own task, and may poll the later one first. Such a
-//! request belongs to the confirmed dialog: the 491 of RFC 5407 sections
-//! 3.1.4 and 3.1.5 is for a re-INVITE that is served before the ACK arrives.
+//! request belongs to the confirmed dialog.
 use super::test_dialog_states::create_invite_request;
 use crate::dialog::{
     dialog::{Dialog, DialogState, DialogStateReceiver},
@@ -12,13 +11,12 @@ use crate::dialog::{
 use crate::sip::{Header, HeadersExt, Method, Request, Response, SipMessage, StatusCode};
 use crate::transaction::{
     endpoint::{EndpointInnerRef, EndpointOption},
-    transaction::{Transaction, TransactionEvent},
-    TransactionReceiver, TransactionTimer,
+    transaction::Transaction,
+    TransactionReceiver,
 };
 use crate::transport::{channel::ChannelConnection, SipAddr, SipConnection, TransportEvent};
 use crate::EndpointBuilder;
 use futures::FutureExt;
-use std::future::Future;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 /// A server endpoint whose peer controls the arrival order of every message
@@ -134,14 +132,6 @@ impl Uas {
         }
         panic!("no outgoing {method}");
     }
-
-    /// The request no longer waits, and meets a dialog without its ACK.
-    fn assert_refused(&mut self, serving: impl Future<Output = crate::Result<()>>, cseq: u32) {
-        assert!(matches!(serving.now_or_never(), Some(Ok(()))));
-        let response = self.next_final().expect("a final response");
-        assert_eq!(response.status_code, StatusCode::RequestPending);
-        assert_eq!(response.cseq_header().unwrap().seq().unwrap(), cseq);
-    }
 }
 
 /// Every state notified so far, without waiting.
@@ -166,6 +156,10 @@ async fn request_behind_the_ack_meets_the_confirmed_dialog() {
         assert!(serving.as_mut().now_or_never().is_none());
         let refused = uas.next_final().map(|response| response.status_code);
         assert_eq!(refused, None, "{method}");
+        // Confirmed is out, so only the peer's own INVITE holds back ours.
+        let ours = dialog.prepare_reinvite(None, None);
+        assert_eq!(ours.is_err(), method == Method::Invite, "{method}");
+        drop(ours);
         assert!(matches!(answering.as_mut().now_or_never(), Some(Ok(()))));
         assert!(serving.as_mut().now_or_never().is_none());
 
@@ -186,69 +180,24 @@ async fn request_behind_the_ack_meets_the_confirmed_dialog() {
     }
 }
 
-/// The application may drop the initial INVITE's handler, such as when the
-/// connection closes. No task takes the ACK then, and nothing may wait for it.
-#[tokio::test]
-async fn request_behind_the_ack_does_not_outwait_a_dropped_handler() {
-    let mut uas = Uas::new().await;
-    let (dialog, mut first, _states) = uas.invite().await;
-    let mut handler = dialog.clone();
-    let mut answering = Box::pin(handler.handle(&mut first));
-    assert!(answering.as_mut().now_or_never().is_none());
-    dialog.accept(None, Some(b"answer".to_vec())).unwrap();
-    assert!(answering.as_mut().now_or_never().is_none());
-    let (mut later, mut second) = uas.ack_and_request(Method::Invite).await;
-    let mut serving = Box::pin(later.handle(&mut second));
-    assert!(serving.as_mut().now_or_never().is_none());
-    drop(answering);
-    uas.assert_refused(serving, 2);
-}
-
-/// Timer L fires just before the ACK arrives. The handler then sends BYE and
-/// waits for its response, which the peer may never send.
-#[tokio::test]
-async fn request_behind_an_ack_after_timer_l_does_not_wait_for_the_bye() {
-    let mut uas = Uas::new().await;
-    let (dialog, mut first, _states) = uas.invite().await;
-    let events = first.tu_sender.clone();
-    let timer_l = TransactionEvent::Timer(TransactionTimer::TimerL(first.key.clone()));
-    let mut handler = dialog.clone();
-    let mut answering = Box::pin(handler.handle(&mut first));
-    assert!(answering.as_mut().now_or_never().is_none());
-    dialog.accept(None, Some(b"answer".to_vec())).unwrap();
-    assert!(answering.as_mut().now_or_never().is_none());
-    events.send(timer_l).unwrap();
-    let (mut later, mut second) = uas.ack_and_request(Method::Invite).await;
-    let mut serving = Box::pin(later.handle(&mut second));
-    assert!(serving.as_mut().now_or_never().is_none());
-    assert!(answering.as_mut().now_or_never().is_none());
-    assert!(dialog.state().is_terminated());
-    assert!(matches!(serving.now_or_never(), Some(Ok(()))));
-    let response = uas.next_final().expect("a final response");
-    // It crossed our BYE (RFC 5407 §3.2.2).
-    assert_eq!(
-        response.status_code,
-        StatusCode::CallTransactionDoesNotExist
-    );
-    assert_eq!(response.cseq_header().unwrap().seq().unwrap(), 2);
-}
-
 /// An application that receives on the INVITE's transaction itself runs no
-/// handler that could take the ACK.
+/// handler that takes the ACK. The ACK has still arrived.
 #[tokio::test]
-async fn request_behind_the_ack_does_not_wait_without_a_handler() {
+async fn request_behind_the_ack_is_served_without_a_handler() {
     let mut uas = Uas::new().await;
     let (dialog, mut first, _states) = uas.invite().await;
     dialog.accept(None, Some(b"answer".to_vec())).unwrap();
     assert!(first.receive().now_or_never().is_none());
     let (mut later, mut second) = uas.ack_and_request(Method::Invite).await;
-    uas.assert_refused(later.handle(&mut second), 2);
+    assert!(later.handle(&mut second).now_or_never().is_none());
+    assert!(dialog.state().is_confirmed());
+    assert!(uas.next_final().is_none());
 }
 
 /// The initial ACK is lost. The application answers a re-INVITE on its own
 /// transaction, and the ACK for that 200 does not confirm the dialog.
 #[tokio::test]
-async fn request_behind_the_ack_of_a_reinvite_does_not_wait() {
+async fn the_ack_of_a_reinvite_does_not_confirm_the_dialog() {
     let mut uas = Uas::new().await;
     let (dialog, mut first, _states) = uas.invite().await;
     let mut handler = dialog.clone();
@@ -267,5 +216,8 @@ async fn request_behind_the_ack_of_a_reinvite_does_not_wait() {
     assert_eq!(uas.next_final().unwrap().status_code, StatusCode::OK);
     let mut third = uas.next_transaction();
     let mut later = dialog.clone();
-    uas.assert_refused(later.handle(&mut third), 3);
+    // The INVITE carried the offer, so nothing is owed (RFC 5407 §3.1.4).
+    assert!(later.handle(&mut third).now_or_never().is_none());
+    assert!(uas.next_final().is_none());
+    assert!(dialog.state().waiting_ack());
 }
