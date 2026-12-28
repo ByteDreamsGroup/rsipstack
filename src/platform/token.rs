@@ -23,7 +23,12 @@ use core::task::{Context, Poll, Waker};
 
 use core::cell::RefCell;
 
-type WakerList = critical_section::Mutex<RefCell<Vec<Waker>>>;
+struct Waiter {
+    waker: Waker,
+    count: usize,
+}
+
+type WakerList = critical_section::Mutex<RefCell<Vec<Waiter>>>;
 
 struct TokenInner {
     flag: AtomicBool,
@@ -47,14 +52,40 @@ impl TokenInner {
         false
     }
 
+    fn register(&self, waker: &Waker) {
+        critical_section::with(|cs| {
+            let mut list = self.wakers.borrow_ref_mut(cs);
+            if let Some(entry) = list.iter_mut().find(|e| e.waker.will_wake(waker)) {
+                entry.count += 1;
+            } else {
+                list.push(Waiter {
+                    waker: waker.clone(),
+                    count: 1,
+                });
+            }
+        });
+    }
+
+    fn unregister(&self, waker: &Waker) {
+        let removed = critical_section::with(|cs| {
+            let mut list = self.wakers.borrow_ref_mut(cs);
+            // cancel() may already have drained this node.
+            let index = list.iter().position(|e| e.waker.will_wake(waker))?;
+            list[index].count -= 1;
+            (list[index].count == 0).then(|| list.swap_remove(index))
+        });
+        // Dropping a waker can run executor code.
+        drop(removed);
+    }
+
     fn wake_all(&self) {
         // Collect under the critical section, wake outside it: waking a
         // task may run arbitrary scheduling code that must not re-enter
         // the critical section.
         let drained =
             critical_section::with(|cs| core::mem::take(&mut *self.wakers.borrow_ref_mut(cs)));
-        for w in drained {
-            w.wake();
+        for entry in drained {
+            entry.waker.wake();
         }
     }
 }
@@ -97,9 +128,18 @@ impl CancellationToken {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn waker_count(&self) -> usize {
+        critical_section::with(|cs| self.inner.wakers.borrow_ref(cs).len())
+    }
+
     /// Resolves when this token or any ancestor is cancelled.
     pub fn cancelled(&self) -> Cancelled<'_> {
-        Cancelled { token: self }
+        Cancelled {
+            token: self,
+            waker: None,
+            ancestors: Vec::new(),
+        }
     }
 }
 
@@ -112,39 +152,59 @@ impl Default for CancellationToken {
 /// Future returned by [`CancellationToken::cancelled`].
 pub struct Cancelled<'a> {
     token: &'a CancellationToken,
+    waker: Option<Waker>,
+    // A weak parent can disappear before drop. Keep the registered ancestors
+    // reachable for cleanup without extending their lifetimes.
+    ancestors: Vec<Weak<TokenInner>>,
+}
+
+impl Cancelled<'_> {
+    fn unregister(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            self.token.inner.unregister(&waker);
+            for ancestor in self.ancestors.drain(..) {
+                if let Some(node) = ancestor.upgrade() {
+                    node.unregister(&waker);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Cancelled<'_> {
+    fn drop(&mut self) {
+        self.unregister();
+    }
 }
 
 impl Future for Cancelled<'_> {
     type Output = ();
+
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let inner = &self.token.inner;
+        let this = self.get_mut();
+        let inner = &this.token.inner;
         if inner.is_cancelled() {
+            this.unregister();
             return Poll::Ready(());
         }
-        // Register on every node of the chain so a cancel at any level
-        // wakes this waiter. Critical sections make the registration
-        // ISR-safe.
-        //
-        // Registration is idempotent per task: a future polled over and over
-        // (select loops re-poll `cancelled()` on every tick) must not grow
-        // the list per poll — on a small-heap target that is a certain OOM
-        // (524k wakers = 4 MiB). `will_wake` keeps one entry per distinct
-        // task waker.
         let waker = cx.waker();
-        let mut node = Some(Arc::clone(inner));
-        while let Some(n) = node {
-            critical_section::with(|cs| {
-                let mut list = n.wakers.borrow_ref_mut(cs);
-                if !list.iter().any(|w| w.will_wake(waker)) {
-                    list.push(waker.clone());
-                }
-            });
-            node = n.parent.as_ref().and_then(Weak::upgrade);
+        if this.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            return Poll::Pending;
         }
-        // cancel() flips the flag first and drains the list afterwards. If it
-        // drained a list before our push, nobody wakes us any more, but the
-        // flag is set by now.
+
+        this.unregister();
+        this.waker = Some(waker.clone());
+        inner.register(waker);
+        let mut ancestor = inner.parent.as_ref().and_then(Weak::upgrade);
+        while let Some(node) = ancestor {
+            node.register(waker);
+            this.ancestors.push(Arc::downgrade(&node));
+            ancestor = node.parent.as_ref().and_then(Weak::upgrade);
+        }
+
+        // cancel() may have drained a node before we registered there.
         if inner.is_cancelled() {
+            this.unregister();
             return Poll::Ready(());
         }
         Poll::Pending
