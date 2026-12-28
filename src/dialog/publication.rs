@@ -1,4 +1,4 @@
-use super::dialog::{DialogInnerRef, DialogState, TerminatedReason, TransactionHandle};
+use super::dialog::{DialogInnerRef, DialogState, TerminatedReason};
 use super::DialogId;
 use crate::platform::sync::Mutex;
 use crate::platform::CancellationToken;
@@ -118,10 +118,9 @@ impl ClientPublicationDialog {
     ) -> Result<()> {
         match tx.original.method {
             Method::Publish => {
-                let (handle, rx) = TransactionHandle::new();
                 self.inner
-                    .transition(DialogState::Publish(self.id(), tx.original.clone(), handle));
-                self.inner.process_transaction_handle(tx, rx).await
+                    .handle_request_event(tx, DialogState::Publish)
+                    .await
             }
             _ => Ok(()),
         }
@@ -243,10 +242,9 @@ impl ServerPublicationDialog {
     ) -> Result<()> {
         match tx.original.method {
             Method::Publish => {
-                let (handle, rx) = TransactionHandle::new();
                 self.inner
-                    .transition(DialogState::Publish(self.id(), tx.original.clone(), handle));
-                self.inner.process_transaction_handle(tx, rx).await
+                    .handle_request_event(tx, DialogState::Publish)
+                    .await
             }
             _ => Ok(()),
         }

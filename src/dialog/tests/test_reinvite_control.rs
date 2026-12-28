@@ -427,7 +427,7 @@ async fn server_leg_reinvite_requires_initial_ack_and_preserves_call_on_488() ->
 
 #[tokio::test]
 async fn incoming_reinvite_cancel_can_be_relayed_or_answered_by_default() -> crate::Result<()> {
-    for observed in [false, true] {
+    for (observed, drop_handle) in [(false, false), (true, false), (true, true)] {
         let token = CancellationToken::new();
         let _guard = token.clone().drop_guard();
         let (dialog, mut states, peer) = establish(&token).await?;
@@ -479,7 +479,11 @@ async fn incoming_reinvite_cancel_can_be_relayed_or_answered_by_default() -> cra
                     .is_err(),
                 "observed CANCEL waits for the application final response"
             );
-            handle.reply(487.into()).await.unwrap();
+            if drop_handle {
+                drop(handle);
+            } else {
+                handle.reply(487.into()).await.unwrap();
+            }
         }
         let (final_response, _) = receive_response(&peer, Method::Invite, 487).await?;
         assert!(!finished.is_cancelled(), "handler must still wait for ACK");

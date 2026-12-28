@@ -1,4 +1,4 @@
-use super::dialog::{DialogInnerRef, DialogState, TerminatedReason, TransactionHandle};
+use super::dialog::{DialogInnerRef, DialogState, TerminatedReason};
 use super::DialogId;
 use crate::platform::CancellationToken;
 use crate::prelude::*;
@@ -79,20 +79,18 @@ impl ClientSubscriptionDialog {
         match tx.original.method {
             Method::Notify => {
                 self.inner
-                    .handle_subscription_request(tx, DialogState::Notify)
+                    .handle_request_event(tx, DialogState::Notify)
                     .await
             }
             Method::Refer => {
                 self.inner
-                    .handle_subscription_request(tx, DialogState::Refer)
+                    .handle_request_event(tx, DialogState::Refer)
                     .await
             }
             Method::Message => {
-                let (handle, rx) = TransactionHandle::new();
                 self.inner
-                    .transition(DialogState::Message(self.id(), tx.original.clone(), handle));
-
-                self.inner.process_transaction_handle(tx, rx).await
+                    .handle_request_event(tx, DialogState::Message)
+                    .await
             }
             _ => Ok(()),
         }
@@ -198,19 +196,18 @@ impl ServerSubscriptionDialog {
         match tx.original.method {
             Method::Subscribe => {
                 self.inner
-                    .handle_subscription_request(tx, DialogState::Updated)
+                    .handle_request_event(tx, DialogState::Updated)
                     .await
             }
             Method::Refer => {
                 self.inner
-                    .handle_subscription_request(tx, DialogState::Refer)
+                    .handle_request_event(tx, DialogState::Refer)
                     .await
             }
             Method::Message => {
-                let (handle, rx) = TransactionHandle::new();
                 self.inner
-                    .transition(DialogState::Message(self.id(), tx.original.clone(), handle));
-                self.inner.process_transaction_handle(tx, rx).await
+                    .handle_request_event(tx, DialogState::Message)
+                    .await
             }
             _ => Ok(()),
         }

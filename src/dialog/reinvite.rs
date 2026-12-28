@@ -403,14 +403,14 @@ impl DialogInner {
                     let is_final = status.kind() != StatusCodeKind::Provisional;
                     let response = self.make_response(&tx.original, status, headers, body);
                     let refresh = Self::accepts_target_refresh(&tx.original.method, &response);
+                    if is_final {
+                        commands.close();
+                    }
                     tx.respond(response).await?;
                     if refresh {
                         if let Some(target) = &target {
                             self.accept_target_refresh(cseq, target);
                         }
-                    }
-                    if is_final {
-                        commands.close();
                     }
                     if let Some(flushed_tx) = flushed {
                         let _ = flushed_tx.try_send(());
@@ -419,7 +419,12 @@ impl DialogInner {
                         return Ok(());
                     }
                 }
-                Which3::A(None) => break self.unanswered_request_status(&tx.original.method),
+                Which3::A(None) => {
+                    break self.unanswered_request_status(
+                        &tx.original.method,
+                        control.cancellation.is_cancelled(),
+                    )
+                }
                 Which3::B(Some(event)) => match tx.dispatch_event(event).await {
                     Some(Some(SipMessage::Request(request)))
                         if request.method == Method::Cancel =>
