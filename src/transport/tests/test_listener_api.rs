@@ -132,27 +132,32 @@ async fn test_tls_listener_closed_on_cancel() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "rustls", feature = "websocket"))]
 async fn assert_handshake_timeout(listener: SipConnection, addr: SocketAddr) -> Result<()> {
-    use tokio::io::AsyncReadExt;
+    use std::io::{ErrorKind, Read};
 
     let cancel = CancellationToken::new();
     let layer = TransportLayer::new(cancel.clone());
+    let (tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+    layer.set_whitelist(move |_| {
+        tx.send(()).unwrap();
+        std::future::ready(true)
+    });
     layer.add_transport(listener);
     layer.serve_listens().await?;
-    let mut client = tokio::net::TcpStream::connect(addr).await?;
+    let mut client = tokio::net::TcpStream::connect(addr).await?.into_std()?;
+    accepted.recv().await.expect("listener accepted connection");
     tokio::time::pause();
+
+    // Paused time advances only after the spawned handshake has run and is pending.
+    tokio::time::sleep(Duration::from_millis(9950)).await;
     let mut buf = [0];
-    assert!(
-        tokio::time::timeout(Duration::from_secs(9), client.read(&mut buf))
-            .await
-            .is_err()
+    assert_eq!(
+        client.read(&mut buf).unwrap_err().kind(),
+        ErrorKind::WouldBlock
     );
-    tokio::time::advance(Duration::from_secs(2)).await;
-    tokio::time::resume();
-    let n = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
-        .await
-        .expect("listener closes silent connection")?;
-    assert_eq!(n, 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(client.read(&mut buf)?, 0);
     cancel.cancel();
     Ok(())
 }
@@ -168,8 +173,6 @@ async fn test_websocket_handshake_timeout() -> Result<()> {
 #[cfg(feature = "rustls")]
 #[tokio::test]
 async fn test_tls_handshake_timeout() -> Result<()> {
-    #[cfg(all(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let addr = free_port();
     assert_handshake_timeout(tls_listener(addr).await?, addr).await
 }
