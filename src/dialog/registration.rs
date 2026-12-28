@@ -114,6 +114,8 @@ pub struct Registration {
     pub last_seq: u32,
     pub endpoint: EndpointInnerRef,
     pub credential: Option<Credential>,
+    /// Send REGISTER and authentication retries on this connection, skipping lookup.
+    pub connection: Option<SipConnection>,
     pub contact: Option<crate::sip::typed::Contact>,
     pub allow: Option<crate::sip::headers::Allow>,
     /// Public address detected by the server (IP and port)
@@ -186,6 +188,7 @@ impl Registration {
             last_seq: 0,
             endpoint,
             credential,
+            connection: None,
             contact: None,
             allow: None,
             public_address: None,
@@ -434,48 +437,27 @@ impl Registration {
         }
         .with_tag(make_tag());
 
-        // Resolve (and, for TCP/TLS/WS/WSS, lazily dial+cache) the connection
-        // this REGISTER will actually go out on *before* building the Via
-        // header, and build Via from that connection's real local address
-        // instead of always falling back to the endpoint's first-bound
-        // transport (get_via(None, None) below). Without this, a request
-        // targeting `;transport=tcp` still gets a Via that claims the
-        // endpoint's default UDP transport — physically sent over TCP, but
-        // self-describing as UDP inside the SIP headers. A spec-compliant
-        // server can, and in the wild does (FreeSWITCH's sofia-sip), treat
-        // that mismatch as reason enough to silently drop the request: no
-        // response, no error, nothing distinguishable in the server's own
-        // logs from the request never having arrived — the exact symptom
-        // this fixes.
-        //
-        // `lookup` already correctly falls through to the existing bound
-        // UDP listener for a target with no explicit `;transport=` param
-        // (see `TransportLayerInner::lookup`'s `first_udp` fallback), so
-        // this is safe to do unconditionally rather than only for TCP/TLS.
-        //
-        // With an outbound proxy the packets go to the proxy, so look that up
-        // instead: the registrar domain may not even resolve from here.
+        // Build Via from the connection that will carry the REGISTER. When
+        // using a proxy, look up the proxy as the registrar may not resolve.
         let proxy_target = self.outbound_proxy_target(&server);
-        let via_target = match &proxy_target {
-            Some(proxy) => Ok(proxy.clone()),
-            None => SipAddr::try_from(&server),
-        };
-        let via = match via_target {
-            Ok(target_addr) => {
-                match self
+        let via_addr = if let Some(connection) = &self.connection {
+            Some(connection.get_addr().clone())
+        } else {
+            let target = proxy_target
+                .clone()
+                .or_else(|| SipAddr::try_from(&server).ok());
+            match target {
+                Some(addr) => self
                     .endpoint
                     .transport_layer
-                    .lookup(&target_addr, None)
+                    .lookup(&addr, None)
                     .await
-                {
-                    Ok((connection, _resolved)) => self
-                        .endpoint
-                        .get_via(Some(connection.get_addr().clone()), None)?,
-                    Err(_) => self.endpoint.get_via(None, None)?,
-                }
+                    .ok()
+                    .map(|(connection, _)| connection.get_addr().clone()),
+                None => None,
             }
-            Err(_) => self.endpoint.get_via(None, None)?,
         };
+        let via = self.endpoint.get_via(via_addr, None)?;
 
         // Contact address selection priority:
         // 1. Explicitly set self.contact (if caller set it)
@@ -543,7 +525,8 @@ impl Registration {
         }
 
         let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
-        let mut tx = Transaction::new_client(key, request, self.endpoint.clone(), None);
+        let mut tx =
+            Transaction::new_client(key, request, self.endpoint.clone(), self.connection.clone());
 
         // Override transport destination if outbound proxy is configured.
         // This keeps the domain in SIP headers (Request-URI, From, To) while
