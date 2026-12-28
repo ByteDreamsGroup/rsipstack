@@ -1473,7 +1473,7 @@ impl DialogInner {
     }
 
     async fn send_dialog_request(
-        &self,
+        self: &Arc<Self>,
         request: Request,
         options: Option<super::reinvite::ReinviteOptions>,
         mut send_guard: Option<AsyncMutexGuard<'_, ()>>,
@@ -1871,7 +1871,7 @@ impl DialogInner {
     }
 
     pub(super) fn do_request(
-        &self,
+        self: &Arc<Self>,
         request: Request,
     ) -> futures::future::BoxFuture<'_, Result<Option<Response>>> {
         // CANCEL and BYEs on separate forked dialogs do not use this dialog's
@@ -1880,7 +1880,7 @@ impl DialogInner {
     }
 
     pub(super) fn send_request(
-        &self,
+        self: &Arc<Self>,
         method: Method,
         headers: Option<Vec<Header>>,
         body: Option<Vec<u8>>,
@@ -1913,7 +1913,7 @@ impl DialogInner {
     }
 
     pub(super) async fn do_reinvite(
-        &self,
+        self: &Arc<Self>,
         mut request: Request,
         options: super::reinvite::ReinviteOptions,
     ) -> Result<Option<Response>> {
@@ -1982,7 +1982,7 @@ impl DialogInner {
     /// response ends the dialog. So whatever the transaction returns, the
     /// dialog is `Terminated(reason)`; a failure is still returned.
     pub(super) async fn send_bye(
-        &self,
+        self: &Arc<Self>,
         headers: Option<Vec<Header>>,
         reason: TerminatedReason,
     ) -> Result<()> {
@@ -2011,7 +2011,31 @@ impl DialogInner {
     }
 
     async fn send_bye_request(
-        &self,
+        self: &Arc<Self>,
+        headers: Option<Vec<Header>>,
+        body: Option<Vec<u8>>,
+        reason: Option<TerminatedReason>,
+    ) -> Result<Option<Response>> {
+        // Take our place in the send queue on the first poll. Hand off any
+        // unfinished work before the caller can drop its future, including
+        // the wait for the queue after Timer L.
+        let inner = self.clone();
+        let mut sending = async move { inner.do_bye(headers, body, reason).await }.boxed();
+        if let core::task::Poll::Ready(result) = futures::poll!(&mut sending) {
+            return result;
+        }
+        #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
+        let (tx, mut rx) = mpsc::channel(1);
+        crate::platform::spawn_detached(async move {
+            let _ = tx.try_send(sending.await);
+        });
+        rx.recv()
+            .await
+            .ok_or_else(|| crate::Error::Error("BYE task ended without a result".into()))?
+    }
+
+    async fn do_bye(
+        self: &Arc<Self>,
         headers: Option<Vec<Header>>,
         body: Option<Vec<u8>>,
         reason: Option<TerminatedReason>,
@@ -2033,8 +2057,15 @@ impl DialogInner {
         // A transaction can return Ok(None) too. Only the sender gets here.
         let result = match request {
             Ok(request) => {
-                self.send_dialog_request(request, None, Some(guard), None)
+                // The transaction timers stop when the endpoint shuts down.
+                let shutdown = self.endpoint_inner.cancel_token.cancelled();
+                let sending = self.send_dialog_request(request, None, Some(guard), None);
+                match crate::platform::select2(core::pin::pin!(sending), core::pin::pin!(shutdown))
                     .await
+                {
+                    crate::platform::Either::A(result) => result,
+                    crate::platform::Either::B(()) => Ok(None),
+                }
             }
             Err(e) => Err(e),
         };
@@ -2056,7 +2087,7 @@ impl DialogInner {
     /// the extra branch. The BYE is built from that response's own remote
     /// target (Contact) and route set (Record-Route); the confirmed dialog's
     /// state is not touched and no dialog is registered for the branch.
-    pub(super) async fn bye_forked_branch(&self, resp: &Response) -> Result<()> {
+    pub(super) async fn bye_forked_branch(self: &Arc<Self>, resp: &Response) -> Result<()> {
         let contact_uri = resp
             .typed_contact_headers()?
             .first()
@@ -2112,7 +2143,11 @@ impl DialogInner {
     /// retransmitted our 2xx (`answered_2xx`) for 64*T1 and ended without an
     /// ACK. The dialog is terminated with [`TerminatedReason::Timeout`] and the
     /// session is ended with a BYE.
-    pub(super) async fn end_session_without_ack(&self, tx: &Transaction, answered_2xx: bool) {
+    pub(super) async fn end_session_without_ack(
+        self: &Arc<Self>,
+        tx: &Transaction,
+        answered_2xx: bool,
+    ) {
         if !answered_2xx || tx.state != crate::transaction::TransactionState::Terminated {
             return;
         }

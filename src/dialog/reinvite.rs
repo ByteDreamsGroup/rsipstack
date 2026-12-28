@@ -317,7 +317,7 @@ impl RequestCancellation {
 
 impl DialogInner {
     pub(super) async fn process_reinvite(
-        &self,
+        self: &Arc<Self>,
         tx: &mut Transaction,
         notify_confirmed: bool,
     ) -> Result<()> {

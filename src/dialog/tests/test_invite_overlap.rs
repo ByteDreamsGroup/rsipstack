@@ -645,7 +645,7 @@ async fn non_invite_requests_and_bye_remain_available_while_invite_pending() {
     assert!(bye.as_mut().now_or_never().is_none());
     let wire_bye = f.next_request(Method::Bye);
     f.respond(&wire_bye, StatusCode::OK, vec![]);
-    assert!(matches!(bye.as_mut().now_or_never(), Some(Ok(()))));
+    bye.await.unwrap();
     assert!(dialog.inner.is_terminated());
     f.respond(&invite, StatusCode::NotAcceptableHere, vec![]);
     // BYE already terminated the dialog and aborted the in-flight re-INVITE
@@ -803,6 +803,50 @@ async fn dialog_token_is_cancelled_when_terminated_is_published() {
 }
 
 #[tokio::test]
+async fn dropping_bye_before_or_after_the_write_still_ends_the_dialog() {
+    for before_write in [true, false] {
+        let mut f = Fixture::new(TransactionRole::Client).await;
+        let (_, incoming) = unbounded_channel();
+        let (outgoing, mut wire) = tokio::sync::mpsc::channel(1);
+        let permit = if before_write {
+            Some(outgoing.reserve().await.unwrap())
+        } else {
+            None
+        };
+        let conn = ChannelConnection::create_connection_bounded(
+            incoming,
+            outgoing.clone(),
+            f.conn.get_addr().clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        f.dialog.inner.set_server_connection(Some(conn.into()));
+
+        let before = f.dialog.inner.get_local_seq();
+        assert!(f.dialog.bye().now_or_never().is_none());
+        assert_eq!(f.dialog.inner.get_local_seq(), before + 1);
+        assert_eq!(wire.is_empty(), before_write);
+        drop(permit);
+        tokio::task::yield_now().await;
+        let TransportEvent::Incoming(SipMessage::Request(bye), _, _) = wire.try_recv().unwrap()
+        else {
+            panic!("expected BYE");
+        };
+        assert_eq!(bye.method, Method::Bye);
+        f.dialog.bye().await.unwrap();
+        f.respond(&bye, StatusCode::OK, vec![]);
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            f.states.try_recv(),
+            Ok(DialogState::Terminated(_, TerminatedReason::UacBye))
+        ));
+        assert!(wire.is_empty());
+        assert_eq!(f.dialog.inner.get_local_seq(), before + 1);
+    }
+}
+
+#[tokio::test]
 async fn simultaneous_byes_send_one_request() {
     let mut f = Fixture::new(TransactionRole::Client).await;
     let dialog = f.dialog.clone();
@@ -812,9 +856,8 @@ async fn simultaneous_byes_send_one_request() {
     let mut second = Box::pin(dialog.bye());
     assert!(second.as_mut().now_or_never().is_none());
     drop(queue);
-    assert!(first.as_mut().now_or_never().is_none());
+    second.await.unwrap();
     let bye = f.next_request(Method::Bye);
-    assert!(matches!(second.now_or_never(), Some(Ok(()))));
     assert_eq!(
         dialog.inner.get_local_seq(),
         bye.cseq_header().unwrap().seq().unwrap()
@@ -1001,7 +1044,7 @@ async fn invite_that_waits_behind_our_bye_is_not_sent() {
         assert!(sending.as_mut().now_or_never().is_none());
         drop(queue);
 
-        assert!(bye.as_mut().now_or_never().is_none());
+        tokio::task::yield_now().await;
         let sent = f.next_request(Method::Bye).cseq_header().unwrap().seq();
         let refused = sending.as_mut().now_or_never();
         assert!(
@@ -1589,12 +1632,19 @@ async fn hangup_racing_a_2xx_sends_cancel_or_bye() {
                 }
             });
             start.wait();
-            // Polling sends the request; dropping the future drops its transaction.
+            // A BYE can outlive this poll, so each round needs its own dialog.
             let _ = tokio::task::unconstrained(fixture.dialog.hangup()).now_or_never();
         });
-        assert!(
-            fixture.wire.try_recv().is_ok(),
-            "round {round}: hangup() sent neither CANCEL nor BYE"
-        );
+        let Ok(TransportEvent::Incoming(SipMessage::Request(request), _, _)) =
+            fixture.wire.try_recv()
+        else {
+            panic!("round {round}: hangup() sent neither CANCEL nor BYE");
+        };
+        if request.method == Method::Bye {
+            fixture.respond(&request, StatusCode::OK, vec![]);
+            fixture.dialog.cancel_token().cancelled().await;
+        } else {
+            assert_eq!(request.method, Method::Cancel);
+        }
     }
 }
