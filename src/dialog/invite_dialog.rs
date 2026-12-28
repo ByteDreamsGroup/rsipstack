@@ -1010,10 +1010,8 @@ impl InviteDialog {
         if tx.original.method != Method::Cancel {
             if let Ok(request) = DialogId::try_from(&*tx) {
                 let _state = self.inner.state.lock();
-                if self.inner.id.lock().owns(&request) {
-                    let peer_uuid = tx.original.session_id_header().and_then(|s| s.local_uuid());
-                    self.inner.observe_peer_session_uuid(peer_uuid);
-                }
+                let peer_uuid = tx.original.session_id_header().and_then(|s| s.local_uuid());
+                self.inner.learn_peer(Some(&request), peer_uuid, None, None);
             }
         }
 

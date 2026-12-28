@@ -38,15 +38,49 @@ impl Call {
         resp
     }
 
-    async fn accept_update(&mut self, tag: &str) -> crate::Result<()> {
+    async fn accept_update(&mut self, tag: &str, switch: bool) -> crate::Result<()> {
         let (mut tx, _out) = self.incoming(Method::Update, tag, 2).await;
         tx.original.headers.unique_push(contact("b"));
         tx.original.headers.unique_push(session(X));
         let mut dialog = self.layer.match_dialog(&tx).unwrap();
         let mut update = core::pin::pin!(dialog.handle(&mut tx));
         assert!(update.as_mut().now_or_never().is_none());
+        if switch {
+            self.progress(self.ringing(";tag=u", U, "u", false)).await;
+        }
         self.reply_event().await;
         update.await
+    }
+
+    async fn answer_update(&mut self, switch: bool, target: Header) -> crate::Result<()> {
+        let dialog = self.dialog.clone();
+        let mut update = core::pin::pin!(dialog.update(None, None));
+        assert!(update.as_mut().now_or_never().is_none());
+        let request = self.sent(Method::Update).await;
+        let mut ok = self
+            .layer
+            .endpoint
+            .make_response(&request, StatusCode::OK, None);
+        if switch {
+            self.progress(self.ringing(";tag=u", U, "u", false)).await;
+        }
+        ok.headers.unique_push(target);
+        ok.headers.push(session(X));
+        self.deliver(ok).await;
+        update.as_mut().now_or_never().unwrap()?;
+        Ok(())
+    }
+
+    async fn return_to_first_phone(&mut self) -> crate::Result<()> {
+        let current = self.next_update()?;
+        assert_eq!(current.to_header()?.tag()?.unwrap().value(), "u");
+        assert_eq!(current.uri.user(), Some("u"));
+        assert_eq!(peer(&current).as_deref(), Some(U));
+
+        let mut back = self.answer(StatusCode::Ringing, ";tag=t");
+        back.headers.unique_push(contact("a"));
+        self.progress(back).await;
+        Ok(())
     }
 
     fn next_update(&self) -> crate::Result<Request> {
@@ -146,7 +180,7 @@ async fn progress_learns_the_target_before_waiting_for_prack() -> crate::Result<
         resp.headers.push(Header::RecordRoute(ROUTE.into()));
         call.progress(resp).await;
         if incoming {
-            call.accept_update(";tag=u").await?;
+            call.accept_update(";tag=u", false).await?;
         }
         drop(guard);
         if incoming {
@@ -183,21 +217,10 @@ async fn returning_phone_keeps_its_refresh_and_prack() -> crate::Result<()> {
             )
             .await;
             tokio::task::yield_now().await;
-            let dialog = call.dialog.clone();
-            let mut update = core::pin::pin!(dialog.update(None, None));
-            assert!(update.as_mut().now_or_never().is_none());
-            let request = call.sent(Method::Update).await;
-            let mut ok = call
-                .layer
-                .endpoint
-                .make_response(&request, StatusCode::OK, None);
-            ok.headers.unique_push(contact("b"));
-            ok.headers.push(session(X));
-            call.deliver(ok).await;
-            update.as_mut().now_or_never().unwrap()?;
+            call.answer_update(false, contact("b")).await?;
             Some(prack)
         } else {
-            call.accept_update(";tag=t").await?;
+            call.accept_update(";tag=t", false).await?;
             None
         };
         call.progress(call.ringing(";tag=u", U, "u", false)).await;
@@ -344,5 +367,58 @@ async fn dropped_invite_cancels_after_reading_first_reliable_progress() -> crate
     drop(guard);
     let prack = call.sent(Method::PRack).await;
     assert_eq!(prack.rack_value().unwrap().0, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_update_refreshes_only_the_returning_phone() -> crate::Result<()> {
+    for incoming in [true, false] {
+        let mut call = Call::with_uuid().await?;
+        call.progress(call.ringing(";tag=t", T, "a", false)).await;
+        if incoming {
+            call.accept_update(";tag=t", true).await?;
+        } else {
+            call.answer_update(true, contact("b")).await?;
+        }
+        call.return_to_first_phone().await?;
+        let req = call.next_update()?;
+        assert_eq!(req.uri.user(), Some("b"));
+        assert_eq!(peer(&req).as_deref(), Some(X));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_update_contact_leaves_the_uuid_unchanged() -> crate::Result<()> {
+    let mut call = Call::with_uuid().await?;
+    call.progress(call.ringing(";tag=t", T, "a", false)).await;
+    assert!(call
+        .answer_update(false, Header::Contact("*".into()))
+        .await
+        .is_err());
+    let req = call.next_update()?;
+    assert_eq!(req.uri.user(), Some("a"));
+    assert_eq!(peer(&req).as_deref(), Some(T));
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_matched_before_the_phone_was_parked_keeps_its_uuid() -> crate::Result<()> {
+    let mut call = Call::with_uuid().await?;
+    call.progress(call.ringing(";tag=t", T, "a", false)).await;
+    let (mut tx, _out) = call.incoming(Method::Update, ";tag=t", 2).await;
+    tx.original.headers.unique_push(contact("b"));
+    tx.original.headers.unique_push(session(X));
+    let mut dialog = call.layer.match_dialog(&tx).unwrap();
+    call.progress(call.ringing(";tag=u", U, "u", false)).await;
+    let mut update = core::pin::pin!(dialog.handle(&mut tx));
+    assert!(update.as_mut().now_or_never().is_none());
+    call.return_to_first_phone().await?;
+    assert_eq!(peer(&call.next_update()?).as_deref(), Some(X));
+    call.reply_event().await;
+    update.await?;
+    let req = call.next_update()?;
+    assert_eq!(req.uri.user(), Some("b"));
+    assert_eq!(peer(&req).as_deref(), Some(X));
     Ok(())
 }

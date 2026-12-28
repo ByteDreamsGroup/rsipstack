@@ -826,18 +826,18 @@ impl DialogInner {
     /// caller decides CANCEL exemptions per §8. Nil or malformed values are
     /// rejected here as well: the nil UUID is never a valid peer identity.
     pub fn observe_peer_session_uuid(&self, peer: Option<String>) {
-        let Some(uuid) = peer else {
-            return;
-        };
-        if !crate::sip::headers::SessionId::is_valid(&uuid)
-            || uuid == crate::sip::headers::SessionId::NIL
-        {
-            return;
-        }
+        self.observe_uuid(peer, None);
+    }
+
+    fn observe_uuid(&self, peer: Option<String>, other: Option<&mut EarlyDialog>) {
+        use crate::sip::headers::SessionId;
+        let Some(uuid) = peer else { return };
         let mut state = self.session_id.lock();
-        if let Some(sid) = state.as_mut() {
-            if sid.local != uuid {
-                sid.remote = Some(uuid);
+        let Some(sid) = state.as_mut() else { return };
+        if SessionId::is_valid(&uuid) && uuid != SessionId::NIL && uuid != sid.local {
+            match other {
+                Some(record) => record.peer_uuid = Some(uuid),
+                None => sid.remote = Some(uuid),
             }
         }
     }
@@ -1334,11 +1334,45 @@ impl DialogInner {
         }))
     }
 
-    fn refresh_target_from_response(&self, response: &Response) -> Result<()> {
-        if let Some(target) = Self::parse_target_refresh_contact(response)? {
-            self.set_remote_target(target.uri, Some(target.contact));
+    // A phone may have stopped being current since the request was matched
+    // or sent. Keep its Contact and UUID with its own early dialog.
+    pub(super) fn learn_peer(
+        &self,
+        request: Option<&DialogId>,
+        uuid: Option<String>,
+        target: Option<&RemoteTarget>,
+        cseq: Option<u32>,
+    ) {
+        let mut id = self.id.lock();
+        let mut other = match request {
+            Some(req) if !(id.owns(req) || (id.is_awaited() && **id == *req)) => {
+                let Some(record) = id.other_mut(req) else {
+                    return;
+                };
+                Some(record)
+            }
+            _ => None,
+        };
+        if let Some(seq) = cseq {
+            let mut current = self.remote_target_cseq.lock();
+            let last = match &mut other {
+                Some(record) => &mut record.remote_target_cseq,
+                None => &mut *current,
+            };
+            if last.is_some_and(|accepted| seq <= accepted) {
+                return;
+            }
+            *last = Some(seq);
         }
-        Ok(())
+        if let Some(target) = target {
+            let uri = target.uri.clone();
+            let contact = Some(target.contact.clone());
+            match &mut other {
+                Some(record) => record.target = (uri, contact),
+                None => self.set_target_locked(uri, contact),
+            }
+        }
+        self.observe_uuid(uuid, other);
     }
 
     pub(super) fn accept_target_refresh(
@@ -1347,16 +1381,9 @@ impl DialogInner {
         cseq: u32,
         target: &RemoteTarget,
     ) {
-        let id = self.id.lock();
-        if !DialogId::try_from((request, TransactionRole::Server)).is_ok_and(|req| id.owns(&req)) {
-            return;
+        if let Ok(req) = DialogId::try_from((request, TransactionRole::Server)) {
+            self.learn_peer(Some(&req), None, Some(target), Some(cseq));
         }
-        let mut last = self.remote_target_cseq.lock();
-        if last.is_some_and(|accepted| cseq <= accepted) {
-            return;
-        }
-        self.set_target_locked(target.uri.clone(), Some(target.contact.clone()));
-        *last = Some(cseq);
     }
 
     pub(super) fn accepts_target_refresh(method: &Method, response: &Response) -> bool {
@@ -2058,16 +2085,21 @@ impl DialogInner {
                         }
                     }
                     let mut admission = Provisional::Ringing;
-                    if let Some(_state) = self.answer_state(&owner) {
-                        if method == Method::Invite && status.kind() == StatusCodeKind::Provisional
-                        {
+                    if method == Method::Invite && status.kind() == StatusCodeKind::Provisional {
+                        if let Some(_state) = self.answer_state(&owner) {
                             admission = self.admit_provisional(&resp, false);
-                        } else if !matches!(owner, RequestOwner::Cancel) {
-                            // RFC 7989 §8: CANCEL is answered by the next hop.
-                            self.observe_peer_session_uuid(
-                                resp.session_id_header().and_then(|s| s.local_uuid()),
-                            );
                         }
+                    } else if let RequestOwner::Dialog(req) = &owner {
+                        let _state = self.state.lock();
+                        let target = if Self::is_target_refresh(&method)
+                            && status.kind() == StatusCodeKind::Successful
+                        {
+                            Self::parse_target_refresh_contact(&resp)?
+                        } else {
+                            None
+                        };
+                        let uuid = resp.session_id_header().and_then(|s| s.local_uuid());
+                        self.learn_peer(req.as_ref(), uuid, target.as_ref(), None);
                     }
 
                     if status.kind() == StatusCodeKind::Provisional {
@@ -2182,13 +2214,6 @@ impl DialogInner {
                         method = %method,
                         "dialog do_request done: {:?}", status
                     );
-                    if let Some(_state) = self.answer_state(&owner) {
-                        if Self::is_target_refresh(&method)
-                            && status.kind() == StatusCodeKind::Successful
-                        {
-                            self.refresh_target_from_response(&resp)?;
-                        }
-                    }
                     if let Some(options) = &options {
                         if status.kind() == StatusCodeKind::Successful {
                             let gate = options.answer_handler.as_ref().map(|_| {

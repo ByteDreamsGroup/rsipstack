@@ -38,11 +38,12 @@
 - Dropping the INVITE future while it waits to send PRACK for the first
   1xx now sends CANCEL without waiting for another response.
 - An ACK on the INVITE branch must identify the dialog of the 2xx.
-- A late UPDATE response, or a delayed application reply to an incoming
-  UPDATE, no longer changes the target of a different answering branch.
+- A late UPDATE response or delayed application reply to an incoming UPDATE
+  refreshes the target of the phone it belongs to, even while another
+  phone is ringing. The other phone's target stays unchanged.
 - An answer to a request for another ringing phone no longer ends the call,
-  publishes `Early` or changes the Session-ID. A first REFER still accepts
-  a tagged response and learns its Contact.
+  publishes `Early` or changes the current phone's Session-ID. A first REFER
+  still accepts a tagged response and learns its Contact.
 - Requests keep the routes they were built with. A BYE to another answering
   phone uses that answer's Record-Route for its Route headers and UDP next
   hop. On reliable transports it reuses the INVITE flow. A first 2xx after

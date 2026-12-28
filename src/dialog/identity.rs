@@ -8,6 +8,7 @@ use core::{fmt, ops::Deref};
 pub(super) struct DialogIdentity {
     id: DialogId,
     peer: Peer,
+    // The untouched record a new phone starts from.
     pub(super) first: Option<Box<EarlyDialog>>,
 }
 
@@ -71,6 +72,16 @@ impl DialogIdentity {
     pub(super) fn other(&self, tag: &str) -> Option<&EarlyDialog> {
         match &self.peer {
             Peer::Awaited { others } => others.get(tag),
+            Peer::Settled { .. } => None,
+        }
+    }
+
+    pub(super) fn other_mut(&mut self, req: &DialogId) -> Option<&mut EarlyDialog> {
+        if req.local_tag != self.id.local_tag || req.call_id != self.id.call_id {
+            return None;
+        }
+        match &mut self.peer {
+            Peer::Awaited { others } => others.get_mut(&req.remote_tag),
             Peer::Settled { .. } => None,
         }
     }
