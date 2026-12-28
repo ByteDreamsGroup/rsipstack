@@ -703,12 +703,14 @@ async fn cancelled_invite_repeats_487_until_ack() -> crate::Result<()> {
 }
 
 async fn cancel_and_wait_for_487(shutdown: bool) -> crate::Result<()> {
+    use crate::transaction::{transaction::TransactionEvent, TransactionTimer};
+
     let token = CancellationToken::new();
     let _guard = token.clone().drop_guard();
-    let mut option = EndpointOption::default();
-    if shutdown {
-        option.t1 = Duration::from_secs(60);
-    }
+    let option = EndpointOption {
+        t1: Duration::from_secs(60),
+        ..Default::default()
+    };
     let (mut dialog, mut tx, _states, peer) = incoming_with_socket(&token, None, option).await?;
     let local = tx
         .connection
@@ -749,6 +751,18 @@ async fn cancel_and_wait_for_487(shutdown: bool) -> crate::Result<()> {
             .unwrap()?;
         return Ok(());
     }
+    let deadline = crate::platform::Instant::now() + endpoint.option.t1;
+    let timer = endpoint
+        .timers
+        .poll(deadline)
+        .into_iter()
+        .find(|timer| matches!(timer, TransactionTimer::TimerG(..)))
+        .expect("Timer G scheduled for the 487 at T1");
+    endpoint
+        .transactions
+        .get(timer.key())
+        .unwrap()
+        .send(TransactionEvent::Timer(timer))?;
     let len = tokio::time::timeout(wait, peer.recv(&mut buf))
         .await
         .expect("expected a repeated 487 before ACK")?;
