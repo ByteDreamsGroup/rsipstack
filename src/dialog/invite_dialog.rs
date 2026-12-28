@@ -1281,7 +1281,13 @@ impl InviteDialog {
                                 continue;
                             }
                             tx.reply(StatusCode::RequestTerminated).await?;
-                            break;
+                            if tx
+                                .connection
+                                .as_ref()
+                                .is_some_and(|conn| conn.is_reliable())
+                            {
+                                break;
+                            }
                         }
                         _ => {}
                     },

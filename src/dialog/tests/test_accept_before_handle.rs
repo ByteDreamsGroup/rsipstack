@@ -694,6 +694,54 @@ async fn responses(peer: &UdpSocket) -> crate::Result<Vec<String>> {
     Ok(wire)
 }
 
+#[tokio::test]
+async fn cancelled_invite_repeats_487_until_ack() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (mut dialog, mut tx, _states, peer) = incoming_invite(&token).await?;
+    let local = tx
+        .connection
+        .as_ref()
+        .unwrap()
+        .get_addr()
+        .get_socketaddr()?;
+    let endpoint = tx.endpoint_inner.clone();
+    let invite = tx.original.clone();
+    let cancel = endpoint.make_cancel(&invite)?;
+    dialog.ringing(None, None)?;
+    let handling = tokio::spawn(async move { dialog.handle(&mut tx).await });
+    assert_eq!(responses(&peer).await?, ["180 1 INVITE"]);
+    peer.send_to(&cancel.to_bytes(), local).await?;
+    let mut buf = [0; 4096];
+    let wait = Duration::from_secs(2);
+    let len = tokio::time::timeout(wait, peer.recv(&mut buf))
+        .await
+        .unwrap()?;
+    assert!(buf[..len].starts_with(b"SIP/2.0 200 "));
+    let len = tokio::time::timeout(wait, peer.recv(&mut buf))
+        .await
+        .unwrap()?;
+    let first = buf[..len].to_vec();
+    assert!(first.starts_with(b"SIP/2.0 487 "));
+    let len = tokio::time::timeout(wait, peer.recv(&mut buf))
+        .await
+        .expect("expected a repeated 487 before ACK")?;
+    assert_eq!(&buf[..len], first);
+    let response = crate::sip::Response::try_from(std::str::from_utf8(&first).unwrap())?;
+    let ack = endpoint.make_ack(&invite, &response)?;
+    peer.send_to(&ack.to_bytes(), local).await?;
+    tokio::time::timeout(wait, handling)
+        .await
+        .unwrap()
+        .unwrap()?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), peer.recv(&mut buf))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
 /// A CANCEL is decided before the INVITE is answered with 487 (RFC 3261 §9.2).
 /// An application that responds while the 487 is being sent finds the dialog
 /// terminated, and its response is not queued.
@@ -718,6 +766,12 @@ async fn response_while_the_487_is_sent_finds_the_dialog_cancelled() -> crate::R
         let (dialog, mut tx, mut states, peer) =
             incoming_with_socket(&token, Some(socket.clone()), EndpointOption::default()).await?;
         let cancel = tx.endpoint_inner.make_cancel(&tx.original)?;
+        let ack = tx.make_ack(&dialog.inner.make_response(
+            &tx.original,
+            crate::sip::StatusCode::RequestTerminated,
+            None,
+            None,
+        ))?;
         dialog.ringing(None, None)?;
         let mut handler = dialog.clone();
         let handling = tokio::spawn(async move { handler.handle(&mut tx).await.map(|_| tx) });
@@ -736,6 +790,8 @@ async fn response_while_the_487_is_sent_finds_the_dialog_cancelled() -> crate::R
             ),
             "{case}: {state}"
         );
+        peer.send_to(&ack.to_bytes(), socket.socket.local_addr()?)
+            .await?;
         socket.release.cancel();
         let handled = tokio::time::timeout(Duration::from_secs(1), handling).await;
         let mut tx = handled.expect("handle() must return").unwrap()?;
