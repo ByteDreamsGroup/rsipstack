@@ -791,8 +791,17 @@ async fn client_accepted_retransmission_window_does_not_block_next_invite() {
 #[tokio::test]
 async fn dialog_token_is_cancelled_when_terminated_is_published() {
     let mut f = Fixture::new(TransactionRole::Server).await;
+    struct CheckToken(crate::platform::CancellationToken);
+    impl std::task::Wake for CheckToken {
+        fn wake(self: Arc<Self>) {
+            assert!(self.0.is_cancelled());
+        }
+    }
     let token = f.dialog.cancel_token().clone();
     assert!(!token.is_cancelled());
+    let waker = std::task::Waker::from(Arc::new(CheckToken(token.clone())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(f.states.poll_recv(&mut cx).is_pending());
     let mut bye = f.transaction(Method::Bye, 2);
     f.dialog.handle(&mut bye).await.unwrap();
     assert!(matches!(
@@ -961,9 +970,16 @@ async fn superseded_reinvite_leaves_the_next_cseq_available() {
         .dialog
         .prepare_reinvite(None, Some(b"offer".to_vec()))
         .unwrap();
-    options.superseded.cancel();
+    let inner = f.dialog.inner.clone();
+    let queue = inner.outgoing.lock().await;
+    let superseded = options.superseded.clone();
+    let mut sending = std::pin::pin!(inner.do_reinvite(request, options));
+    assert!(sending.as_mut().now_or_never().is_none());
+    f.assert_local_blocked();
+    superseded.cancel();
+    drop(queue);
     tokio::select! {
-        result = f.dialog.send_reinvite(request, options) => assert!(result.is_err()),
+        result = &mut sending => assert!(matches!(result, Err(crate::Error::Error(message)) if message == "re-INVITE was superseded")),
         event = f.wire.recv() => panic!("unexpected request: {event:?}"),
     }
     assert!(f.wire.try_recv().is_err());
