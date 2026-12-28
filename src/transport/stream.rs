@@ -82,12 +82,8 @@ impl Decoder for SipCodec {
                 }
                 return Ok(None);
             };
-            let (_, headers, body_start) =
-                crate::sip::parser::parse_headers(&src[..headers_end + 4])?;
-            let content_length =
-                crate::sip::parser::content_length(&headers)?.ok_or_else(|| {
-                    crate::Error::Error("Missing Content-Length on SIP stream".into())
-                })?;
+            let body_start = headers_end + 4;
+            let content_length = crate::sip::parser::stream_content_length(&src[..body_start])?;
             let total_len = body_start
                 .checked_add(content_length)
                 .filter(|len| *len <= MAX_SIP_MESSAGE_SIZE)
@@ -256,6 +252,7 @@ where
 
         let remote_addr = self.remote_addr.clone();
 
+        let decode_span = tracing::warn_span!("decode", src = %remote_addr);
         let mut codec = SipCodec::new();
         let mut buffer = BytesMut::with_capacity(MAX_SIP_MESSAGE_SIZE);
         let mut read_buf = BytesMut::with_capacity(MAX_SIP_MESSAGE_SIZE);
@@ -294,7 +291,7 @@ where
                 StreamRead::Data(Ok(n)) => {
                     buffer.extend_from_slice(&read_buf[0..n]);
 
-                    while let Some(msg) = codec.decode(&mut buffer)? {
+                    while let Some(msg) = decode_span.in_scope(|| codec.decode(&mut buffer))? {
                         if matches!(*self.write_half.lock(), WriteHalf::Closed) {
                             return Ok(());
                         }
@@ -309,7 +306,7 @@ where
                                 ) {
                                     Ok(msg) => msg,
                                     Err(e) => {
-                                        warn!(error = ?e, "Error updating received SIP message");
+                                        warn!(error = ?e, src = %remote_addr, "Error updating received SIP message");
                                         continue;
                                     }
                                 };

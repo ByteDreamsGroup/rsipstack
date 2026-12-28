@@ -185,7 +185,7 @@ impl PlatformTlsConnection {
                         }) {
                             Ok(msg) => msg,
                             Err(e) => {
-                                tracing::warn!(error = ?e, "Error receiving SIP message");
+                                tracing::warn!(error = ?e, src = %remote_addr, "Error receiving SIP message");
                                 continue;
                             }
                         };
@@ -255,9 +255,8 @@ fn frame(buf: &[u8]) -> Result<Option<Frame>> {
         }
         return Ok(None);
     };
-    let (_, headers, body_start) = crate::sip::parser::parse_headers(&buf[..headers_end + 4])?;
-    let content_length = crate::sip::parser::content_length(&headers)?
-        .ok_or_else(|| Error::Error("Missing Content-Length on SIP stream".into()))?;
+    let body_start = headers_end + 4;
+    let content_length = crate::sip::parser::stream_content_length(&buf[..body_start])?;
     let total = body_start
         .checked_add(content_length)
         .filter(|len| *len <= MAX_SIP_MESSAGE_SIZE)
