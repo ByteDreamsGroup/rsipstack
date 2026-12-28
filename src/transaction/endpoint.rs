@@ -523,6 +523,9 @@ impl EndpointInner {
                 }
             }
             SipMessage::Response(resp) => {
+                // Cleanup stores fork ACKs before the fallback. Read in reverse
+                // order so a newly visible fallback cannot hide a routed ACK.
+                let last_message = self.finished_transactions.get(&key).flatten();
                 if resp.status_code.kind() == crate::sip::StatusCodeKind::Successful
                     && !resp.has_multiple_vias()
                 {
@@ -545,16 +548,12 @@ impl EndpointInner {
                         return Ok(());
                     }
                 }
-                let last_message = self
-                    .finished_transactions
-                    .get(&key)
-                    .and_then(|v| v.clone())
-                    .filter(|_| {
-                        // Never replay a cached ACK for a successful response
-                        // that still has an upstream recipient.
-                        !(resp.status_code.kind() == crate::sip::StatusCodeKind::Successful
-                            && resp.has_multiple_vias())
-                    });
+                let last_message = last_message.filter(|_| {
+                    // Never replay a cached ACK for a successful response
+                    // that still has an upstream recipient.
+                    !(resp.status_code.kind() == crate::sip::StatusCodeKind::Successful
+                        && resp.has_multiple_vias())
+                });
 
                 if let Some(mut last_message) = last_message {
                     if let SipMessage::Request(ref mut last_req) = last_message {
