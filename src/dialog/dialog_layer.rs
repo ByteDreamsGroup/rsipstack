@@ -700,6 +700,19 @@ impl DialogLayer {
         }
     }
 
+    /// Match a received Replaces (RFC 3891 §3). A from-tag of 0 can
+    /// identify a literal 0 or a peer without a tag. Ambiguous matches fail.
+    pub fn match_replaces(&self, replaces: &crate::sip::typed::Replaces) -> Option<Dialog> {
+        let id = DialogId::from(replaces);
+        if id.remote_tag != "0" {
+            return self.inner.match_request(&id);
+        }
+        let mut untagged = id.clone();
+        untagged.remote_tag.clear();
+        self.inner
+            .find_owner(&id, |d| d.owns(&id) || d.owns(&untagged))
+    }
+
     pub fn match_dialog(&self, tx: &Transaction) -> Option<Dialog> {
         let id = DialogId::try_from(tx).ok()?;
         self.inner.match_request(&id)

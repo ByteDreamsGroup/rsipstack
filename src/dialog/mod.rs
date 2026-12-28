@@ -154,7 +154,8 @@ impl TryFrom<&Transaction> for DialogId {
     }
 }
 
-/// Convert a received `Replaces` header into the dialog identity it targets.
+/// Read the tags of a `Replaces` header literally. For a received header,
+/// use [`dialog_layer::DialogLayer::match_replaces`] to handle a from-tag of 0.
 ///
 /// Per RFC 3891 §3, the receiving UAS compares `to-tag` against its local tag
 /// and `from-tag` against its remote tag.

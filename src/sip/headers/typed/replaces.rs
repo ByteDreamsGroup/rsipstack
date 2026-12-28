@@ -46,12 +46,14 @@ impl Replaces {
                 |p| matches!(p, Param::Other(n, _) if n.value().eq_ignore_ascii_case(name)),
             );
             if same_name.count() > 1 {
-                return Err(Error::ParseError(format!("Replaces repeated {name}: {s}")));
+                return Err(Error::ParseError(format!("Replaces repeated {name}")));
             }
-            param_value(&params, name)
+            let tag = param_value(&params, name)
                 .filter(|v| !v.is_empty())
                 .map(Tag::new)
-                .ok_or_else(|| Error::ParseError(format!("Replaces missing {name}: {s}")))
+                .ok_or_else(|| Error::ParseError(format!("Replaces missing {name}")))?;
+            tag.check()?;
+            Ok::<_, Error>(tag)
         };
         let mut replaces = Replaces {
             call_id: call_id.to_string(),

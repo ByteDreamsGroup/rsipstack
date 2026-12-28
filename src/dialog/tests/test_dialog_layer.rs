@@ -865,3 +865,89 @@ async fn peer_early_reinvite_is_pending() -> crate::Result<()> {
     assert_eq!(resp.status_code, StatusCode::RequestPending);
     Ok(())
 }
+
+#[tokio::test]
+async fn peer_replaces_zero() -> crate::Result<()> {
+    use crate::sip::{typed::Replaces, StatusCode};
+    use futures::FutureExt;
+    for (early, answer, found) in [
+        ("", Some(";tag=0"), true),
+        ("", Some(""), true),
+        (";tag=0", Some(""), true),
+        ("", None, false),
+        ("", Some(";tag=t"), false),
+    ] {
+        let mut call = super::test_forked_2xx_bye::Call::new().await?;
+        if !early.is_empty() {
+            call.provisional(early).await;
+        }
+        if let Some(tag) = answer {
+            call.deliver(call.answer(StatusCode::OK, tag)).await;
+            call.pending.as_mut().now_or_never().unwrap()?;
+        }
+        let id = call.dialog.id();
+        let replaces = Replaces::parse(&format!(
+            "{};to-tag={};from-tag=0",
+            id.call_id, id.local_tag
+        ))?;
+        assert_eq!(DialogId::from(&replaces).remote_tag, "0");
+        assert_eq!(
+            call.layer.match_replaces(&replaces).map(|d| d.id()),
+            found.then_some(id)
+        );
+        if answer == Some("") {
+            let mut other = call.dialog.snapshot();
+            other.id.remote_tag = "0".into();
+            assert!(call
+                .layer
+                .restore_from_snapshot(other, unbounded_channel().0)?);
+            assert!(call.layer.match_replaces(&replaces).is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_replaces_parameters() {
+    use crate::sip::typed::{ReferTo, Replaces};
+    for (value, valid) in [
+        ("a/b:c", true),
+        ("abc==", true),
+        ("[::1]", true),
+        ("a%b", true),
+        ("a@b", true),
+        ("", false),
+        ("\"x\"", false),
+        ("a b", false),
+        ("x,y", false),
+        ("x<y", false),
+        ("x>y", false),
+        ("x\\y", false),
+        ("x\u{b}", false),
+        ("x\u{a0}", false),
+        ("\r0", false),
+        ("x;from-tag=y", false),
+    ] {
+        let raw = format!("call;to-tag=ours;from-tag={value}");
+        let encoded = raw
+            .bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'0'..=b'9' | b'-' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect::<String>();
+        let refer = ReferTo::parse(&format!("<sip:b@example.org?Replaces={encoded}>")).unwrap();
+        for parsed in [Replaces::parse(&raw), refer.replaces().map(Option::unwrap)] {
+            match parsed {
+                Ok(r) => {
+                    assert!(valid, "{value:?}");
+                    assert_eq!(r.from_tag.value(), value);
+                }
+                Err(e) => {
+                    assert!(!valid, "{value:?}");
+                    assert!(!e.to_string().contains("ours"));
+                }
+            }
+        }
+    }
+}

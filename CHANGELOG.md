@@ -26,6 +26,9 @@
 - Header values and parameters trim only space and horizontal tab at the
   edges. Control characters in checked parameter values reject the message.
   Other values retain these characters and non-ASCII whitespace.
+- `DialogLayer::match_replaces` matches `from-tag=0` against a literal
+  `0` or an absent peer tag and returns no dialog for ambiguous matches
+  (RFC 3891 §3). Conversion to `DialogId` remains literal.
 
 ## 0.8.13
 
