@@ -67,13 +67,13 @@ async fn golden_default_no_session_id_anywhere() -> crate::Result<()> {
     assert!(session_header_value(&req).is_none());
 
     let client = dialog_inner(TransactionRole::Client, req.clone()).await?;
-    let bye = client.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
+    let (bye, _) = client.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
     assert!(session_header_value(&bye).is_none());
 
     let server = dialog_inner(TransactionRole::Server, req.clone()).await?;
     let resp = server.make_response(&req, StatusCode::OK, None, None);
     assert!(session_header_value(&resp).is_none());
-    let bye = server.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
+    let (bye, _) = server.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
     assert!(session_header_value(&bye).is_none());
     Ok(())
 }
@@ -89,7 +89,7 @@ async fn uac_opt_in_sends_local_with_nil_remote() -> crate::Result<()> {
     let state = client.session_id_state().expect("participating");
     assert_eq!(state.local, UUID_A);
 
-    let bye = client.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
+    let (bye, _) = client.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
     let bye_sid = bye
         .session_id_header()
         .expect("in-dialog carries session-id");
@@ -123,7 +123,7 @@ async fn uas_mirrors_swapped_uuid_in_response() -> crate::Result<()> {
         Some(local.as_str())
     );
 
-    let bye = server.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
+    let (bye, _) = server.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
     let bye_sid = bye
         .session_id_header()
         .expect("in-dialog carries session-id");
@@ -196,7 +196,7 @@ async fn client_learns_remote_uuid_from_response() -> crate::Result<()> {
         "client learned peer uuid from response"
     );
 
-    let bye = client.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
+    let (bye, _) = client.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
     let sid = bye.session_id_header().unwrap();
     assert_eq!(sid.local_uuid().as_deref(), Some(UUID_A));
     assert_eq!(sid.remote_uuid().as_deref(), Some(UUID_B));
@@ -209,7 +209,7 @@ async fn caller_supplied_session_id_wins_over_injection() -> crate::Result<()> {
     let client = dialog_inner(TransactionRole::Client, req).await?;
 
     let custom = SessionIdHeader::from_pair(UUID_A, UUID_B).unwrap();
-    let req = client.make_request(
+    let (req, _) = client.make_request(
         crate::sip::Method::Info,
         None,
         None,
@@ -351,7 +351,7 @@ async fn session_id_survives_snapshot_restore() -> crate::Result<()> {
     assert_eq!(state.local, UUID_A);
     assert_eq!(state.remote.as_deref(), Some(UUID_B));
 
-    let bye = restored.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
+    let (bye, _) = restored.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
     let sid = bye.session_id_header().unwrap();
     assert_eq!(sid.local_uuid().as_deref(), Some(UUID_A));
     assert_eq!(sid.remote_uuid().as_deref(), Some(UUID_B));
@@ -546,7 +546,7 @@ async fn response_mirrors_new_peer_uuid_from_request() -> crate::Result<()> {
 
     // After observe(), subsequent messages also use the new uuid.
     server.observe_peer_session_uuid(changed.session_id_header().and_then(|s| s.local_uuid()));
-    let bye = server.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
+    let (bye, _) = server.make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
     assert_eq!(
         bye.session_id_header().unwrap().remote_uuid().as_deref(),
         Some(UUID_C)

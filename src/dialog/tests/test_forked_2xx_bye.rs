@@ -272,18 +272,58 @@ pub(super) struct Call {
     pub out: mpsc::Receiver<TransportEvent>,
 }
 
+// Use the same bounded receiver for datagrams, recording their actual next hop.
+struct Wire(mpsc::Sender<TransportEvent>, SipConnection);
+
+#[async_trait::async_trait]
+impl crate::platform::net::UdpSocket for Wire {
+    async fn recv_from(&self, _: &mut [u8]) -> crate::Result<(usize, std::net::SocketAddr)> {
+        futures::future::pending().await
+    }
+    async fn send_to(&self, buf: &[u8], addr: std::net::SocketAddr) -> crate::Result<usize> {
+        self.0
+            .send(TransportEvent::Incoming(
+                SipMessage::try_from(buf)?,
+                self.1.clone(),
+                addr.into(),
+            ))
+            .await
+            .unwrap();
+        Ok(buf.len())
+    }
+    fn local_addr(&self) -> crate::Result<std::net::SocketAddr> {
+        Ok("127.0.0.1:5090".parse()?)
+    }
+}
+
 impl Call {
     pub async fn new() -> crate::Result<Self> {
+        Self::start(false, true, None).await
+    }
+
+    async fn start(
+        udp: bool,
+        credentials: bool,
+        session_id: Option<String>,
+    ) -> crate::Result<Self> {
         let endpoint = EndpointBuilder::new().build();
         let (_, incoming) = unbounded_channel();
         let (outgoing, mut out) = mpsc::channel(1);
         let addr = "127.0.0.1:5060".parse::<std::net::SocketAddr>()?.into();
         let conn: SipConnection =
-            ChannelConnection::create_connection_bounded(incoming, outgoing, addr, None)
+            ChannelConnection::create_connection_bounded(incoming, outgoing.clone(), addr, None)
                 .await?
                 .into();
+        let destination = conn.get_addr().clone();
+        let conn = if udp {
+            UdpConnection::from_socket(Arc::new(Wire(outgoing, conn)), None, None)
+                .await?
+                .into()
+        } else {
+            endpoint.inner.transport_layer.add_connection(conn.clone());
+            conn
+        };
         endpoint.inner.transport_layer.add_transport(conn.clone());
-        endpoint.inner.transport_layer.add_connection(conn.clone());
         let layer = Arc::new(DialogLayer::new(endpoint.inner));
         let (sender, states) = unbounded_channel();
         let (dialog, future) = layer.do_invite_future(
@@ -291,8 +331,9 @@ impl Call {
                 caller: "sip:alice@127.0.0.1".try_into()?,
                 callee: "sip:bob@127.0.0.1:5060".try_into()?,
                 contact: "sip:alice@127.0.0.1:5060".try_into()?,
-                destination: Some(conn.get_addr().clone()),
-                credential: Some(crate::dialog::authenticate::Credential {
+                destination: Some(destination),
+                session_id,
+                credential: credentials.then_some(crate::dialog::authenticate::Credential {
                     username: "alice".into(),
                     password: "secret".into(),
                     ..Default::default()
@@ -327,6 +368,24 @@ impl Call {
             .unique_push(Header::To(format!("<sip:bob@127.0.0.1>{tag}").into()));
         resp.headers
             .unique_push(Header::Contact("<sip:answered@127.0.0.1:5060>".into()));
+        resp
+    }
+
+    fn reliable(&self, tag: &str) -> Response {
+        let mut resp = self.answer(StatusCode::SessionProgress, tag);
+        resp.headers.push(Header::Require("100rel".into()));
+        resp.headers.push(Header::RSeq("1".into()));
+        resp
+    }
+
+    fn unauthorized(&self, request: &Request) -> Response {
+        let mut resp = self
+            .layer
+            .endpoint
+            .make_response(request, StatusCode::Unauthorized, None);
+        resp.headers.push(Header::WwwAuthenticate(
+            r#"Digest realm="example.com", nonce="nonce", algorithm=MD5"#.into(),
+        ));
         resp
     }
 
@@ -370,7 +429,7 @@ async fn peer_fork_answers() -> crate::Result<()> {
         (";tag=t", ";tag=t", false, true),
         ("", "", false, true),
     ] {
-        let mut call = Call::new().await?;
+        let mut call = Call::start(true, true, None).await?;
         if cancel {
             call.dialog.cancel().await?;
         }
@@ -420,24 +479,18 @@ async fn peer_fork_answers() -> crate::Result<()> {
         } else {
             assert!(call.out.is_empty() && !call.owns(""));
         }
-        let (sender, mut proxy) = unbounded_channel();
-        let (_incoming, receiver) = unbounded_channel();
-        let addr = crate::transport::SipAddr::try_from(&Uri::try_from("sip:127.0.0.1:5061")?)?;
-        let conn = ChannelConnection::create_connection(receiver, sender, addr, None).await?;
-        call.layer
-            .endpoint
-            .transport_layer
-            .add_connection(conn.into());
         let mut b = call.answer(StatusCode::OK, second);
         b.headers
             .push(Header::RecordRoute("<sip:proxy@127.0.0.1:5061;lr>".into()));
         call.deliver(b.clone()).await;
         call.sent(Method::Ack).await;
         tokio::task::yield_now().await;
-        let TransportEvent::Incoming(SipMessage::Request(bye), _, _) = proxy.try_recv().unwrap()
+        let TransportEvent::Incoming(SipMessage::Request(bye), _, dest) =
+            call.out.try_recv().unwrap()
         else {
             panic!("expected BYE at the second proxy");
         };
+        assert_eq!(dest.get_socketaddr()?.port(), 5061);
         assert_eq!(bye.method, Method::Bye);
         assert_eq!(bye.to_header()?.value(), b.to_header()?.value());
         assert_eq!(
@@ -447,7 +500,7 @@ async fn peer_fork_answers() -> crate::Result<()> {
         call.deliver(b).await;
         call.sent(Method::Ack).await;
         tokio::task::yield_now().await;
-        assert!(call.out.is_empty() && proxy.is_empty());
+        assert!(call.out.is_empty());
     }
     Ok(())
 }
@@ -620,29 +673,26 @@ async fn peer_late_update_after_invite_retry() -> crate::Result<()> {
 }
 
 #[tokio::test]
-async fn peer_fork_bye_retry_has_its_own_sequence() -> crate::Result<()> {
+async fn peer_fork_bye_and_late_prack_retry_share_increasing_cseq() -> crate::Result<()> {
     for tag in [";tag=fork", ""] {
         let mut call = Call::new().await?;
+        call.deliver(call.reliable(";tag=fork")).await;
+        assert!(call.pending.as_mut().now_or_never().is_none());
+        let prack = call.sent(Method::PRack).await;
+        let next = prack.cseq_header()?.seq()? + 1;
         call.deliver(call.answer(StatusCode::OK, ";tag=kept")).await;
         call.pending.as_mut().now_or_never().unwrap()?;
         call.sent(Method::Ack).await;
         let dialog = call.dialog.clone();
-        let mut update = core::pin::pin!(dialog.update(None, None));
-        assert!(update.as_mut().now_or_never().is_none());
-        let request = call.sent(Method::Update).await;
-        let next = request.cseq_header()?.seq()? + 1;
-        call.deliver(
-            call.layer
-                .endpoint
-                .make_response(&request, StatusCode::OK, None),
-        )
-        .await;
-        update.as_mut().now_or_never().unwrap()?;
         call.deliver(call.answer(StatusCode::OK, tag)).await;
         call.sent(Method::Ack).await;
         let bye = call.sent(Method::Bye).await;
         assert_eq!(bye.cseq_header()?.seq()?, next);
-        assert_eq!(dialog.inner.get_local_seq(), next - 1);
+        call.deliver(call.unauthorized(&prack)).await;
+        assert_eq!(
+            call.sent(Method::PRack).await.cseq_header()?.seq()?,
+            next + 1
+        );
         let mut challenge =
             call.layer
                 .endpoint
@@ -651,10 +701,10 @@ async fn peer_fork_bye_retry_has_its_own_sequence() -> crate::Result<()> {
             r#"Digest realm="example.com", nonce="nonce", algorithm=MD5"#.into(),
         ));
         call.deliver(challenge).await;
-        assert_eq!(call.sent(Method::Bye).await.cseq_header()?.seq()?, next + 1);
+        assert_eq!(call.sent(Method::Bye).await.cseq_header()?.seq()?, next + 2);
         let mut kept = core::pin::pin!(dialog.bye());
         assert!(kept.as_mut().now_or_never().is_none());
-        assert_eq!(call.sent(Method::Bye).await.cseq_header()?.seq()?, next);
+        assert_eq!(call.sent(Method::Bye).await.cseq_header()?.seq()?, next + 3);
     }
     Ok(())
 }
@@ -674,5 +724,256 @@ async fn peer_faulty_answers_differ_in_the_second_to() -> crate::Result<()> {
         call.sent(Method::Ack).await;
         call.sent(Method::Bye).await;
     }
+    Ok(())
+}
+
+impl Call {
+    async fn progress(&mut self, answer: Response) {
+        self.deliver(answer).await;
+        assert!(self.pending.as_mut().now_or_never().is_none());
+    }
+
+    async fn confirm(&mut self, answer: Response) -> crate::Result<()> {
+        self.deliver(answer).await;
+        self.pending.as_mut().now_or_never().unwrap()?;
+        self.sent(Method::Ack).await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn peer_late_update_challenge_leaves_the_ringing_phone_alone() -> crate::Result<()> {
+    for credentials in [false, true] {
+        let mut call = Call::start(false, credentials, None).await?;
+        call.progress(call.answer(StatusCode::SessionProgress, ";tag=t"))
+            .await;
+        let dialog = call.dialog.clone();
+        let mut update = core::pin::pin!(dialog.update(None, None));
+        assert!(update.as_mut().now_or_never().is_none());
+        let request = call.sent(Method::Update).await;
+        call.progress(call.answer(StatusCode::SessionProgress, ";tag=u"))
+            .await;
+        while call.states.try_recv().is_ok() {}
+        call.deliver(
+            call.layer
+                .endpoint
+                .make_response(&request, StatusCode::Ringing, None),
+        )
+        .await;
+        assert!(update.as_mut().now_or_never().is_none());
+        assert!(call.states.try_recv().is_err());
+        call.deliver(call.unauthorized(&request)).await;
+        assert_eq!(
+            update
+                .as_mut()
+                .now_or_never()
+                .unwrap()?
+                .unwrap()
+                .status_code,
+            StatusCode::Unauthorized
+        );
+        call.confirm(call.answer(StatusCode::OK, ";tag=u")).await?;
+        assert!(dialog.state().is_confirmed());
+        assert_eq!(dialog.id().remote_tag, "u");
+        assert!(call.out.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_changes_while_update_retry_waits_for_the_queue() -> crate::Result<()> {
+    let mut call = Call::new().await?;
+    call.progress(call.answer(StatusCode::SessionProgress, ";tag=t"))
+        .await;
+    let dialog = call.dialog.clone();
+    let mut update = core::pin::pin!(dialog.update(None, None));
+    assert!(update.as_mut().now_or_never().is_none());
+    let request = call.sent(Method::Update).await;
+    let guard = dialog.inner.outgoing.try_lock().unwrap();
+    call.deliver(call.unauthorized(&request)).await;
+    assert!(update.as_mut().now_or_never().is_none());
+    call.progress(call.answer(StatusCode::SessionProgress, ";tag=u"))
+        .await;
+    drop(guard);
+    assert_eq!(
+        update
+            .as_mut()
+            .now_or_never()
+            .unwrap()?
+            .unwrap()
+            .status_code,
+        StatusCode::Unauthorized
+    );
+    assert_eq!(dialog.inner.get_local_seq(), request.cseq_header()?.seq()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_session_id_follows_the_answering_phone() -> crate::Result<()> {
+    const OURS: &str = "11111111111111111111111111111111";
+    const T: &str = "22222222222222222222222222222222";
+    const U: &str = "33333333333333333333333333333333";
+    let session =
+        |uuid| Header::SessionId(crate::sip::headers::SessionId::from_pair(uuid, OURS).unwrap());
+    for fork in [false, true] {
+        let mut call = Call::start(false, true, Some(OURS.into())).await?;
+        call.progress(call.answer(StatusCode::SessionProgress, ";tag=t"))
+            .await;
+        let dialog = call.dialog.clone();
+        let mut update = core::pin::pin!(dialog.update(None, None));
+        assert!(update.as_mut().now_or_never().is_none());
+        let request = call.sent(Method::Update).await;
+        call.progress(call.answer(StatusCode::SessionProgress, ";tag=u"))
+            .await;
+        let mut ok = call.answer(StatusCode::OK, ";tag=u");
+        ok.headers.push(session(U));
+        call.confirm(ok).await?;
+        if fork {
+            call.deliver(call.answer(StatusCode::OK, ";tag=t")).await;
+            call.sent(Method::Ack).await;
+            let bye = call.sent(Method::Bye).await;
+            let mut response = call
+                .layer
+                .endpoint
+                .make_response(&bye, StatusCode::OK, None);
+            response.headers.push(session(T));
+            let key = crate::transaction::key::TransactionKey::from_request(
+                &bye,
+                crate::transaction::key::TransactionRole::Client,
+            )?;
+            call.deliver(response).await;
+            tokio::task::yield_now().await;
+            assert!(!call.layer.endpoint.transactions.contains_key(&key));
+        } else {
+            let mut response = call
+                .layer
+                .endpoint
+                .make_response(&request, StatusCode::OK, None);
+            response.headers.push(session(T));
+            call.deliver(response).await;
+            assert!(update.as_mut().now_or_never().unwrap()?.is_some());
+        }
+        let mut bye = core::pin::pin!(dialog.bye());
+        assert!(bye.as_mut().now_or_never().is_none());
+        let bye = call.sent(Method::Bye).await;
+        assert_eq!(
+            bye.session_id_header().unwrap().remote_uuid().as_deref(),
+            Some(U)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_delayed_incoming_update_keeps_the_answering_uuid() -> crate::Result<()> {
+    let ours = "11111111111111111111111111111111";
+    let early = "22222222222222222222222222222222";
+    let kept = "33333333333333333333333333333333";
+    let mut call = Call::start(false, true, Some(ours.into())).await?;
+    call.provisional(";tag=t").await;
+    let (mut tx, _out) = call.incoming(Method::Update, ";tag=t", 2).await;
+    tx.original.headers.unique_push(Header::SessionId(
+        crate::sip::headers::SessionId::from_pair(early, ours)?,
+    ));
+    let mut handler = call.layer.match_dialog(&tx).unwrap();
+    let mut ok = call.answer(StatusCode::OK, ";tag=u");
+    ok.headers.push(Header::SessionId(
+        crate::sip::headers::SessionId::from_pair(kept, ours)?,
+    ));
+    call.confirm(ok).await?;
+    let mut update = core::pin::pin!(handler.handle(&mut tx));
+    assert!(update.as_mut().now_or_never().is_none());
+    call.reply_event().await;
+    update.await?;
+    assert_eq!(
+        call.dialog
+            .inner
+            .session_id_state()
+            .unwrap()
+            .remote
+            .as_deref(),
+        Some(kept)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_late_update_preserves_the_reliable_provisional() -> crate::Result<()> {
+    let mut call = Call::new().await?;
+    call.progress(call.answer(StatusCode::SessionProgress, ";tag=t"))
+        .await;
+    let dialog = call.dialog.clone();
+    let mut update = core::pin::pin!(dialog.update(None, None));
+    assert!(update.as_mut().now_or_never().is_none());
+    let request = call.sent(Method::Update).await;
+    let mut ringing = call.reliable(";tag=u");
+    call.progress(ringing.clone()).await;
+    let prack = call.sent(Method::PRack).await;
+    call.deliver(
+        call.layer
+            .endpoint
+            .make_response(&request, StatusCode::OK, None),
+    )
+    .await;
+    assert!(update.as_mut().now_or_never().unwrap()?.is_some());
+    // Pass transaction duplicate filtering with the same RSeq.
+    ringing.body = b"progress".to_vec();
+    call.progress(ringing).await;
+    assert_eq!(dialog.inner.get_local_seq(), prack.cseq_header()?.seq()?);
+    assert!(call.out.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_update_uses_the_routes_it_was_built_with() -> crate::Result<()> {
+    let mut call = Call::start(true, true, None).await?;
+    let mut early = call.answer(StatusCode::SessionProgress, ";tag=t");
+    early
+        .headers
+        .push(Header::RecordRoute("<sip:127.0.0.1:5061>".into()));
+    call.progress(early).await;
+    let dialog = call.dialog.clone();
+    let update = dialog
+        .inner
+        .make_request(Method::Update, None, None, None, None, None)?;
+    let mut ok = call.answer(StatusCode::OK, ";tag=u");
+    ok.headers
+        .push(Header::RecordRoute("<sip:127.0.0.1:5062;lr>".into()));
+    call.confirm(ok).await?;
+    let mut sent = dialog.inner.do_request(update);
+    assert!(sent.as_mut().now_or_never().is_none());
+    let TransportEvent::Incoming(SipMessage::Request(req), _, dest) = call.out.try_recv().unwrap()
+    else {
+        panic!("missing UPDATE")
+    };
+    assert_eq!(req.method, Method::Update);
+    assert!(req.to_header()?.value().ends_with(";tag=t"));
+    assert_eq!(dest.get_socketaddr()?.port(), 5061);
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_fork_route_keeps_the_invite_flow() -> crate::Result<()> {
+    let mut call = Call::new().await?;
+    let (sender, mut other) = unbounded_channel();
+    let (_incoming, receiver) = unbounded_channel();
+    let addr = "127.0.0.1:5061".parse::<std::net::SocketAddr>()?.into();
+    let conn = ChannelConnection::create_connection(receiver, sender, addr, None).await?;
+    call.layer
+        .endpoint
+        .transport_layer
+        .add_connection(conn.into());
+    let mut kept = call.answer(StatusCode::OK, ";tag=a");
+    kept.headers
+        .push(Header::RecordRoute("<sip:127.0.0.1:5061;lr;did=1>".into()));
+    call.confirm(kept).await?;
+    let mut fork = call.answer(StatusCode::OK, ";tag=b");
+    let route = "<sip:127.0.0.1:5061;lr;did=2>";
+    fork.headers.push(Header::RecordRoute(route.into()));
+    call.deliver(fork).await;
+    call.sent(Method::Ack).await;
+    let bye = call.sent(Method::Bye).await;
+    assert_eq!(bye.route_header().unwrap().value(), route);
+    assert!(other.try_recv().is_err());
     Ok(())
 }

@@ -7,7 +7,7 @@ use super::{
     DialogId,
 };
 use crate::platform::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use crate::platform::sync::Mutex;
+use crate::platform::sync::{Mutex, MutexGuard};
 use crate::platform::{AsyncMutex, AsyncMutexGuard, CancellationToken};
 use crate::prelude::*;
 use crate::sip::{
@@ -320,11 +320,20 @@ impl Dialog {
     }
 }
 
+pub(super) type RoutedRequest = (Request, Vec<Route>);
+
+pub(super) enum RequestOwner {
+    // Preserve delivery of non-refresh requests even if their id cannot be read.
+    Dialog(Option<DialogId>),
+    Cancel,
+    ForkBye,
+}
+
 #[derive(Clone)]
 pub(super) struct RemoteReliableState {
     last_rseq: u32,
     invite_cseq: u32,
-    prack_request: Request,
+    prack_request: RoutedRequest,
 }
 
 /// A validated Contact, kept separate from the dialog until its refresh is accepted.
@@ -389,6 +398,7 @@ pub struct DialogInner {
     /// terminates and dispatches `TransactionEvent::Terminate` to each entry.
     pub(super) active_client_txs: Mutex<Option<Vec<(TransactionKey, TransactionEventSender)>>>,
     // Lock order: state, dialog registry, identity, then sequence and target.
+    // The peer changes only while holding state.
     pub(super) id: Mutex<DialogIdentity>,
     pub state: Mutex<DialogState>,
 
@@ -881,15 +891,7 @@ impl DialogInner {
         self.remote_reliable.lock().take();
     }
 
-    pub(super) fn prepare_prack_request(&self, resp: &Response) -> Result<Option<Request>> {
-        self.prepare_prack_for(resp, None)
-    }
-
-    fn prepare_prack_for(
-        &self,
-        resp: &Response,
-        request: Option<&DialogId>,
-    ) -> Result<Option<Request>> {
+    pub(super) fn prepare_prack_request(&self, resp: &Response) -> Result<Option<RoutedRequest>> {
         super::to_tag(resp)?;
         if !resp.header_contains_token("Require", "100rel") {
             return Ok(None);
@@ -930,7 +932,7 @@ impl DialogInner {
         // RFC 6141 §4.7/4.9: a reliable INVITE provisional response refreshes
         // the target before PRACK is built. Duplicates/older RSeqs above must
         // not replay an old Contact. Initial-dialog route learning is separate.
-        self.refresh_target_from_response(resp, request)?;
+        self.refresh_target_from_response(resp)?;
 
         let rack_value = format!("{} {} {}", rseq, cseq, method);
         let mut headers = vec![Header::RAck(rack_value.into())];
@@ -964,20 +966,29 @@ impl DialogInner {
     pub(super) async fn handle_provisional_response(
         &self,
         resp: &Response,
-        request: Option<&DialogId>,
+        owner: &RequestOwner,
     ) -> Result<()> {
         if !resp.header_contains_token("Require", "100rel") {
             return Ok(());
         }
         let guard = self.outgoing.lock().await;
-        if let Some(prack) = self.prepare_prack_for(resp, request)? {
+        let prack = {
+            let Some(_state) = self.answer_state(owner) else {
+                return Ok(());
+            };
+            self.prepare_prack_request(resp)?
+        };
+        if let Some(prack) = prack {
             let _ = self.send_prack_request(prack, guard).await?;
         }
 
         Ok(())
     }
 
-    async fn start_prack_transaction(&self, request: Request) -> Result<Transaction> {
+    async fn start_prack_transaction(
+        &self,
+        (request, routes): RoutedRequest,
+    ) -> Result<Transaction> {
         let method = request.method().to_owned();
         let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
         // RFC 5626 flow affinity: reuse the reliable connection recorded for
@@ -991,9 +1002,9 @@ impl DialogInner {
         );
 
         if tx.connection.is_none() {
-            tx.destination = self.symmetric_destination(&self.route_set.lock());
+            tx.destination = self.symmetric_destination(&routes);
         }
-        tx.dialog_route_set = Some(self.route_set.lock().clone());
+        tx.dialog_route_set = Some(routes);
 
         match tx.send().await {
             Ok(_) => {
@@ -1071,7 +1082,7 @@ impl DialogInner {
 
     pub(super) async fn send_prack_request(
         &self,
-        request: Request,
+        request: RoutedRequest,
         guard: AsyncMutexGuard<'_, ()>,
     ) -> Result<Option<Response>> {
         let tx = self.start_prack_transaction(request).await?;
@@ -1083,10 +1094,10 @@ impl DialogInner {
     /// unanswered or failing PRACK never blocks or aborts the INVITE loop.
     pub(super) async fn spawn_prack_request(
         self: &Arc<Self>,
-        request: Request,
+        request: RoutedRequest,
         guard: AsyncMutexGuard<'_, ()>,
     ) {
-        let key = match TransactionKey::from_request(&request, TransactionRole::Client) {
+        let key = match TransactionKey::from_request(&request.0, TransactionRole::Client) {
             Ok(key) => key,
             Err(e) => {
                 warn!(id = self.id.lock().to_string(), error = %e, "invalid PRACK transaction key");
@@ -1183,23 +1194,9 @@ impl DialogInner {
         }))
     }
 
-    fn refresh_target_from_response(
-        &self,
-        response: &Response,
-        request: Option<&DialogId>,
-    ) -> Result<()> {
+    fn refresh_target_from_response(&self, response: &Response) -> Result<()> {
         if let Some(target) = Self::parse_target_refresh_contact(response)? {
-            let id = self.id.lock();
-            // An initial SUBSCRIBE can still be waiting for its first tag.
-            if let Some(req) = request {
-                let initial_subscribe = id.is_awaited()
-                    && **id == *req
-                    && response.cseq_header()?.method()? == Method::Subscribe;
-                if !id.owns(req) && !initial_subscribe {
-                    return Ok(());
-                }
-            }
-            self.set_target_locked(target.uri, Some(target.contact));
+            self.set_remote_target(target.uri, Some(target.contact));
         }
         Ok(())
     }
@@ -1263,7 +1260,7 @@ impl DialogInner {
         vias: impl FnOnce(&[Route], &crate::sip::Uri) -> Result<Vec<crate::sip::typed::Via>>,
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
-    ) -> Result<crate::sip::Request> {
+    ) -> Result<RoutedRequest> {
         let mut out: Vec<Header> = Vec::new();
 
         // --- system headers first ---
@@ -1315,8 +1312,8 @@ impl DialogInner {
             out.push(Contact::from(uri.clone()).into());
         }
 
-        let (request_uri, routes) = crate::sip::routing::encode(target, &routes)?;
-        out.extend(routes.into_iter().map(Header::Route));
+        let (request_uri, encoded) = crate::sip::routing::encode(target, &routes)?;
+        out.extend(encoded.into_iter().map(Header::Route));
 
         out.push(
             crate::sip::typed::MaxForwards::from(self.endpoint_inner.option.max_forwards).into(),
@@ -1351,13 +1348,16 @@ impl DialogInner {
             }
         }
 
-        Ok(crate::sip::Request {
-            method,
-            uri: request_uri,
-            headers: out.into(),
-            body: body.unwrap_or_default(),
-            version: crate::sip::Version::V2,
-        })
+        Ok((
+            crate::sip::Request {
+                method,
+                uri: request_uri,
+                headers: out.into(),
+                body: body.unwrap_or_default(),
+                version: crate::sip::Version::V2,
+            },
+            routes,
+        ))
     }
 
     pub(super) fn make_request(
@@ -1368,7 +1368,7 @@ impl DialogInner {
         branch: Option<Param>,
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
-    ) -> Result<crate::sip::Request> {
+    ) -> Result<RoutedRequest> {
         self.make_request_with_vias(
             method,
             cseq,
@@ -1662,7 +1662,7 @@ impl DialogInner {
 
     async fn send_dialog_request(
         self: &Arc<Self>,
-        request: Request,
+        (request, routes): RoutedRequest,
         options: Option<super::reinvite::ReinviteOptions>,
         send_guard: Option<AsyncMutexGuard<'_, ()>>,
         reservation: Option<InviteReservation>,
@@ -1693,6 +1693,7 @@ impl DialogInner {
             self.endpoint_inner.clone(),
             affinity_connection,
         );
+        tx.dialog_route_set = Some(routes);
         let active_tx = if abort_on_terminated {
             match self.register_active_client_tx(&tx) {
                 Some(guard) => Some(guard),
@@ -1726,6 +1727,19 @@ impl DialogInner {
         }
     }
 
+    fn answer_state(&self, owner: &RequestOwner) -> Option<MutexGuard<'_, DialogState>> {
+        let state = self.state.lock();
+        match owner {
+            RequestOwner::Dialog(Some(req)) => {
+                let id = self.id.lock();
+                // Our first request can precede the peer's first tag.
+                (id.owns(req) || (id.is_awaited() && **id == *req)).then_some(state)
+            }
+            RequestOwner::Dialog(None) | RequestOwner::Cancel => Some(state),
+            RequestOwner::ForkBye => None,
+        }
+    }
+
     async fn exchange_dialog_request<'a>(
         self: &'a Arc<Self>,
         mut tx: Transaction,
@@ -1734,21 +1748,26 @@ impl DialogInner {
         mut active_tx: Option<ActiveClientTxGuard<'a>>,
     ) -> Result<Option<Response>> {
         let method = tx.original.method().to_owned();
-        let fork_bye = method == Method::Bye && send_guard.is_none();
-        let refresh = Self::is_target_refresh(&method)
-            .then(|| DialogId::try_from((&tx.original, TransactionRole::Client)))
-            .transpose()?;
+        let owner = match method {
+            Method::Cancel => RequestOwner::Cancel,
+            Method::Bye if send_guard.is_none() => RequestOwner::ForkBye,
+            _ => {
+                let id = DialogId::try_from((&tx.original, TransactionRole::Client));
+                RequestOwner::Dialog(if Self::is_target_refresh(&method) {
+                    Some(id?)
+                } else {
+                    id.ok()
+                })
+            }
+        };
         let answer_in_ack = tx.defer_success_ack;
         let abort_on_terminated = active_tx.is_some();
-        let routes = tx
-            .dialog_route_set
-            .get_or_insert_with(|| self.route_set.lock().clone());
         // A live flow supplies its actual peer address to before_send.
         if tx.connection.is_none() {
             tx.destination = if method == Method::Cancel {
                 self.invite_destination.lock().clone()
             } else {
-                self.symmetric_destination(routes)
+                self.symmetric_destination(tx.dialog_route_set.as_deref().unwrap_or_default())
             };
         }
         let need_fallback_retry;
@@ -1878,10 +1897,6 @@ impl DialogInner {
             drop(send_guard.take());
             match msg {
                 SipMessage::Response(resp) => {
-                    // RFC 7989 §8: accept the peer's (possibly new) UUID from
-                    // any received response; missing/nil values change nothing.
-                    let peer_uuid = resp.session_id_header().and_then(|s| s.local_uuid());
-                    self.observe_peer_session_uuid(peer_uuid);
                     let status = resp.status_code.clone();
                     if let Some(watch) = &cancel_watch {
                         if status.kind() == StatusCodeKind::Provisional {
@@ -1897,12 +1912,19 @@ impl DialogInner {
                     // In-dialog responses cannot establish a different dialog.
                     // Do not let a mismatched tag rewrite either the target or
                     // the tag used for the next PRACK/request.
-                    if refresh
-                        .as_ref()
-                        .is_some_and(|id| !id.matches_response(&resp))
-                    {
-                        warn!(id = %self.id.lock(), "ignoring target refresh response for another dialog");
-                        continue;
+                    if let RequestOwner::Dialog(Some(id)) = &owner {
+                        if Self::is_target_refresh(&method) && !id.matches_response(&resp) {
+                            warn!(id = %id, "ignoring target refresh response for another dialog");
+                            continue;
+                        }
+                    }
+                    // RFC 7989 §8: CANCEL is answered by the next hop.
+                    if !matches!(owner, RequestOwner::Cancel) {
+                        if let Some(_state) = self.answer_state(&owner) {
+                            self.observe_peer_session_uuid(
+                                resp.session_id_header().and_then(|s| s.local_uuid()),
+                            );
+                        }
                     }
 
                     if status.kind() == StatusCodeKind::Provisional {
@@ -1913,10 +1935,7 @@ impl DialogInner {
                             sender.send(resp.clone()).ok();
                         }
                         if method == Method::Invite {
-                            if let Err(e) = self
-                                .handle_provisional_response(&resp, refresh.as_ref())
-                                .await
-                            {
+                            if let Err(e) = self.handle_provisional_response(&resp, &owner).await {
                                 warn!(
                                     id = %self.id.lock(),
                                     error = %e,
@@ -1931,8 +1950,7 @@ impl DialogInner {
                         // The provisional is still notified so the caller sees it.
                         // Decided under the state lock `accept()` takes, so its
                         // `WaitAck` is never undone.
-                        {
-                            let mut state = self.state.lock();
+                        if let Some(mut state) = self.answer_state(&owner) {
                             let early = DialogState::Early(self.id.lock().clone(), resp);
                             if state.can_cancel() {
                                 self.transition_locked(&mut state, early);
@@ -1954,35 +1972,32 @@ impl DialogInner {
                         .as_ref()
                         .is_some_and(|o| o.cancellation.is_cancelled())
                     {
-                        if !auth.should_answer(&resp) {
-                            debug!(
-                                id = self.id.lock().to_string(),
-                                "received {} response after auth sent", status
-                            );
-                            // A failed in-dialog request does not undo the
-                            // established session (RFC 3261 sections 12/14.1).
-                            if !self.terminate_unless_established() {
-                                if method != Method::PRack {
-                                    self.clear_remote_reliable();
+                        if let Some(cred) = self
+                            .credential
+                            .as_ref()
+                            .filter(|_| auth.should_answer(&resp))
+                        {
+                            let new_seq = match owner {
+                                RequestOwner::Cancel => tx.original.cseq_header()?.seq()?,
+                                RequestOwner::ForkBye => self.increment_local_seq(),
+                                RequestOwner::Dialog(_) => {
+                                    if self.answer_state(&owner).is_none() {
+                                        return Ok(Some(resp));
+                                    }
+                                    if abort_on_terminated
+                                        && self.active_client_txs.lock().is_none()
+                                    {
+                                        break;
+                                    }
+                                    send_guard = Some(self.outgoing.lock().await);
+                                    let Some(state) = self.answer_state(&owner) else {
+                                        return Ok(Some(resp));
+                                    };
+                                    if !self.can_send_locked(&method, &state) {
+                                        return Ok(Some(resp));
+                                    }
+                                    self.increment_local_seq()
                                 }
-                                return Ok(Some(resp));
-                            }
-                            break;
-                        }
-                        if let Some(cred) = &self.credential {
-                            if abort_on_terminated && self.active_client_txs.lock().is_none() {
-                                break;
-                            }
-                            let new_seq = if method == Method::Cancel {
-                                tx.original.cseq_header()?.seq()?
-                            } else if fork_bye {
-                                tx.original.cseq_header()?.seq()?.wrapping_add(1)
-                            } else {
-                                send_guard = Some(self.outgoing.lock().await);
-                                if !self.can_send(&method) {
-                                    return Ok(Some(resp));
-                                }
-                                self.increment_local_seq()
                             };
                             drop(active_tx.take());
                             tx = handle_client_authenticate(new_seq, &tx, resp, cred).await?;
@@ -2003,22 +2018,16 @@ impl DialogInner {
                                 )
                             });
                             continue;
-                        } else {
-                            debug!(
-                                id = self.id.lock().to_string(),
-                                "received 407 response without auth option"
-                            );
-                            // Return the final challenge to the application;
-                            // the established dialog remains available for
-                            // another operation or normal call teardown.
-                            if !self.terminate_unless_established() {
-                                if method != Method::PRack {
-                                    self.clear_remote_reliable();
-                                }
-                                return Ok(Some(resp));
-                            }
-                            continue;
                         }
+                        if let Some(mut state) = self.answer_state(&owner) {
+                            if self.terminate_unless_established(&mut state) {
+                                break;
+                            }
+                            if method != Method::PRack {
+                                self.clear_remote_reliable();
+                            }
+                        }
+                        return Ok(Some(resp));
                     }
 
                     debug!(
@@ -2026,13 +2035,15 @@ impl DialogInner {
                         method = %method,
                         "dialog do_request done: {:?}", status
                     );
-                    if Self::is_target_refresh(&method)
-                        && status.kind() == StatusCodeKind::Successful
-                    {
-                        self.refresh_target_from_response(&resp, refresh.as_ref())?;
-                    }
-                    if !matches!(method, Method::PRack) {
-                        self.clear_remote_reliable();
+                    if let Some(_state) = self.answer_state(&owner) {
+                        if Self::is_target_refresh(&method)
+                            && status.kind() == StatusCodeKind::Successful
+                        {
+                            self.refresh_target_from_response(&resp)?;
+                        }
+                        if method != Method::PRack {
+                            self.clear_remote_reliable();
+                        }
                     }
                     if let Some(options) = &options {
                         if status.kind() == StatusCodeKind::Successful {
@@ -2052,18 +2063,27 @@ impl DialogInner {
                                 while tx.receive().await.is_some() {}
                             });
                             if let Err(error) = answer {
-                                if !self.is_terminated() {
-                                    let id = self.id.lock().clone();
-                                    self.transition(DialogState::Terminated(
-                                        id,
-                                        TerminatedReason::UacOther(StatusCode::NotAcceptableHere),
-                                    ));
-                                    if let Some(gate) = &gate {
-                                        gate.0.finish();
+                                let end = self.answer_state(&owner).is_some_and(|mut state| {
+                                    if state.is_terminated() {
+                                        return false;
                                     }
-                                    self.send_cleanup_bye().await.ok();
-                                } else if let Some(gate) = &gate {
+                                    let id = self.id.lock().clone();
+                                    self.transition_locked(
+                                        &mut state,
+                                        DialogState::Terminated(
+                                            id,
+                                            TerminatedReason::UacOther(
+                                                StatusCode::NotAcceptableHere,
+                                            ),
+                                        ),
+                                    );
+                                    true
+                                });
+                                if let Some(gate) = &gate {
                                     gate.0.finish();
+                                }
+                                if end {
+                                    self.send_cleanup_bye().await.ok();
                                 }
                                 return Err(error);
                             }
@@ -2104,7 +2124,7 @@ impl DialogInner {
 
     pub(super) fn do_request(
         self: &Arc<Self>,
-        request: Request,
+        request: RoutedRequest,
     ) -> futures::future::BoxFuture<'_, Result<Option<Response>>> {
         // CANCEL and BYEs on separate forked dialogs do not use this dialog's
         // ordered request lane.
@@ -2166,15 +2186,25 @@ impl DialogInner {
         request
             .cseq_header_mut()?
             .mut_seq(self.increment_local_seq())?;
-        self.send_dialog_request(request, Some(options), Some(guard), Some(reservation))
-            .boxed()
-            .await
+        let routes = self.route_set.lock().clone();
+        self.send_dialog_request(
+            (request, routes),
+            Some(options),
+            Some(guard),
+            Some(reservation),
+        )
+        .boxed()
+        .await
     }
 
     /// Asked while holding `outgoing`, so that no BYE gets ahead of the request.
     /// NOTIFY and SUBSCRIBE can belong to a subscription that outlives the
     /// session (RFC 5057 §5.5).
     fn can_send(&self, method: &Method) -> bool {
+        self.can_send_locked(method, &self.state.lock())
+    }
+
+    fn can_send_locked(&self, method: &Method, state: &DialogState) -> bool {
         !matches!(
             method,
             Method::Invite
@@ -2183,7 +2213,7 @@ impl DialogInner {
                 | Method::Options
                 | Method::Refer
                 | Method::Message
-        ) || !self.is_session_over()
+        ) || !(state.is_terminated() || self.bye_sent.load(Ordering::SeqCst))
     }
 
     /// Whether either side has ended the session. Our BYE does so once it is
@@ -2362,18 +2392,13 @@ impl DialogInner {
         // To carries the forked branch's tag, From keeps ours.
         let to = resp.to_header()?.clone();
         let id = self.id.lock().clone();
-        // A different first hop must not inherit the kept dialog's flow.
-        let affinity = if routes.first() == self.route_set.lock().first() {
-            self.resolve_affinity_connection()
-        } else {
-            None
-        };
+        let affinity = self.resolve_affinity_connection();
         let via = self.endpoint_inner.get_via(
             self.via_addr_for_send_transport(&routes, &contact_uri, affinity.as_ref()),
             None,
         )?;
         let cseq = CSeq {
-            seq: self.get_local_seq().wrapping_add(1),
+            seq: self.increment_local_seq(),
             method: Method::Bye,
         };
 
@@ -2851,13 +2876,12 @@ impl DialogInner {
     /// (`WaitAck`, RFC 3261 §12). Decided under the state lock `accept()`
     /// takes, so an `accept()` that ran first is never undone. Returns whether
     /// the dialog has ended.
-    fn terminate_unless_established(&self) -> bool {
-        let mut state = self.state.lock();
+    fn terminate_unless_established(&self, state: &mut DialogState) -> bool {
         let id = self.id.lock().clone();
         if state.is_confirmed() || state.waiting_ack() {
             return false;
         }
-        self.terminate_with_pending_invite(&mut state, id, TerminatedReason::ProxyAuthRequired);
+        self.terminate_with_pending_invite(state, id, TerminatedReason::ProxyAuthRequired);
         true
     }
 
@@ -2872,8 +2896,8 @@ impl DialogInner {
         self.transition_locked(&mut state, DialogState::Terminated(id, reason));
     }
 
-    // Publish a new peer and its routing information together. A late
-    // refresh from the old branch cannot overwrite the answering target.
+    // The caller holds state. Publish the peer and routing information together
+    // so a late refresh cannot overwrite the answering target.
     pub(super) fn apply_answer(
         &self,
         response: &Response,

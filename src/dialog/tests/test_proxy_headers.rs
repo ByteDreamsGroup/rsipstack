@@ -127,7 +127,7 @@ async fn proxy_record_route_server_keeps_order_and_parameters() -> crate::Result
             tu_tx,
         )?;
         for method in [Method::Bye, Method::Invite] {
-            let request = dialog.make_request(method, None, None, None, None, None)?;
+            let (request, _) = dialog.make_request(method, None, None, None, None, None)?;
             let routes: Vec<_> = request.route_headers().iter().map(|r| r.value()).collect();
             assert_eq!(routes, expected, "UAS must keep Record-Route order");
             assert_eq!(
@@ -180,7 +180,8 @@ async fn proxy_record_route_client_reverses_values_across_header_fields() -> cra
             None,
             tu_tx,
         )?;
-        let before_response = dialog.make_request(Method::Options, None, None, None, None, None)?;
+        let (before_response, _) =
+            dialog.make_request(Method::Options, None, None, None, None, None)?;
         assert!(
             before_response.route_headers().is_empty(),
             "UAC must not learn its route set from the outgoing request"
@@ -188,8 +189,12 @@ async fn proxy_record_route_client_reverses_values_across_header_fields() -> cra
         dialog.update_route_set_from_response(&response);
         for request in [
             endpoint.inner.make_ack(&invite, &response)?,
-            dialog.make_request(Method::Bye, None, None, None, None, None)?,
-            dialog.make_request(Method::Invite, None, None, None, None, None)?,
+            dialog
+                .make_request(Method::Bye, None, None, None, None, None)?
+                .0,
+            dialog
+                .make_request(Method::Invite, None, None, None, None, None)?
+                .0,
         ] {
             let routes: Vec<_> = request.route_headers().iter().map(|r| r.value()).collect();
             assert_eq!(

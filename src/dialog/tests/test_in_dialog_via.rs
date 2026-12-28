@@ -452,7 +452,7 @@ async fn test_in_dialog_via_is_left_to_the_locator() -> crate::Result<()> {
     )?;
     *inner.remote_uri.lock() = Uri::try_from("sip:bob@192.0.2.10:5060;transport=tcp")?;
 
-    let bye = inner.make_request(Method::Bye, None, None, None, None, None)?;
+    let (bye, _) = inner.make_request(Method::Bye, None, None, None, None, None)?;
     assert_eq!(
         via_transport(&bye),
         Transport::Udp,

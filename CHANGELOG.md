@@ -27,9 +27,17 @@
 - An ACK on the INVITE branch must identify the dialog of the 2xx.
 - A late UPDATE response, or a delayed application reply to an incoming
   UPDATE, no longer changes the target of a different answering branch.
-- A BYE to another answering phone follows that answer's Record-Route
-  and uses its own CSeq, including on authentication retry. A first 2xx
-  after an early BYE gets an ACK and a BYE.
+- An answer to a request for another ringing phone no longer ends the call,
+  publishes `Early` or changes the Session-ID. A first REFER still accepts
+  a tagged response and learns its Contact.
+- Requests keep the routes they were built with. A BYE to another answering
+  phone uses that answer's Record-Route for its Route headers and UDP next
+  hop. On reliable transports it reuses the INVITE flow. A first 2xx after
+  an early BYE gets an ACK and a BYE.
+- PRACK, fork BYE and their retries share one increasing CSeq counter.
+  This can leave a gap on the kept call. RFC 3261 §12.2.1.1 asks senders
+  for contiguous numbers. Under §12.2.2 a gap is not an error condition.
+- Timer M still ends an offerless re-INVITE when the fallback ACK fails.
 - Stored ACKs used to answer retransmitted 2xx responses after Timer M.
   They now expire at Timer M even if the transaction owner drops it early
   (RFC 6026 §§7.2, 8.9).

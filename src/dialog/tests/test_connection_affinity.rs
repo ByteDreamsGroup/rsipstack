@@ -1026,9 +1026,12 @@ async fn initial_send_retry_case(cancel: bool) {
                 .headers
                 .push(crate::sip::headers::make_header("RSeq", "1".into()));
             let id = inner.id.lock().clone();
-            inner.transition(DialogState::Early(id, response.clone()));
+            inner.transition(DialogState::Early(id.clone(), response.clone()));
             inner
-                .handle_provisional_response(&response, None)
+                .handle_provisional_response(
+                    &response,
+                    &crate::dialog::dialog::RequestOwner::Dialog(Some(id)),
+                )
                 .await
                 .unwrap();
         } else {

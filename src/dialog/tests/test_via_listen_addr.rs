@@ -158,7 +158,7 @@ async fn test_bye_via_ignores_ws_client_connection_addr() -> crate::Result<()> {
     drain(out_rx);
     let dialog = make_server_dialog(&endpoint, Some(conn)).await?;
 
-    let bye = dialog
+    let (bye, _) = dialog
         .inner
         .make_request(Method::Bye, None, None, None, None, None)?;
     let via = top_via(&bye);
@@ -189,13 +189,13 @@ async fn test_bye_via_stable_with_duplicate_connection_addrs() -> crate::Result<
     let _ = conn2; // same remote addr as conn1: the cache collision must not matter
     let dialog = make_server_dialog(&endpoint, Some(conn1)).await?;
 
-    let bye1 = dialog
+    let (bye1, _) = dialog
         .inner
         .make_request(Method::Bye, None, None, None, None, None)?;
     let via1 = top_via(&bye1);
     assert_listener_via(&via1, &listener);
 
-    let bye2 = dialog
+    let (bye2, _) = dialog
         .inner
         .make_request(Method::Bye, None, None, None, None, None)?;
     let via2 = top_via(&bye2);
@@ -235,7 +235,7 @@ async fn test_bye_via_uses_ws_listener_external_addr() -> crate::Result<()> {
     drain(out_rx);
     let dialog = make_server_dialog(&endpoint, Some(conn)).await?;
 
-    let bye = dialog
+    let (bye, _) = dialog
         .inner
         .make_request(Method::Bye, None, None, None, None, None)?;
     let via = top_via(&bye);
@@ -262,7 +262,7 @@ async fn test_cancelled_affinity_via_stays_listener() -> crate::Result<()> {
         "cancelled flow must not be reused as affinity"
     );
 
-    let bye = dialog
+    let (bye, _) = dialog
         .inner
         .make_request(Method::Bye, None, None, None, None, None)?;
     let via = top_via(&bye);

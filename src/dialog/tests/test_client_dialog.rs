@@ -332,7 +332,7 @@ async fn test_make_request_preserves_remote_target_and_route_order() -> crate::R
 
     let outbound_addr =
         SipAddr::try_from(&Uri::try_from("sip:uac.example.com:5060;transport=tcp")?)?;
-    let request = client_dialog.inner.make_request(
+    let (request, _) = client_dialog.inner.make_request(
         crate::sip::Method::Bye,
         None,
         Some(outbound_addr),
@@ -436,7 +436,7 @@ async fn test_route_set_updates_from_200_ok_response() -> crate::Result<()> {
 
     let outbound_addr =
         SipAddr::try_from(&Uri::try_from("sip:uac.example.com:5060;transport=tcp")?)?;
-    let bye_request = client_dialog.inner.make_request(
+    let (bye_request, _) = client_dialog.inner.make_request(
         crate::sip::Method::Bye,
         None,
         Some(outbound_addr),
@@ -536,7 +536,7 @@ async fn test_confirmed_dialog_bye_keeps_contact_uri_with_outbound_route() -> cr
         .ok_or_else(|| crate::Error::Error("missing Contact header".to_string()))?;
 
     let outbound_addr = SipAddr::try_from(&Uri::try_from("sip:uac.example.com:5060")?)?;
-    let bye_request = client_dialog.inner.make_request(
+    let (bye_request, _) = client_dialog.inner.make_request(
         crate::sip::Method::Bye,
         None,
         Some(outbound_addr),

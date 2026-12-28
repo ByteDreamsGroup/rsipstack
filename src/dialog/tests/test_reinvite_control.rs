@@ -821,3 +821,50 @@ async fn incoming_offerless_reinvite_exposes_only_matching_ack_answer() -> crate
     assert!(dialog.state().is_confirmed());
     Ok(())
 }
+
+#[tokio::test]
+async fn timer_m_survives_failed_fallback_ack() -> crate::Result<()> {
+    use crate::transaction::{
+        key::{TransactionKey, TransactionRole},
+        transaction::{Transaction, TransactionEvent},
+        TransactionState, TransactionTimer,
+    };
+    use futures::FutureExt;
+    let mut call = super::test_forked_2xx_bye::Call::new().await?;
+    call.deliver(call.answer(crate::sip::StatusCode::OK, ";tag=t"))
+        .await;
+    call.pending.as_mut().now_or_never().unwrap()?;
+    call.sent(Method::Ack).await;
+    let request = call.dialog.prepare_reinvite(None, None)?;
+    let response = success_with_offer(&request, "sip:bob@127.0.0.1:5060")?;
+    let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
+    let mut tx = Transaction::new_client(
+        key.clone(),
+        request,
+        call.layer.endpoint.clone(),
+        Some(call.conn.clone()),
+    );
+    tx.defer_success_ack = true;
+    tx.send().await?;
+    call.sent(Method::Invite).await;
+    call.deliver(response.clone()).await;
+    assert!(tx.receive().now_or_never().unwrap().is_some());
+    assert_eq!(tx.state, TransactionState::Accepted);
+    call.out.close();
+    tx.tu_sender
+        .send(TransactionEvent::Timer(TransactionTimer::TimerM(key)))
+        .unwrap();
+    let handler: Arc<dyn InviteAnswerHandler> = Arc::new(FailedAnswer { wait: true });
+    assert!(call
+        .dialog
+        .inner
+        .answer_reinvite(&mut tx, &response, &handler)
+        .now_or_never()
+        .unwrap()
+        .is_err());
+    assert_eq!(tx.last_ack.as_ref().unwrap().body, REJECTED);
+    assert!(!tx.last_ack_sent());
+    assert!(tx.receive().now_or_never().unwrap().is_none());
+    assert_eq!(tx.state, TransactionState::Terminated);
+    Ok(())
+}

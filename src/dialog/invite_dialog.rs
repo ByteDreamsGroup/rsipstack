@@ -400,7 +400,8 @@ impl InviteDialog {
         endpoint
             .timers
             .timeout(endpoint.option.t1x64, TransactionTimer::TimerC(key));
-        let Some(response) = self.inner.do_request(cancel_request).await? else {
+        let routes = self.inner.route_set.lock().clone();
+        let Some(response) = self.inner.do_request((cancel_request, routes)).await? else {
             return Ok(());
         };
         let status = response.status_code;
@@ -705,6 +706,7 @@ impl InviteDialog {
                 let mut received = core::pin::pin!(tx.receive_with_response_observer(|resp, _| {
                     if resp.status_code.kind() == StatusCodeKind::Successful {
                         if let Ok(Some(tag)) = super::to_tag(resp) {
+                            let _state = self.inner.state.lock();
                             self.inner.id.lock().fork_answered(&tag);
                         }
                     }
@@ -1008,8 +1010,13 @@ impl InviteDialog {
         // its Session-ID is always identical to the original INVITE's and
         // MUST NOT update the stored peer UUID.
         if tx.original.method != Method::Cancel {
-            let peer_uuid = tx.original.session_id_header().and_then(|s| s.local_uuid());
-            self.inner.observe_peer_session_uuid(peer_uuid);
+            if let Ok(request) = DialogId::try_from(&*tx) {
+                let _state = self.inner.state.lock();
+                if self.inner.id.lock().owns(&request) {
+                    let peer_uuid = tx.original.session_id_header().and_then(|s| s.local_uuid());
+                    self.inner.observe_peer_session_uuid(peer_uuid);
+                }
+            }
         }
 
         // accept() may run before this task, and another request can already

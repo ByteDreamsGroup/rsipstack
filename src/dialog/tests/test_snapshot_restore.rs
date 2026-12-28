@@ -137,7 +137,7 @@ async fn peer_snapshot_without_tag() -> crate::Result<()> {
         let Some(Dialog::Invite(dialog)) = layer.inner.match_request(&id) else {
             panic!("restored peer")
         };
-        let bye = dialog.inner.make_request_with_vias(
+        let (bye, _) = dialog.inner.make_request_with_vias(
             Method::Bye,
             None,
             |_, _| {

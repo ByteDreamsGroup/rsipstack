@@ -141,6 +141,7 @@ impl InviteDialog {
         let cseq = self.inner.get_local_seq().wrapping_add(1);
         self.inner
             .make_request(Method::Invite, Some(cseq), None, None, headers, body)
+            .map(|(request, _)| request)
     }
 
     /// Send a prepared re-INVITE. Offerless requests require an answer handler;
@@ -495,6 +496,9 @@ impl DialogInner {
                 }
             }
         };
+        if let Some(event) = terminal_event {
+            tx.tu_sender.send(event).ok();
+        }
         let (body, failure) = match result {
             Ok(body) if !body.body.is_empty() => (body, None),
             Ok(_) => (
@@ -517,9 +521,6 @@ impl DialogInner {
         tx.last_response = Some(response.clone());
         tx.last_ack = Some(ack);
         tx.send_ack(tx.connection.clone()).await?;
-        if let Some(event) = terminal_event {
-            tx.tu_sender.send(event).ok();
-        }
         match failure {
             Some(error) => Err(error),
             None => Ok(()),

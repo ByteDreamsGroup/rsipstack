@@ -43,7 +43,7 @@ async fn test_dialog_make_request() -> crate::Result<()> {
     )
     .expect("Failed to create dialog inner");
 
-    let bye = dialog_inner
+    let (bye, _) = dialog_inner
         .make_request(crate::sip::Method::Bye, None, None, None, None, None)
         .expect("Failed to make request");
     assert_eq!(bye.method, crate::sip::Method::Bye);
@@ -186,7 +186,7 @@ async fn test_server_dialog_bye_via() -> crate::Result<()> {
     };
 
     // Generate BYE request
-    let bye_req =
+    let (bye_req, _) =
         server_dialog
             .inner
             .make_request(crate::sip::Method::Bye, None, None, None, None, None)?;
@@ -234,7 +234,7 @@ async fn test_server_dialog_reinvite_via() -> crate::Result<()> {
     };
 
     // Generate re-INVITE request
-    let reinvite_req = server_dialog.inner.make_request(
+    let (reinvite_req, _) = server_dialog.inner.make_request(
         crate::sip::Method::Invite,
         None,
         None,

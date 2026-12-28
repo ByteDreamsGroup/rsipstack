@@ -525,8 +525,8 @@ async fn reliable_response_duplicates_do_not_reapply_stale_contact() {
     response.headers.push(Header::Require("100rel".into()));
     response.headers.push(Header::RSeq("5".into()));
     let prack = inner.prepare_prack_request(&response).unwrap().unwrap();
-    assert_eq!(prack.uri.to_string(), NEW);
-    assert_eq!(prack.route_header().unwrap().value(), ROUTE);
+    assert_eq!(prack.0.uri.to_string(), NEW);
+    assert_eq!(prack.0.route_header().unwrap().value(), ROUTE);
     inner.set_remote_target(OLD.try_into().unwrap(), Some(format!("<{OLD}>").into()));
     assert_eq!(
         inner.prepare_prack_request(&response).unwrap().unwrap(),
@@ -545,6 +545,7 @@ async fn reliable_response_duplicates_do_not_reapply_stale_contact() {
             .prepare_prack_request(&response)
             .unwrap()
             .unwrap()
+            .0
             .uri
             .to_string(),
         NEW
@@ -704,6 +705,7 @@ async fn reliable_refresh_does_not_depend_on_confirmed_state_variant() {
             .prepare_prack_request(&response)
             .unwrap()
             .unwrap()
+            .0
             .uri
             .to_string(),
         NEW
@@ -848,17 +850,21 @@ async fn subscribe_respond_and_wait_refreshes_target_before_bye() {
 #[tokio::test]
 async fn first_subscribe_accepts_tagged_response_and_challenge() {
     use crate::dialog::{authenticate::Credential, dialog_layer::DialogLayer};
-    for challenge in [false, true] {
+    for (method, challenge) in [
+        (Method::Subscribe, false),
+        (Method::Subscribe, true),
+        (Method::Refer, false),
+    ] {
         let ep = EndpointBuilder::new().build();
         let (conn, mut out) = channel().await;
         ep.inner.transport_layer.add_transport(conn.clone());
         let layer = DialogLayer::new(ep.inner.clone());
         let (states, _) = unbounded_channel();
         let mut initial = req();
-        initial.method = Method::Subscribe;
+        initial.method = method.clone();
         initial
             .headers
-            .unique_push(Header::CSeq("1 SUBSCRIBE".into()));
+            .unique_push(Header::CSeq(format!("1 {method}").into()));
         initial
             .headers
             .unique_push(Header::To("<sip:bob@example.com>".into()));
@@ -884,9 +890,9 @@ async fn first_subscribe_accepts_tagged_response_and_challenge() {
                 let TransportEvent::Incoming(SipMessage::Request(request), _, _) =
                     out.recv().await.unwrap()
                 else {
-                    panic!("missing SUBSCRIBE")
+                    panic!("missing {method}")
                 };
-                assert_eq!(request.method, Method::Subscribe);
+                assert_eq!(request.method, method);
                 assert!(request.to_header().unwrap().tag().unwrap().is_none());
                 assert_eq!(
                     request
@@ -920,14 +926,14 @@ async fn first_subscribe_accepts_tagged_response_and_challenge() {
             }
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(dlg.subscribe(None, None), peer)
+            tokio::join!(dlg.request(method.clone(), None, None), peer)
         })
         .await
         .unwrap();
         assert_eq!(
             result
                 .unwrap()
-                .expect("missing tagged SUBSCRIBE response")
+                .expect("missing tagged response")
                 .status_code,
             StatusCode::OK
         );
@@ -954,7 +960,7 @@ async fn first_subscribe_accepts_tagged_response_and_challenge() {
                 .unwrap();
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(dlg.subscribe(None, None), peer)
+            tokio::join!(dlg.request(method.clone(), None, None), peer)
         })
         .await
         .unwrap();
