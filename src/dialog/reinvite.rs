@@ -414,7 +414,7 @@ impl DialogInner {
                     tx.respond(response).await?;
                     if refresh {
                         if let Some(target) = &target {
-                            self.accept_target_refresh(&tx.original, cseq, target);
+                            self.accept_target_refresh(&tx.original, cseq, target)?;
                         }
                     }
                     if let Some(flushed_tx) = flushed {

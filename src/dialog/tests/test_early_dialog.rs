@@ -422,3 +422,28 @@ async fn update_matched_before_the_phone_was_parked_keeps_its_uuid() -> crate::R
     assert_eq!(peer(&req).as_deref(), Some(X));
     Ok(())
 }
+
+#[tokio::test]
+async fn late_update_for_a_discarded_phone_skips_contact_validation() -> crate::Result<()> {
+    let mut call = Call::with_uuid().await?;
+    call.progress(call.ringing(";tag=t", T, "a", false)).await;
+    let dialog = call.dialog.clone();
+    let mut update = core::pin::pin!(dialog.update(None, None));
+    assert!(update.as_mut().now_or_never().is_none());
+    let request = call.sent(Method::Update).await;
+    let mut answer = call.answer(StatusCode::OK, ";tag=u");
+    answer.headers.push(session(U));
+    call.confirm(answer).await?;
+    let mut ok = call
+        .layer
+        .endpoint
+        .make_response(&request, StatusCode::OK, None);
+    ok.headers.unique_push(Header::Contact("*".into()));
+    ok.headers.push(session(X));
+    call.deliver(ok.clone()).await;
+    assert_eq!(update.as_mut().now_or_never().unwrap()?, Some(ok));
+    let req = call.next_update()?;
+    assert_eq!(req.uri.user(), Some("answered"));
+    assert_eq!(peer(&req).as_deref(), Some(U));
+    Ok(())
+}

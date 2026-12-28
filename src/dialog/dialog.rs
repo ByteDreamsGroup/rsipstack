@@ -401,6 +401,7 @@ impl Provisional {
 }
 
 /// A validated Contact, kept separate from the dialog until its refresh is accepted.
+#[derive(Clone)]
 pub(super) struct RemoteTarget {
     uri: crate::sip::Uri,
     contact: crate::sip::headers::untyped::Contact,
@@ -1340,39 +1341,43 @@ impl DialogInner {
         &self,
         request: Option<&DialogId>,
         uuid: Option<String>,
-        target: Option<&RemoteTarget>,
-        cseq: Option<u32>,
-    ) {
+        refresh: Option<&Response>,
+        accepted: Option<(&RemoteTarget, u32)>,
+    ) -> Result<()> {
         let mut id = self.id.lock();
         let mut other = match request {
             Some(req) if !(id.owns(req) || (id.is_awaited() && **id == *req)) => {
                 let Some(record) = id.other_mut(req) else {
-                    return;
+                    return Ok(());
                 };
                 Some(record)
             }
             _ => None,
         };
-        if let Some(seq) = cseq {
+        let target = if let Some((target, seq)) = accepted {
             let mut current = self.remote_target_cseq.lock();
             let last = match &mut other {
                 Some(record) => &mut record.remote_target_cseq,
                 None => &mut *current,
             };
             if last.is_some_and(|accepted| seq <= accepted) {
-                return;
+                return Ok(());
             }
             *last = Some(seq);
-        }
+            Some(target.clone())
+        } else if let Some(response) = refresh {
+            Self::parse_target_refresh_contact(response)?
+        } else {
+            None
+        };
         if let Some(target) = target {
-            let uri = target.uri.clone();
-            let contact = Some(target.contact.clone());
             match &mut other {
-                Some(record) => record.target = (uri, contact),
-                None => self.set_target_locked(uri, contact),
+                Some(record) => record.target = (target.uri, Some(target.contact)),
+                None => self.set_target_locked(target.uri, Some(target.contact)),
             }
         }
         self.observe_uuid(uuid, other);
+        Ok(())
     }
 
     pub(super) fn accept_target_refresh(
@@ -1380,10 +1385,11 @@ impl DialogInner {
         request: &Request,
         cseq: u32,
         target: &RemoteTarget,
-    ) {
+    ) -> Result<()> {
         if let Ok(req) = DialogId::try_from((request, TransactionRole::Server)) {
-            self.learn_peer(Some(&req), None, Some(target), Some(cseq));
+            self.learn_peer(Some(&req), None, None, Some((target, cseq)))?;
         }
+        Ok(())
     }
 
     pub(super) fn accepts_target_refresh(method: &Method, response: &Response) -> bool {
@@ -2091,15 +2097,10 @@ impl DialogInner {
                         }
                     } else if let RequestOwner::Dialog(req) = &owner {
                         let _state = self.state.lock();
-                        let target = if Self::is_target_refresh(&method)
-                            && status.kind() == StatusCodeKind::Successful
-                        {
-                            Self::parse_target_refresh_contact(&resp)?
-                        } else {
-                            None
-                        };
+                        let refresh = Self::is_target_refresh(&method)
+                            && status.kind() == StatusCodeKind::Successful;
                         let uuid = resp.session_id_header().and_then(|s| s.local_uuid());
-                        self.learn_peer(req.as_ref(), uuid, target.as_ref(), None);
+                        self.learn_peer(req.as_ref(), uuid, refresh.then_some(&resp), None)?;
                     }
 
                     if status.kind() == StatusCodeKind::Provisional {
@@ -3264,7 +3265,7 @@ impl DialogInner {
                         // and move last_response into the finished cache.
                         if let Some(target) = &target {
                             if accepts_refresh {
-                                self.accept_target_refresh(&tx.original, cseq, target);
+                                self.accept_target_refresh(&tx.original, cseq, target)?;
                             }
                         }
                         if let Some(flushed_tx) = flushed {
