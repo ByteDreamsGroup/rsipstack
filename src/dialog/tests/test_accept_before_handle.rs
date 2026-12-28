@@ -693,7 +693,7 @@ async fn unsendable_200_ends_the_dialog() -> crate::Result<()> {
 
 /// A final response whose send fails still ends its transaction: a refusal is
 /// sent again and waits for the ACK until Timer H (RFC 3261 §17.2.1), a
-/// non-INVITE ends at once (§17.2.2), and so does one without a connection.
+/// non-INVITE ends at once (§17.2.2), and so does a refusal without a connection.
 #[tokio::test]
 async fn failed_final_ends_the_transaction() -> crate::Result<()> {
     let ok = crate::sip::StatusCode::OK;
