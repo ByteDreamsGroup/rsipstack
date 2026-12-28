@@ -3,7 +3,7 @@ use crate::sip::{
     headers::{make_header, Headers},
     message::{Request, Response, SipMessage},
     uri::parse_uri,
-    Error, HasHeaders, Header, Method, Param, StatusCode, Uri, Version,
+    Error, HasHeaders, Header, Method, StatusCode, Uri, Version,
 };
 use memchr::{memchr, memmem};
 /// Parse one complete message-oriented packet. Without Content-Length, all
@@ -114,6 +114,9 @@ fn parse_headers(data: &[u8]) -> Result<(Cow<'_, str>, Headers, usize), Error> {
 /// these headers to answer a framing error; they must not reach the application.
 pub(crate) fn parse_message_head(data: &[u8]) -> Result<(SipMessage, usize), Error> {
     let (start_line, headers, body_start) = parse_headers(data)?;
+    if core::str::from_utf8(&data[..body_start]).is_err() {
+        validate_replacements(&start_line, &headers)?;
+    }
     let message = if start_line.starts_with("SIP/") {
         parse_response_line(&start_line, headers, vec![])?
     } else {
@@ -232,11 +235,40 @@ fn validate_via_header(s: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_tags(params: &[Param]) -> Result<(), Error> {
-    for param in params {
-        if matches!(param, Param::Tag(tag) if tag.value().contains(char::REPLACEMENT_CHARACTER)) {
-            return Err(Error::ParseError("invalid SIP tag".into()));
+fn validate_replacements(start_line: &str, headers: &Headers) -> Result<(), Error> {
+    use crate::sip::headers::typed::parse_helpers::find_unquoted_lt;
+    use core::char::REPLACEMENT_CHARACTER;
+
+    if !start_line.starts_with("SIP/") && start_line.contains(REPLACEMENT_CHARACTER) {
+        return Err(Error::ParseError("invalid UTF-8 in Request-Line".into()));
+    }
+    for header in headers.iter() {
+        let value = header.value();
+        if !value.contains(REPLACEMENT_CHARACTER) {
+            continue;
         }
+        match header {
+            Header::Subject(_)
+            | Header::Organization(_)
+            | Header::Server(_)
+            | Header::UserAgent(_)
+            | Header::Warning(_)
+            | Header::Reason(_)
+            | Header::Other(..) => continue,
+            Header::From(_)
+            | Header::To(_)
+            | Header::Contact(_)
+            | Header::ReplyTo(_)
+            | Header::PAssertedIdentity(_)
+            | Header::PPreferredIdentity(_)
+                if find_unquoted_lt(value)?
+                    .is_some_and(|lt| !value[lt..].contains(REPLACEMENT_CHARACTER)) =>
+            {
+                continue
+            }
+            _ => {}
+        }
+        return Err(Error::ParseError("invalid UTF-8 in SIP header".into()));
     }
     Ok(())
 }
@@ -248,18 +280,12 @@ fn validate_message_headers(message: &SipMessage) -> Result<(), Error> {
     };
     for header in message.headers().iter() {
         match header {
-            // A replacement character would change the identifiers echoed to the peer.
-            Header::CallId(_) | Header::Via(_)
-                if header.value().contains(char::REPLACEMENT_CHARACTER) =>
-            {
-                return Err(Error::ParseError("invalid Call-ID or Via".into()));
-            }
             Header::Via(v) => validate_via_header(v.value())?,
             Header::From(f) => {
-                validate_tags(&crate::sip::headers::typed::From::parse(f.value())?.params)?;
+                crate::sip::headers::typed::From::parse(f.value())?;
             }
             Header::To(t) => {
-                validate_tags(&crate::sip::headers::typed::To::parse(t.value())?.params)?;
+                crate::sip::headers::typed::To::parse(t.value())?;
             }
             Header::Contact(c) => {
                 crate::sip::headers::typed::Contact::parse_header_list(c.value())?;
@@ -431,34 +457,44 @@ mod tests {
     #[test]
     fn non_utf8_lines_keep_later_headers() {
         use crate::sip::{HasHeaders, HeadersExt};
-        for (line, accepted) in [
-            (b"Subject: M\xfcller".as_slice(), true),
-            (b"From: \"M\xfcller\" <sip:a@a>;tag=a", true),
-            (b"SIP/2.0 180 f\xfcr", true),
-            (b"Call-ID: c\xfc", false),
-            (b"From: <sip:a@a>;tag=a\xfc", false),
-            (b"Via: SIP/2.0/TCP a;branch=z9hG4bK\xfc", false),
-            (b"Contact: <sip:a\xfc@a>", false),
-        ] {
+        fn parse(line: &[u8]) -> Result<SipMessage, crate::sip::Error> {
             let mut bytes = Vec::new();
-            if !line.starts_with(b"SIP/") {
+            if !line.starts_with(b"SIP/") && !line.starts_with(b"INVITE ") {
                 bytes.extend_from_slice(b"INVITE sip:b@b SIP/2.0\r\n");
             }
             bytes.extend_from_slice(line);
             bytes.extend_from_slice(b"\r\nVia: SIP/2.0/TCP a;branch=z9hG4bK1\r\nTo: <sip:b@b>\r\nContent-Length: 0\r\n\r\n");
-            let result = SipMessage::try_from(bytes);
-            if !accepted {
-                assert!(result.is_err(), "{line:?}");
-                continue;
-            }
-            let msg = result.unwrap();
+            SipMessage::try_from(bytes)
+        }
+
+        for line in [
+            b"Subject: M\xfcller".as_slice(),
+            b"From: \"M\xfcller\" <sip:a@a>;tag=a",
+            b"SIP/2.0 180 f\xfcr",
+            "Via: SIP/2.0/TCP a;branch=z9hG4bK2;x=\"�\"".as_bytes(),
+        ] {
+            let msg = parse(line).unwrap();
             assert!(msg.via_header().is_ok());
             assert!(msg.to_header().is_ok());
             assert_eq!(super::content_length(msg.headers()).unwrap(), Some(0));
             match msg {
                 SipMessage::Response(r) => assert_eq!(r.wire_reason.as_deref(), Some("f�r")),
-                SipMessage::Request(r) => assert!(r.to_string().contains("M�ller")),
+                SipMessage::Request(r) => assert!(r
+                    .to_string()
+                    .contains(String::from_utf8_lossy(line).as_ref())),
             }
+        }
+
+        for line in [
+            b"Call-ID: c\xfc".as_slice(),
+            b"From: <sip:a@a>;tag=a\xfc",
+            b"Via: SIP/2.0/TCP a;branch=z9hG4bK\xfc",
+            b"Contact: <sip:a\xfc@a>",
+            b"Record-Route: <sip:a\xfc@a;lr>",
+            b"WWW-Authenticate: Digest realm=\"a\", nonce=\"n\", opaque=\"x\xfc\"",
+            b"INVITE sip:b\xfc@b SIP/2.0",
+        ] {
+            assert!(parse(line).is_err(), "{line:?}");
         }
     }
 

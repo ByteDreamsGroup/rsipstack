@@ -2,7 +2,10 @@
 
 ## 0.8.13
 
-- Invalid UTF-8 in SIP text no longer hides later headers. Call-ID, tags, Via and Contact addresses reject replacement characters.
+- Invalid UTF-8 in display names, reason phrases, descriptive fields and unknown
+  headers becomes U+FFFD in replies and forwarded messages. UDP now checks later
+  headers too, rejecting malformed messages and answering eligible requests with
+  400 for an invalid Content-Length.
 - Stream readers skip a refused SIP message when they can read its header block
   and Content-Length (RFC 3261 §18.3).
 - Server transactions no longer wait indefinitely when a queued final response fails to send.
