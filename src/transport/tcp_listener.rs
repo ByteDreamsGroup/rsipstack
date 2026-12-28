@@ -90,6 +90,7 @@ impl TcpListenerConnection {
     }
 }
 
+/// How long a client may take for its TLS handshake or its WebSocket upgrade.
 #[cfg(any(feature = "rustls", feature = "websocket"))]
 pub(crate) const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
