@@ -64,8 +64,9 @@ impl TransactionHandle {
         )
     }
 
-    /// Whether the dialog has stopped accepting responses through this handle.
-    /// This includes a final response or a reply the dialog took over itself.
+    /// Once true, the dialog accepts no more replies through this handle.
+    /// False is only a snapshot. Use [`Self::respond_and_wait`] to find out
+    /// whether the response was sent.
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()
     }

@@ -1004,6 +1004,25 @@ async fn queued_ok_fails_when_487_answers_the_reinvite() {
 }
 
 #[tokio::test]
+async fn respond_and_wait_reports_a_failed_final_write() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let mut invite = f.transaction(Method::Invite, 2);
+    let mut dialog = f.dialog.clone();
+    let mut handling = std::pin::pin!(dialog.handle(&mut invite));
+    assert!(handling.as_mut().now_or_never().is_none());
+    let handle = f.update_handle();
+    drop(f.wire);
+    let (sent, handled) = tokio::join!(
+        handle.respond_and_wait(StatusCode::OK, None, None),
+        handling
+    );
+    assert!(handled.is_err());
+    assert!(
+        matches!(sent, Err(crate::Error::Error(message)) if message == "the response was dropped")
+    );
+}
+
+#[tokio::test]
 async fn superseded_reinvite_leaves_the_next_cseq_available() {
     let mut f = Fixture::new(TransactionRole::Client).await;
     let before = f.dialog.inner.get_local_seq();
