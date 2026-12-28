@@ -190,24 +190,29 @@ async fn test_symmetric_udp_dialog_routing() -> crate::Result<()> {
                     ..Default::default()
                 };
                 if !routed {
+                    let (early, mut tx) =
+                        dialogs.create_client_invite_dialog(option.clone(), sender.clone())?;
                     let decline = async {
                         let invite = udp_request(&peer, Method::Invite).await?;
+                        let other =
+                            TcpListenerConnection::new("127.0.0.1:0".parse()?, None).await?;
+                        early.set_connection(other.into());
+                        assert!(early.inner.test_resolve_affinity_connection().is_none());
                         let answer = response(&invite, 603, "Decline", "");
                         peer.send_to(answer.as_bytes(), local).await?;
                         udp_request(&peer, Method::Ack).await?;
                         Ok::<_, crate::Error>(answer)
                     };
-                    let (_, answer) = tokio::try_join!(
-                        dialogs.do_invite(option.clone(), sender.clone()),
-                        decline
-                    )?;
+                    let (_, answer) = tokio::try_join!(early.process_invite(&mut tx), decline)?;
+                    drop(tx);
                     peer.send_to(answer.as_bytes(), local).await?;
                     udp_request(&peer, Method::Ack).await?;
                 }
                 let inviting = tokio::spawn(async move { dialogs.do_invite(option, sender).await });
                 let invite = udp_request(&peer, Method::Invite).await?;
                 if symmetric && !routed {
-                    let early = format!("{headers}Require: 100rel\r\nRSeq: 1\r\n");
+                    let early = headers.replace("sip:", "sips:");
+                    let early = format!("{early}Require: 100rel\r\nRSeq: 1\r\n");
                     let progress = response(&invite, 183, "Session Progress", &early);
                     peer.send_to(progress.as_bytes(), local).await?;
                     let prack = udp_request(&peer, Method::PRack).await?;
@@ -222,7 +227,7 @@ async fn test_symmetric_udp_dialog_routing() -> crate::Result<()> {
             let sending = dialog.clone();
             let reinvite = tokio::spawn(async move { sending.reinvite(None, None).await });
             let request = udp_request(next, Method::Invite).await?;
-            assert_eq!(request.uri.to_string(), target);
+            assert_eq!(request.uri, Uri::try_from(target.as_str())?);
             next.send_to(
                 response(&request, 200, "OK", &contact_header).as_bytes(),
                 local,
@@ -232,7 +237,7 @@ async fn test_symmetric_udp_dialog_routing() -> crate::Result<()> {
             reinvite.await.unwrap()?;
             let bye = tokio::spawn(async move { dialog.bye().await });
             let request = udp_request(next, Method::Bye).await?;
-            assert_eq!(request.uri.to_string(), target);
+            assert_eq!(request.uri, Uri::try_from(target.as_str())?);
             next.send_to(response(&request, 200, "OK", "").as_bytes(), local)
                 .await?;
             bye.await.unwrap()?;
