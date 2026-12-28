@@ -51,6 +51,74 @@ async fn channel() -> (SipConnection, SipAddr, UnboundedReceiver<TransportEvent>
     )
 }
 
+#[tokio::test]
+async fn repeated_request_while_transaction_finishes() -> crate::Result<()> {
+    use crate::transaction::endpoint::MessageInspector;
+    use crate::transport::{udp::UdpConnection, TransportLayer};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    struct Finish(Arc<Mutex<Option<Transaction>>>);
+
+    impl MessageInspector for Finish {
+        fn before_send(&self, msg: SipMessage, _: Option<&SipAddr>) -> SipMessage {
+            msg
+        }
+
+        fn after_received(&self, msg: SipMessage, _: Option<&SipAddr>) -> SipMessage {
+            let first = self.0.lock().unwrap().take();
+            drop(first);
+            msg
+        }
+    }
+
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let layer = TransportLayer::new(token.child_token());
+    let udp =
+        UdpConnection::create_connection("127.0.0.1:0".parse()?, None, Some(token.child_token()))
+            .await?;
+    let local = udp.get_addr().get_socketaddr()?;
+    layer.add_transport(udp.into());
+    let first = Arc::new(Mutex::new(None));
+    let endpoint = EndpointBuilder::new()
+        .with_transport_layer(layer)
+        .with_cancel_token(token.child_token())
+        .with_inspector(Box::new(Finish(first.clone())))
+        .build();
+    let mut incoming = endpoint.incoming_transactions()?;
+    let inner = endpoint.inner.clone();
+    tokio::spawn(async move { inner.serve().await });
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let mut req = request("z9hG4bK-repeat");
+    via(
+        &mut req,
+        &format!(
+            "SIP/2.0/UDP {};branch=z9hG4bK-repeat;rport",
+            peer.local_addr()?
+        ),
+    );
+    let packet = req.to_bytes();
+    let wait = Duration::from_secs(2);
+    peer.send_to(&packet, local).await?;
+    let mut tx = timeout(wait, incoming.recv()).await.unwrap().unwrap();
+    tx.reply(StatusCode::BusyHere).await?;
+    let mut buf = [0; 4096];
+    let len = timeout(wait, peer.recv(&mut buf)).await.unwrap()?;
+    let answer = buf[..len].to_vec();
+    *first.lock().unwrap() = Some(tx);
+    peer.send_to(&packet, local).await?;
+    tokio::select! {
+        _ = incoming.recv() => panic!("repeated INVITE reached the application twice"),
+        received = timeout(wait, peer.recv(&mut buf)) => {
+            assert_eq!(&buf[..received.unwrap()?], answer);
+        }
+    }
+    assert!(first.lock().unwrap().is_none());
+    assert!(incoming.try_recv().is_err());
+    Ok(())
+}
+
 #[test]
 fn server_key_includes_sent_by_host_and_port() {
     let a = request("z9hG4bK-x");

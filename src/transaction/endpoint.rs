@@ -482,7 +482,7 @@ impl EndpointInner {
                     }
                 }
                 // check is the termination of an existing transaction
-                let last_message = self.finished_transactions.get(&key).and_then(|v| v.clone());
+                let last_message = self.finished_transactions.get(&key).flatten();
 
                 if let Some(last_message) = last_message {
                     // ACK for a completed ServerInvite transaction: absorb it silently
@@ -495,14 +495,7 @@ impl EndpointInner {
                         }
                         return Ok(());
                     }
-                    // For INVITE retransmissions, re-send the last response
-                    let dest = if !connection.is_reliable() {
-                        self.get_destination_from_request(req).await
-                    } else {
-                        None
-                    };
-                    connection.send(last_message, dest.as_ref()).await?;
-                    return Ok(());
+                    return self.repeat_response(req, last_message, &connection).await;
                 }
                 if req.method == crate::sip::Method::Cancel && !self.transactions.contains_key(&key)
                 {
@@ -674,6 +667,10 @@ impl EndpointInner {
             _ => {}
         }
 
+        if let Some(response) = self.finished_transactions.get(&key).flatten() {
+            return self.repeat_response(&request, response, &connection).await;
+        }
+
         let mut tx =
             Transaction::new_server(key.clone(), request.clone(), self.clone(), Some(connection));
         tx.original_received_at = received_at;
@@ -693,6 +690,20 @@ impl EndpointInner {
         }
         self.incoming_sender.send(tx).ok();
         Ok(())
+    }
+
+    async fn repeat_response(
+        &self,
+        req: &crate::sip::Request,
+        response: SipMessage,
+        connection: &SipConnection,
+    ) -> Result<()> {
+        let dest = if connection.is_reliable() {
+            None
+        } else {
+            self.get_destination_from_request(req).await
+        };
+        connection.send(response, dest.as_ref()).await
     }
 
     fn match_legacy_request(&self, incoming: &TransactionKey) -> Option<TransactionKey> {
@@ -779,9 +790,6 @@ impl EndpointInner {
 
     pub fn detach_transaction(&self, key: &TransactionKey, last_message: Option<SipMessage>) {
         trace!(%key, "detach transaction");
-        self.transactions.remove(key);
-        self.receipt_times.remove(key);
-
         if last_message.is_none() {
             self.legacy_ack_tags.remove(key);
         }
@@ -793,6 +801,8 @@ impl EndpointInner {
 
             self.finished_transactions.insert(key.clone(), Some(msg));
         }
+        self.receipt_times.remove(key);
+        self.transactions.remove(key);
     }
 
     pub fn get_addrs(&self) -> Vec<SipAddr> {
