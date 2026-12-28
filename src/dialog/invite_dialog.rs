@@ -623,7 +623,7 @@ impl InviteDialog {
             self.inner.update_remote_tag(tag.value())?;
         }
         self.update_remote_target_from_2xx(resp)?;
-        self.inner.send_request(Method::Bye, None, None).await?;
+        self.inner.send_cleanup_bye().await?;
         Ok(())
     }
 

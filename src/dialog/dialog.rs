@@ -449,6 +449,45 @@ pub type DialogStateSender = UnboundedSender<DialogState>;
 
 pub(super) type DialogInnerRef = Arc<DialogInner>;
 
+enum Bye {
+    Hangup(TerminatedReason),
+    Request(TerminatedReason),
+    // The session already ended. Its cleanup must survive the queue too.
+    Cleanup(ByeGuard),
+}
+
+struct ByeGuard {
+    dialog: DialogInnerRef,
+    reason: TerminatedReason,
+}
+
+impl ByeGuard {
+    // Called under the state lock. A claimed BYE ends the dialog even if
+    // the executor drops its task before the transaction returns.
+    fn claim(dialog: &DialogInnerRef, reason: TerminatedReason) -> Self {
+        dialog.bye_sent.store(true, Ordering::SeqCst);
+        dialog.record_local_termination();
+        Self {
+            dialog: dialog.clone(),
+            reason,
+        }
+    }
+}
+
+impl Drop for ByeGuard {
+    fn drop(&mut self) {
+        let mut state = self.dialog.state.lock();
+        if state.is_terminated() {
+            // Timer L publishes Timeout before queuing the BYE.
+            self.dialog.abort_active_client_txs();
+        } else {
+            let id = state.id().clone();
+            self.dialog
+                .transition_locked(&mut state, DialogState::Terminated(id, self.reason.clone()));
+        }
+    }
+}
+
 /// Outgoing teardown waits for an ACK attempt; incoming BYE does not.
 pub(super) struct InviteAck {
     pub done: CancellationToken,
@@ -1836,7 +1875,7 @@ impl DialogInner {
                                     if let Some(gate) = &gate {
                                         gate.0.finish();
                                     }
-                                    self.send_request(Method::Bye, None, None).await.ok();
+                                    self.send_cleanup_bye().await.ok();
                                 } else if let Some(gate) = &gate {
                                     gate.0.finish();
                                 }
@@ -1893,7 +1932,13 @@ impl DialogInner {
         body: Option<Vec<u8>>,
     ) -> futures::future::BoxFuture<'_, Result<Option<Response>>> {
         if method == Method::Bye {
-            return self.send_bye_request(headers, body, None).boxed();
+            let reason = match self.role {
+                TransactionRole::Client => TerminatedReason::UacBye,
+                TransactionRole::Server => TerminatedReason::UasBye,
+            };
+            return self
+                .send_bye_request(headers, body, Bye::Request(reason))
+                .boxed();
         }
         async move {
             let reservation = if method == Method::Invite {
@@ -2012,22 +2057,49 @@ impl DialogInner {
                 return Err(crate::Error::Error("INVITE ACK was interrupted".into()));
             }
         }
-        self.send_bye_request(headers, None, Some(reason))
+        self.send_bye_request(headers, None, Bye::Hangup(reason))
             .await
             .map(|_| ())
+    }
+
+    // These BYEs belong to the local decision that already ended the
+    // dialog. A queued application BYE must never follow a peer's BYE.
+    pub(super) fn send_cleanup_bye(
+        self: &Arc<Self>,
+    ) -> futures::future::BoxFuture<'_, Result<Option<Response>>> {
+        async move {
+            let claim = {
+                let state = self.state.lock();
+                let DialogState::Terminated(
+                    _,
+                    reason @ (TerminatedReason::Timeout
+                    | TerminatedReason::UacCancel
+                    | TerminatedReason::UacOther(StatusCode::NotAcceptableHere)),
+                ) = &*state
+                else {
+                    return Ok(None);
+                };
+                if self.bye_sent.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                ByeGuard::claim(self, reason.clone())
+            };
+            self.send_bye_request(None, None, Bye::Cleanup(claim)).await
+        }
+        .boxed()
     }
 
     async fn send_bye_request(
         self: &Arc<Self>,
         headers: Option<Vec<Header>>,
         body: Option<Vec<u8>>,
-        reason: Option<TerminatedReason>,
+        bye: Bye,
     ) -> Result<Option<Response>> {
         // Take our place in the send queue on the first poll. Hand off any
         // unfinished work before the caller can drop its future, including
         // the wait for the queue after Timer L.
         let inner = self.clone();
-        let mut sending = async move { inner.do_bye(headers, body, reason).await }.boxed();
+        let mut sending = async move { inner.do_bye(headers, body, bye).await }.boxed();
         if let core::task::Poll::Ready(result) = futures::poll!(&mut sending) {
             return result;
         }
@@ -2045,50 +2117,44 @@ impl DialogInner {
         self: &Arc<Self>,
         headers: Option<Vec<Header>>,
         body: Option<Vec<u8>>,
-        reason: Option<TerminatedReason>,
+        bye: Bye,
     ) -> Result<Option<Response>> {
-        let guard = self.outgoing.lock().await;
-        let request = {
-            // Timer L can end the dialog before its BYE gets to the front
-            // of the queue. Decide under the same lock as that transition.
+        use crate::platform::{select2, Either};
+
+        // Timers stop with the endpoint, including while an earlier request
+        // still holds the send queue.
+        let shutdown = self.endpoint_inner.cancel_token.cancelled();
+        let mut shutdown = core::pin::pin!(shutdown);
+        let guard = match select2(&mut shutdown, core::pin::pin!(self.outgoing.lock())).await {
+            Either::A(()) => None,
+            Either::B(guard) => Some(guard),
+        };
+        let stopped = || crate::Error::Error("endpoint shut down during BYE".into());
+        let (_claim, request) = {
             let state = self.state.lock();
-            if self.bye_sent.load(Ordering::SeqCst) || (reason.is_some() && state.is_terminated()) {
+            if !matches!(bye, Bye::Cleanup(_))
+                && (state.is_terminated() || self.bye_sent.load(Ordering::SeqCst))
+            {
                 return Ok(None);
             }
-            let request = self.make_request(Method::Bye, None, None, None, headers, body);
-            if request.is_ok() {
-                self.bye_sent.store(true, Ordering::SeqCst);
-            }
-            request
-        };
-        // A transaction can return Ok(None) too. Only the sender gets here.
-        let result = match request {
-            Ok(request) => {
-                // The transaction timers stop when the endpoint shuts down.
-                let shutdown = self.endpoint_inner.cancel_token.cancelled();
-                let sending = self.send_dialog_request(request, None, Some(guard), None);
-                match crate::platform::select2(core::pin::pin!(sending), core::pin::pin!(shutdown))
-                    .await
-                {
-                    crate::platform::Either::A(result) => result,
-                    crate::platform::Either::B(()) => Ok(None),
+            let request = match &guard {
+                Some(_) => self.make_request(Method::Bye, None, None, None, headers, body),
+                None => Err(stopped()),
+            };
+            match (bye, request) {
+                (Bye::Cleanup(claim), request) => (claim, request),
+                // A generic request that could not be built leaves the session open.
+                (Bye::Request(_), Err(e)) if guard.is_some() => return Err(e),
+                (Bye::Request(reason) | Bye::Hangup(reason), request) => {
+                    (ByeGuard::claim(self, reason), request)
                 }
             }
-            Err(e) => Err(e),
         };
-        if self.is_terminated() {
-            // Timer L already published Terminated before queuing its BYE.
-            self.abort_active_client_txs();
-        } else if reason.is_some() || self.bye_sent.load(Ordering::SeqCst) {
-            // A BYE sent through request() ends the dialog too.
-            let reason = reason.unwrap_or(match self.role {
-                TransactionRole::Client => TerminatedReason::UacBye,
-                TransactionRole::Server => TerminatedReason::UasBye,
-            });
-            let id = self.id.lock().clone();
-            self.transition(DialogState::Terminated(id, reason));
+        let sending = self.send_dialog_request(request?, None, guard, None);
+        match select2(shutdown, core::pin::pin!(sending)).await {
+            Either::A(()) => Err(stopped()),
+            Either::B(result) => result,
         }
-        result
     }
 
     /// End a dialog a forked 2xx established (RFC 3261 §13.2.2.4).
@@ -2175,7 +2241,7 @@ impl DialogInner {
                 DialogState::Terminated(id.clone(), TerminatedReason::Timeout),
             );
         }
-        if let Err(e) = self.send_request(Method::Bye, None, None).await {
+        if let Err(e) = self.send_cleanup_bye().await {
             warn!(%id, error = %e, "BYE after missing ACK failed");
         }
     }

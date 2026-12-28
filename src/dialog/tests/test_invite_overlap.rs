@@ -837,18 +837,16 @@ async fn dropping_bye_before_or_after_the_write_still_ends_the_dialog() {
         assert_eq!(f.dialog.inner.get_local_seq(), before + 1);
         assert_eq!(wire.is_empty(), before_write);
         drop(permit);
-        tokio::task::yield_now().await;
-        let TransportEvent::Incoming(SipMessage::Request(bye), _, _) = wire.try_recv().unwrap()
+        let TransportEvent::Incoming(SipMessage::Request(bye), _, _) = wire.recv().await.unwrap()
         else {
             panic!("expected BYE");
         };
         assert_eq!(bye.method, Method::Bye);
         f.dialog.bye().await.unwrap();
         f.respond(&bye, StatusCode::OK, vec![]);
-        tokio::task::yield_now().await;
         assert!(matches!(
-            f.states.try_recv(),
-            Ok(DialogState::Terminated(_, TerminatedReason::UacBye))
+            f.states.recv().await,
+            Some(DialogState::Terminated(_, TerminatedReason::UacBye))
         ));
         assert!(wire.is_empty());
         assert_eq!(f.dialog.inner.get_local_seq(), before + 1);
@@ -881,6 +879,50 @@ async fn bye_through_request_returns_481_and_ends_the_dialog() {
             )
         ));
     }
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_bye_waiting_in_the_send_queue() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let dialog = f.dialog.clone();
+    let mut update = std::pin::pin!(dialog.update(None, None));
+    assert!(update.as_mut().now_or_never().is_none());
+    f.next_request(Method::Update);
+    let _queue = dialog.inner.outgoing.lock().await;
+    let mut bye = std::pin::pin!(dialog.bye());
+    assert!(bye.as_mut().now_or_never().is_none());
+    dialog.inner.endpoint_inner.cancel_token.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), bye).await;
+    assert!(matches!(result, Ok(Err(_))), "{result:?}");
+    assert!(matches!(
+        dialog.state(),
+        DialogState::Terminated(_, TerminatedReason::UacBye)
+    ));
+    assert!(matches!(update.now_or_never(), Some(Ok(None))));
+    assert!(f.wire.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn queued_bye_through_request_is_skipped_after_the_peers_bye() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    let dialog = f.dialog.clone();
+    let before = dialog.inner.get_local_seq();
+    let queue = dialog.inner.outgoing.lock().await;
+    let mut sending = std::pin::pin!(dialog.request(Method::Bye, None, None));
+    assert!(sending.as_mut().now_or_never().is_none());
+    let mut bye = f.transaction(Method::Bye, 2);
+    f.dialog.handle(&mut bye).await.unwrap();
+    assert!(matches!(
+        f.wire.try_recv(),
+        Ok(TransportEvent::Incoming(SipMessage::Response(_), _, _))
+    ));
+    drop(queue);
+    tokio::select! {
+        result = &mut sending => assert!(matches!(result, Ok(None))),
+        event = f.wire.recv() => panic!("unexpected outgoing BYE: {event:?}"),
+    }
+    assert_eq!(dialog.inner.get_local_seq(), before);
+    assert!(f.wire.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -1091,8 +1133,12 @@ async fn invite_that_waits_behind_our_bye_is_not_sent() {
         assert!(sending.as_mut().now_or_never().is_none());
         drop(queue);
 
-        tokio::task::yield_now().await;
-        let sent = f.next_request(Method::Bye).cseq_header().unwrap().seq();
+        let Some(TransportEvent::Incoming(SipMessage::Request(bye), _, _)) = f.wire.recv().await
+        else {
+            panic!("expected BYE");
+        };
+        assert_eq!(bye.method, Method::Bye);
+        let sent = bye.cseq_header().unwrap().seq();
         let refused = sending.as_mut().now_or_never();
         assert!(
             matches!(refused, Some(Ok(None) | Err(crate::Error::Error(_)))),
