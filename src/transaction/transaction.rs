@@ -817,19 +817,27 @@ impl Transaction {
                 ));
             }
         }
-        let previous = self
+        let response_key = self
             .last_response
             .as_ref()
             .filter(|response| response.status_code.kind() == StatusCodeKind::Successful)
-            .and_then(|response| ack_cache::response_key(response).ok())
-            .and_then(|key| self.successful_acks.get(&key))
+            .and_then(|response| ack_cache::response_key(response).ok());
+        let previous = response_key
+            .as_ref()
+            .and_then(|key| self.successful_acks.get(key))
             .cloned();
         // Honor an explicitly supplied ACK for this response; otherwise use
         // the exact ACK cached for this fork, even after another fork replied.
         let ack = self
             .last_ack
             .clone()
-            .filter(|ack| Self::cached_ack_matches_response(ack, self.last_response.as_ref()))
+            .filter(|ack| {
+                (self.successful_acks.is_empty()
+                    || response_key
+                        .as_ref()
+                        .is_some_and(|key| !key.0.remote_tag.is_empty()))
+                    && Self::cached_ack_matches_response(ack, self.last_response.as_ref())
+            })
             .or_else(|| previous.as_ref().map(|ack| ack.request.clone()));
         let ack = match ack {
             Some(ack) => ack,
@@ -919,20 +927,14 @@ impl Transaction {
         };
 
         if let SipMessage::Request(ref request) = ack {
-            if self
-                .last_response
-                .as_ref()
-                .is_some_and(|response| response.status_code.kind() == StatusCodeKind::Successful)
-            {
-                if let Ok(key) = ack_cache::request_key(request) {
-                    self.successful_acks.insert(
-                        key,
-                        CachedAck {
-                            request: request.clone(),
-                            destination: self.destination.clone(),
-                        },
-                    );
-                }
+            if let Some(key) = response_key {
+                self.successful_acks.insert(
+                    key,
+                    CachedAck {
+                        request: request.clone(),
+                        destination: self.destination.clone(),
+                    },
+                );
             }
             self.last_ack = Some(request.clone());
         }
@@ -1380,10 +1382,11 @@ impl Transaction {
             // another tag before it changes state or consumes the cached SDP
             // answer; an in-dialog request cannot fork into another dialog.
             let expected = DialogId::try_from((&self.original, TransactionRole::Client)).ok();
-            let received = DialogId::try_from((&resp, TransactionRole::Client)).ok();
             let expected_cseq = self.original.cseq_header().and_then(|h| h.seq()).ok();
             let received_cseq = resp.cseq_header().and_then(|h| h.seq()).ok();
-            if expected.is_none() || expected != received || expected_cseq != received_cseq {
+            if !expected.is_some_and(|id| id.matches_response(&resp))
+                || expected_cseq != received_cseq
+            {
                 return None;
             }
         }
@@ -1473,12 +1476,18 @@ impl Transaction {
                 // provisional from a different To-tag (early dialog), is a new
                 // response even when status and body repeat; the TU must see
                 // it to update the early dialog / send PRACK (RFC 3261 §17.1.1.2).
-                let last_to_tag = last.to_header().ok().and_then(|h| h.tag().ok().flatten());
-                let resp_to_tag = resp.to_header().ok().and_then(|h| h.tag().ok().flatten());
+                let same_tag = match (crate::dialog::to_tag(last), crate::dialog::to_tag(&resp)) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => last
+                        .headers
+                        .iter()
+                        .filter(|h| matches!(h, Header::To(_)))
+                        .eq(resp.headers.iter().filter(|h| matches!(h, Header::To(_)))),
+                };
                 if last.status_code == resp.status_code
                     && last.body == resp.body
                     && last.rseq_value() == resp.rseq_value()
-                    && last_to_tag == resp_to_tag
+                    && same_tag
                 {
                     // ignore duplicate response
                     return None;
@@ -2048,10 +2057,13 @@ impl Transaction {
         let Some(resp) = resp else {
             return true;
         };
-        match (ack_cache::request_key(ack), ack_cache::response_key(resp)) {
-            (Ok(ack), Ok(response)) => ack == response,
-            _ => false,
-        }
+        DialogId::try_from((ack, TransactionRole::Client)).is_ok_and(|id| {
+            DialogId::try_from((resp, TransactionRole::Client)).is_ok_and(|received| received == id)
+                && ack
+                    .cseq_header()
+                    .and_then(|c| c.seq())
+                    .is_ok_and(|seq| resp.cseq_header().and_then(|c| c.seq()).ok() == Some(seq))
+        })
     }
 
     pub fn role(&self) -> TransactionRole {

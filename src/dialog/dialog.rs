@@ -1,5 +1,6 @@
 use super::{
     authenticate::{handle_client_authenticate, AuthRetry, Credential},
+    identity::{DialogIdentity, RemoteSequence},
     invite_dialog::InviteDialog,
     publication::{ClientPublicationDialog, ServerPublicationDialog},
     subscription::{ClientSubscriptionDialog, ServerSubscriptionDialog},
@@ -387,7 +388,7 @@ pub struct DialogInner {
     /// `INFO`, `UPDATE`, `OPTIONS`). Set to `None` once the dialog
     /// terminates and dispatches `TransactionEvent::Terminate` to each entry.
     pub(super) active_client_txs: Mutex<Option<Vec<(TransactionKey, TransactionEventSender)>>>,
-    pub id: Mutex<DialogId>,
+    pub(super) id: Mutex<DialogIdentity>,
     pub state: Mutex<DialogState>,
 
     pub local_seq: AtomicU32,
@@ -402,7 +403,7 @@ pub struct DialogInner {
     remote_target_cseq: Mutex<Option<u32>>,
 
     pub from: crate::sip::typed::From,
-    pub to: Mutex<crate::sip::typed::To>,
+    to: crate::sip::typed::To,
 
     pub credential: Option<Credential>,
     pub route_set: Mutex<Vec<Route>>,
@@ -621,14 +622,10 @@ impl DialogInner {
 
         let from = initial_request.from_header()?.typed()?;
         let mut to = initial_request.to_header()?.typed()?;
-        if !to.params.iter().any(|p| matches!(p, Param::Tag(_))) {
-            let tag = match role {
-                TransactionRole::Client => &id.remote_tag,
-                TransactionRole::Server => &id.local_tag,
-            };
-            if !tag.is_empty() {
-                to.params.push(crate::sip::Param::Tag(tag.clone().into()));
-            }
+        if role == TransactionRole::Client {
+            to.params.retain(|p| !matches!(p, Param::Tag(_)));
+        } else if to.tag().is_none() && !id.local_tag.is_empty() {
+            to.params.push(Param::Tag(id.local_tag.clone().into()));
         }
 
         let mut route_set: Vec<Route> = Vec::new();
@@ -651,9 +648,12 @@ impl DialogInner {
             role,
             cancel_token: CancellationToken::new(),
             active_client_txs: Mutex::new(Some(Vec::new())),
-            id: Mutex::new(id.clone()),
+            id: Mutex::new(match role {
+                TransactionRole::Client => DialogIdentity::awaiting(id.clone()),
+                TransactionRole::Server => DialogIdentity::settled(id.clone()),
+            }),
             from,
-            to: Mutex::new(to),
+            to,
             local_seq: AtomicU32::new(cseq),
             outgoing: AsyncMutex::new(()),
             remote_uri: Mutex::new(remote_uri),
@@ -768,11 +768,11 @@ impl DialogInner {
         }
     }
 
-    fn symmetric_destination(&self) -> Option<SipAddr> {
+    fn symmetric_destination(&self, routes: &[Route]) -> Option<SipAddr> {
         let endpoint = &self.endpoint_inner;
         if !endpoint.option.symmetric_udp
             || endpoint.transport_layer.outbound.is_some()
-            || !self.route_set.lock().is_empty()
+            || !routes.is_empty()
         {
             return None;
         }
@@ -805,22 +805,38 @@ impl DialogInner {
             .wrapping_add(1)
     }
 
-    pub fn update_remote_tag(&self, tag: &str) -> Result<()> {
-        let changed = {
-            let mut id = self.id.lock();
-            let changed = id.remote_tag != tag;
-            id.remote_tag = tag.to_string();
-            changed
-        };
+    fn to(&self) -> crate::sip::typed::To {
+        let mut to = self.to.clone();
+        if self.role == TransactionRole::Client {
+            let id = self.id.lock();
+            if !id.remote_tag.is_empty() {
+                to.params.push(Param::Tag(id.remote_tag.clone().into()));
+            }
+        }
+        to
+    }
+
+    pub(super) fn update_peer(
+        &self,
+        update: impl FnOnce(&mut DialogIdentity, RemoteSequence) -> RemoteSequence,
+    ) -> bool {
+        let mut id = self.id.lock();
+        let old = id.remote_tag.clone();
+        let mut last = self.remote_target_cseq.lock();
+        let seq = update(
+            &mut id,
+            RemoteSequence {
+                remote_seq: self.remote_seq.load(Ordering::Relaxed),
+                remote_target_cseq: *last,
+            },
+        );
+        let changed = old != id.remote_tag;
         if changed {
+            self.remote_seq.store(seq.remote_seq, Ordering::Relaxed);
+            *last = seq.remote_target_cseq;
             self.clear_remote_reliable();
         }
-
-        if self.role == TransactionRole::Client {
-            let mut to = self.to.lock();
-            *to = to.clone().with_tag(tag.into());
-        }
-        Ok(())
+        changed
     }
 
     fn clear_remote_reliable(&self) {
@@ -828,6 +844,7 @@ impl DialogInner {
     }
 
     pub(super) fn prepare_prack_request(&self, resp: &Response) -> Result<Option<Request>> {
+        super::to_tag(resp)?;
         if !resp.header_contains_token("Require", "100rel") {
             return Ok(None);
         }
@@ -899,11 +916,6 @@ impl DialogInner {
     }
 
     pub(super) async fn handle_provisional_response(&self, resp: &Response) -> Result<()> {
-        let to_header = resp.to_header()?;
-        if let Ok(Some(tag)) = to_header.tag() {
-            self.update_remote_tag(tag.value())?;
-        }
-
         if !resp.header_contains_token("Require", "100rel") {
             return Ok(());
         }
@@ -929,7 +941,7 @@ impl DialogInner {
         );
 
         if tx.connection.is_none() {
-            tx.destination = self.symmetric_destination();
+            tx.destination = self.symmetric_destination(&self.route_set.lock());
         }
         tx.dialog_route_set = Some(self.route_set.lock().clone());
 
@@ -1119,7 +1131,16 @@ impl DialogInner {
         Ok(())
     }
 
-    pub(super) fn accept_target_refresh(&self, cseq: u32, target: &RemoteTarget) {
+    pub(super) fn accept_target_refresh(
+        &self,
+        request: &Request,
+        cseq: u32,
+        target: &RemoteTarget,
+    ) {
+        let id = self.id.lock();
+        if !DialogId::try_from((request, TransactionRole::Server)).is_ok_and(|req| id.owns(&req)) {
+            return;
+        }
         let mut last = self.remote_target_cseq.lock();
         if last.is_some_and(|accepted| cseq <= accepted) {
             return;
@@ -1185,7 +1206,7 @@ impl DialogInner {
 
         out.push(Header::CallId(self.id.lock().call_id.clone().into()));
 
-        let to = self.to.lock().clone().to_string();
+        let to = self.to().to_string();
 
         let from = self.from.clone().to_string();
 
@@ -1270,7 +1291,11 @@ impl DialogInner {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<crate::sip::Request> {
-        let addr = addr.or_else(|| self.via_addr_for_send_transport());
+        let addr = addr.or_else(|| {
+            let target = self.remote_uri.lock().clone();
+            let routes = self.route_set.lock().clone();
+            self.via_addr_for_send_transport(&routes, &target)
+        });
         let via = self.endpoint_inner.get_via(addr, branch)?;
         self.make_request_with_vias(method, cseq, vec![via], headers, body)
     }
@@ -1280,12 +1305,16 @@ impl DialogInner {
     /// symmetric UDP destination takes precedence over the target locator.
     /// Otherwise use the proxy, first route or remote target transport.
     /// `None` keeps the default listener, also when the locator decides.
-    fn via_addr_for_send_transport(&self) -> Option<crate::transport::SipAddr> {
+    fn via_addr_for_send_transport(
+        &self,
+        routes: &[Route],
+        target: &crate::sip::Uri,
+    ) -> Option<crate::transport::SipAddr> {
         use crate::sip::uri::ParamsExt;
 
         let transport = match self.resolve_affinity_connection() {
             Some(connection) => connection.get_addr().r#type,
-            None if self.symmetric_destination().is_some() => {
+            None if self.symmetric_destination(routes).is_some() => {
                 return self
                     .endpoint_inner
                     .transport_layer
@@ -1297,13 +1326,13 @@ impl DialogInner {
             None => match self.endpoint_inner.transport_layer.outbound.as_ref() {
                 Some(outbound) => outbound.r#type,
                 None => {
-                    let route = self.route_set.lock().first().cloned();
+                    let route = routes.first();
                     match route {
                         Some(route) => route
                             .typed()
                             .ok()
                             .and_then(|route| route.uri.transport().cloned()),
-                        None => self.remote_uri.lock().transport().cloned(),
+                        None => target.transport().cloned(),
                     }
                 }
             },
@@ -1619,15 +1648,17 @@ impl DialogInner {
         let method = tx.original.method().to_owned();
         let answer_in_ack = tx.defer_success_ack;
         let abort_on_terminated = active_tx.is_some();
+        let routes = tx
+            .dialog_route_set
+            .get_or_insert_with(|| self.route_set.lock().clone());
         // A live flow supplies its actual peer address to before_send.
         if tx.connection.is_none() {
             tx.destination = if method == Method::Cancel {
                 self.invite_destination.lock().clone()
             } else {
-                self.symmetric_destination()
+                self.symmetric_destination(routes)
             };
         }
-        tx.dialog_route_set = Some(self.route_set.lock().clone());
         let need_fallback_retry;
         let mut send_error = None;
         match tx.send().await {
@@ -1774,14 +1805,7 @@ impl DialogInner {
                     // In-dialog responses cannot establish a different dialog.
                     // Do not let a mismatched tag rewrite either the target or
                     // the tag used for the next PRACK/request.
-                    // A first SUBSCRIBE and its authentication challenge
-                    // can supply a To tag before the dialog has one.
-                    if Self::is_target_refresh(&method)
-                        && (matches!(method, Method::Invite | Method::Update)
-                            || !self.id.lock().remote_tag.is_empty())
-                        && !DialogId::try_from((&resp, TransactionRole::Client))
-                            .is_ok_and(|id| id == *self.id.lock())
-                    {
+                    if Self::is_target_refresh(&method) && !self.id.lock().matches_response(&resp) {
                         warn!(id = %self.id.lock(), "ignoring target refresh response for another dialog");
                         continue;
                     }
@@ -2238,9 +2262,10 @@ impl DialogInner {
         // To carries the forked branch's tag, From keeps ours.
         let to = resp.to_header()?.clone();
         let id = self.id.lock().clone();
-        let via = self
-            .endpoint_inner
-            .get_via(self.via_addr_for_send_transport(), None)?;
+        let via = self.endpoint_inner.get_via(
+            self.via_addr_for_send_transport(&routes, &contact_uri),
+            None,
+        )?;
         let cseq = CSeq {
             seq: self.increment_local_seq(),
             method: Method::Bye,
@@ -2254,20 +2279,29 @@ impl DialogInner {
             Header::CSeq(cseq.into()),
             Header::UserAgent(self.endpoint_inner.user_agent.clone().into()),
         ];
-        headers.extend(routes.into_iter().map(Header::Route));
+        let (uri, encoded) = crate::sip::routing::encode(contact_uri, &routes)?;
+        headers.extend(encoded.into_iter().map(Header::Route));
         headers.push(
             crate::sip::typed::MaxForwards::from(self.endpoint_inner.option.max_forwards).into(),
         );
 
-        debug!(id = %id, uri = %contact_uri, "sending BYE to a forked dialog");
-        self.do_request(crate::sip::Request {
+        debug!(id = %id, %uri, "sending BYE to a forked dialog");
+        let request = Request {
             method: Method::Bye,
-            uri: contact_uri,
+            uri,
             headers: headers.into(),
             body: Vec::new(),
             version: crate::sip::Version::V2,
-        })
-        .await?;
+        };
+        let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
+        let mut tx = Transaction::new_client(
+            key,
+            request,
+            self.endpoint_inner.clone(),
+            self.resolve_affinity_connection(),
+        );
+        tx.dialog_route_set = Some(routes);
+        self.exchange_dialog_request(tx, None, None, None).await?;
         Ok(())
     }
 
@@ -2301,9 +2335,10 @@ impl DialogInner {
     }
 
     pub fn snapshot(&self) -> DialogSnapshot {
+        let guard = self.state.lock();
         let id = self.id.lock().clone();
-
-        let state = match &*self.state.lock() {
+        let to = self.to();
+        let state = match &*guard {
             DialogState::Calling(_) => DialogSnapshotState::Calling,
             DialogState::Trying(_) => DialogSnapshotState::Trying,
             DialogState::Early(_, _) => DialogSnapshotState::Early,
@@ -2320,6 +2355,7 @@ impl DialogInner {
             | DialogState::Options(_, _, _) => DialogSnapshotState::Confirmed,
         };
 
+        drop(guard);
         DialogSnapshot {
             state,
 
@@ -2327,7 +2363,7 @@ impl DialogInner {
             id: id.clone(),
 
             from: self.from.clone(),
-            to: self.to.lock().clone(),
+            to,
 
             local_cseq: self.local_seq.load(Ordering::Relaxed),
             remote_cseq: self.remote_seq.load(Ordering::Relaxed),
@@ -2359,6 +2395,8 @@ impl DialogInner {
 
         // Ensure To has tag
         let mut to = snapshot.to.clone();
+        to.params
+            .retain(|p| !matches!(p, Param::Tag(t) if t.is_empty()));
         let to_tag = match snapshot.role {
             TransactionRole::Client => snapshot.id.remote_tag.clone(),
             TransactionRole::Server => snapshot.id.local_tag.clone(),
@@ -2374,6 +2412,8 @@ impl DialogInner {
 
         // Ensure From has tag
         let mut from = snapshot.from.clone();
+        from.params
+            .retain(|p| !matches!(p, Param::Tag(t) if t.is_empty()));
         let from_tag = match snapshot.role {
             TransactionRole::Client => snapshot.id.local_tag.clone(),
             TransactionRole::Server => snapshot.id.remote_tag.clone(),
@@ -2396,13 +2436,16 @@ impl DialogInner {
             snapshot.session_id.as_ref(),
         ));
 
+        if role == TransactionRole::Client {
+            to.params.retain(|p| !matches!(p, Param::Tag(_)));
+        }
         Ok(Some(Self {
             invite_usage: Arc::new(Mutex::new(InviteUsage::default())),
             role,
             cancel_token: CancellationToken::new(),
             active_client_txs: Mutex::new(Some(Vec::new())),
 
-            id: Mutex::new(snapshot.id.clone()),
+            id: Mutex::new(DialogIdentity::settled(snapshot.id.clone())),
             state: Mutex::new(DialogState::Confirmed(
                 snapshot.id.clone(),
                 Response::default(),
@@ -2418,7 +2461,7 @@ impl DialogInner {
             remote_contact: Mutex::new(snapshot.remote_contact),
 
             from,
-            to: Mutex::new(to),
+            to,
 
             credential: None,
             route_set: Mutex::new(snapshot.route_set),
@@ -2722,40 +2765,50 @@ impl DialogInner {
         true
     }
 
-    /// The 2xx to the INVITE: `confirmed`, or `Terminated(UacCancel)` once
-    /// `cancel()` was called. Decided under the state lock `cancel()` takes,
-    /// so a racing `cancel()` is either seen here or sees `Confirmed`.
-    /// Returns whether the INVITE was cancelled.
+    pub(super) fn reject_2xx(&self) {
+        let mut state = self.state.lock();
+        let reason = if self.cancel_requested.load(Ordering::SeqCst) {
+            TerminatedReason::UacCancel
+        } else {
+            TerminatedReason::UacOther(StatusCode::BadRequest)
+        };
+        let id = self.id.lock().clone();
+        self.transition_locked(&mut state, DialogState::Terminated(id, reason));
+    }
+
+    /// Return true when the ACK must be followed by a BYE.
     pub(super) fn confirm_unless_cancelled(
         &self,
-        confirmed: DialogState,
+        response: &Response,
+        tag: &str,
+        contact: crate::sip::Uri,
         received_at: super::lifecycle::LifecycleTime,
-        register: impl FnOnce(),
+        register: impl FnOnce(&DialogId),
     ) -> bool {
-        let id = self.id.lock().clone();
         let mut state = self.state.lock();
         if self.cancel_requested.load(Ordering::SeqCst) {
-            let cancelled = DialogState::Terminated(id, TerminatedReason::UacCancel);
+            let cancelled =
+                DialogState::Terminated(self.id.lock().clone(), TerminatedReason::UacCancel);
             self.transition_locked(&mut state, cancelled);
             return true;
         }
         if state.is_terminated() {
-            return false;
+            return true;
         }
-        // Publish the full dialog key before notifying the application. A
-        // concurrent handler cannot inspect the state until this lock releases.
-        register();
-        if let DialogState::Confirmed(id, response) = &confirmed {
-            self.lifecycle.lock().emit(
-                id.clone(),
-                self.role,
-                received_at,
-                super::lifecycle::DialogLifecycleKind::InviteAccepted {
-                    status: response.status_code.clone(),
-                },
-            );
-        }
-        self.transition_locked(&mut state, confirmed);
+        self.update_peer(|id, seq| id.settle(tag, seq));
+        self.set_remote_target(contact, response.contact_header().ok().cloned());
+        self.update_route_set_from_response(response);
+        let id = self.id.lock().clone();
+        register(&id);
+        self.lifecycle.lock().emit(
+            id.clone(),
+            self.role,
+            received_at,
+            super::lifecycle::DialogLifecycleKind::InviteAccepted {
+                status: response.status_code.clone(),
+            },
+        );
+        self.transition_locked(&mut state, DialogState::Confirmed(id, response.clone()));
         false
     }
 
@@ -2898,7 +2951,7 @@ impl DialogInner {
                         // and move last_response into the finished cache.
                         if let Some(target) = &target {
                             if accepts_refresh {
-                                self.accept_target_refresh(cseq, target);
+                                self.accept_target_refresh(&tx.original, cseq, target);
                             }
                         }
                         if let Some(flushed_tx) = flushed {
@@ -2956,6 +3009,17 @@ impl core::fmt::Display for DialogState {
 }
 
 impl Dialog {
+    pub(super) fn owns(&self, request: &DialogId) -> bool {
+        let inner = match self {
+            Dialog::Invite(d) => &d.inner,
+            Dialog::ServerSubscription(d) => &d.inner,
+            Dialog::ClientSubscription(d) => &d.inner,
+            Dialog::ServerPublication(d) => &d.inner,
+            Dialog::ClientPublication(d) => &d.inner,
+        };
+        inner.id.lock().owns(request)
+    }
+
     pub fn id(&self) -> DialogId {
         match self {
             Dialog::Invite(d) => d.inner.id.lock().clone(),
@@ -2978,11 +3042,11 @@ impl Dialog {
 
     pub fn to(&self) -> crate::sip::typed::To {
         match self {
-            Dialog::Invite(d) => d.inner.to.lock().clone(),
-            Dialog::ServerSubscription(d) => d.inner.to.lock().clone(),
-            Dialog::ClientSubscription(d) => d.inner.to.lock().clone(),
-            Dialog::ServerPublication(d) => d.inner.to.lock().clone(),
-            Dialog::ClientPublication(d) => d.inner.to.lock().clone(),
+            Dialog::Invite(d) => d.inner.to(),
+            Dialog::ServerSubscription(d) => d.inner.to(),
+            Dialog::ClientSubscription(d) => d.inner.to(),
+            Dialog::ServerPublication(d) => d.inner.to(),
+            Dialog::ClientPublication(d) => d.inner.to(),
         }
     }
 

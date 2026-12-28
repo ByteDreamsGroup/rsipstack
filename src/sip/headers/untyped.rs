@@ -456,7 +456,7 @@ impl<'a> ToTypedHeader<'a> for From {
 impl core::convert::TryInto<typed::From> for From {
     type Error = Error;
     fn try_into(self) -> Result<typed::From, Error> {
-        typed::From::parse(self.0.trim())
+        typed::From::parse(self.0.trim_matches([' ', '\t']))
     }
 }
 
@@ -543,7 +543,7 @@ impl<'a> ToTypedHeader<'a> for To {
 impl core::convert::TryInto<typed::To> for To {
     type Error = Error;
     fn try_into(self) -> Result<typed::To, Error> {
-        typed::To::parse(self.0.trim())
+        typed::To::parse(self.0.trim_matches([' ', '\t']))
     }
 }
 

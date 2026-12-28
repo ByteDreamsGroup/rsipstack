@@ -53,6 +53,26 @@ impl Drop for InitialAckGuard {
     }
 }
 
+#[derive(PartialEq)]
+enum Answerer {
+    Tag(Option<String>),
+    Faulty(String),
+}
+
+impl Answerer {
+    fn from_response(resp: &Response) -> Option<Self> {
+        if resp.status_code.kind() != StatusCodeKind::Successful
+            || resp.typed_contact_headers().ok()?.is_empty()
+        {
+            return None;
+        }
+        Some(match super::to_tag(resp) {
+            Ok(tag) => Self::Tag(tag),
+            Err(_) => Self::Faulty(resp.to_header().ok()?.value().to_string()),
+        })
+    }
+}
+
 impl InviteDialog {
     pub fn from_inner(inner: DialogInnerRef) -> Self {
         Self { inner }
@@ -442,14 +462,32 @@ impl InviteDialog {
                 .receive_with_response_observer(|resp, received_at| {
                     let peer_uuid = resp.session_id_header().and_then(|s| s.local_uuid());
                     self.inner.observe_peer_session_uuid(peer_uuid);
+                    if matches!(
+                        resp.status_code,
+                        StatusCode::Unauthorized | StatusCode::ProxyAuthenticationRequired
+                    ) {
+                        self.inner
+                            .update_peer(super::identity::DialogIdentity::restart);
+                    }
                     if resp.status_code.kind() == StatusCodeKind::Successful {
                         self.inner.initial_ack.lock().replace(ack.clone());
                         established = self.establish_from_2xx(resp, received_at, &mut register);
+                        if established.is_err() {
+                            self.inner.reject_2xx();
+                        }
                     }
                 })
                 .await;
             ack.finish();
-            let cancelled = established?;
+            let cancelled = match established {
+                Ok(cancelled) => cancelled,
+                Err(error) => {
+                    if let Some(SipMessage::Response(resp)) = msg {
+                        self.bye_2xx_of_cancelled(resp);
+                    }
+                    return Err(error);
+                }
+            };
             let Some(msg) = msg else { break };
             if let SipMessage::Response(response) = &msg {
                 if response.status_code.kind() == StatusCodeKind::Provisional {
@@ -475,9 +513,8 @@ impl InviteDialog {
                         // Not held back by a PRACK (RFC 3262); again after
                         // the transition for a cancel() racing this one.
                         self.send_deferred_cancel();
-                        if let Some(tag) = resp.to_header()?.tag()? {
-                            let tag_changed = self.id().remote_tag != tag.value();
-                            self.inner.update_remote_tag(tag.value())?;
+                        if let Ok(Some(tag)) = super::to_tag(&resp) {
+                            let tag_changed = self.inner.update_peer(|id, seq| id.hear(&tag, seq));
                             // RFC 3261 §12.1.2 / RFC 3262 §4: establish (or refresh
                             // when the To tag changes) the early dialog route set
                             // from Record-Route so PRACK and early UPDATE traverse
@@ -522,16 +559,12 @@ impl InviteDialog {
                         StatusCode::ProxyAuthenticationRequired | StatusCode::Unauthorized
                     ) && !self.inner.cancel_requested.load(Ordering::SeqCst)
                     {
-                        if !auth.should_answer(&resp) {
-                            final_response = Some(resp.clone());
-                            debug!(id = %self.id(), ?status, "received auth response after auth sent");
-                            self.inner.transition(DialogState::Terminated(
-                                self.id(),
-                                TerminatedReason::ProxyAuthRequired,
-                            ));
-                            break;
-                        }
-                        if let Some(credential) = &self.inner.credential {
+                        if let Some(credential) = self
+                            .inner
+                            .credential
+                            .as_ref()
+                            .filter(|_| auth.should_answer(&resp))
+                        {
                             *tx = handle_client_authenticate(
                                 self.inner.increment_local_seq(),
                                 tx,
@@ -544,32 +577,30 @@ impl InviteDialog {
                             tx.send().await?;
                             self.inner.set_server_connection(tx.connection.clone());
                             self.inner.record_invite_destination(tx);
-                            self.inner.update_remote_tag("").ok();
                             {
                                 let mut req = self.inner.initial_request.lock();
                                 *req = tx.original.clone();
                             }
                             continue;
-                        } else {
-                            // No credential to retry with: the challenge is the
-                            // final response (RFC 3261 §22.2, §22.3).
-                            final_response = Some(resp);
-                            debug!(id = %self.id(), ?status, "received auth challenge without credential");
-                            self.inner.transition(DialogState::Terminated(
-                                self.id(),
-                                TerminatedReason::ProxyAuthRequired,
-                            ));
-                            break;
                         }
+                        if let Ok(Some(tag)) = super::to_tag(&resp) {
+                            self.inner.update_peer(|id, seq| id.hear(&tag, seq));
+                        }
+                        dialog_id = self.id();
+                        final_response = Some(resp);
+                        self.inner.transition(DialogState::Terminated(
+                            dialog_id.clone(),
+                            TerminatedReason::ProxyAuthRequired,
+                        ));
+                        break;
                     }
                     final_response = Some(resp.clone());
-                    if let Some(tag) = resp.to_header()?.tag()? {
-                        self.inner.update_remote_tag(tag.value())?
+                    if resp.status_code.kind() != StatusCodeKind::Successful {
+                        if let Ok(Some(tag)) = super::to_tag(&resp) {
+                            self.inner.update_peer(|id, seq| id.hear(&tag, seq));
+                        }
                     }
-
-                    if let Ok(id) = DialogId::try_from((&resp, TransactionRole::Client)) {
-                        dialog_id = id;
-                    }
+                    dialog_id = self.id();
                     match resp.status_code {
                         _ if resp.status_code.kind() == StatusCodeKind::Successful => {
                             // Already established before the ACK. Never confirm
@@ -598,30 +629,19 @@ impl InviteDialog {
         received_at: super::lifecycle::LifecycleTime,
         register: &mut impl FnMut(&DialogId),
     ) -> Result<bool> {
-        if let Some(tag) = resp.to_header()?.tag()? {
-            self.inner.update_remote_tag(tag.value())?;
-        }
-        self.update_remote_target_from_2xx(resp)?;
-        let id = self.id();
-        let confirmed = DialogState::Confirmed(id.clone(), resp.clone());
+        let tag = super::to_tag(resp)?.unwrap_or_default();
+        let contact = Self::contact_uri(resp)?;
         Ok(self
             .inner
-            .confirm_unless_cancelled(confirmed, received_at, || register(&id)))
+            .confirm_unless_cancelled(resp, &tag, contact, received_at, register))
     }
 
-    /// Take the route set, Contact and remote target from a 2xx to the INVITE.
-    fn update_remote_target_from_2xx(&self, resp: &Response) -> Result<()> {
-        self.inner.update_route_set_from_response(resp);
-        let contact = resp.contact_header()?;
-        self.inner.remote_contact.lock().replace(contact.clone());
-
-        let contact_uri = resp
-            .typed_contact_headers()?
-            .first()
-            .map(|c| c.uri.clone())
-            .ok_or_else(|| crate::Error::Error("missing Contact header".to_string()))?;
-        *self.inner.remote_uri.lock() = contact_uri;
-        Ok(())
+    fn contact_uri(resp: &Response) -> Result<crate::sip::Uri> {
+        resp.typed_contact_headers()?
+            .into_iter()
+            .next()
+            .map(|c| c.uri)
+            .ok_or_else(|| crate::Error::Error("missing Contact header".into()))
     }
 
     /// End the session a 2xx established after we cancelled the INVITE.
@@ -630,53 +650,44 @@ impl InviteDialog {
     /// §9.1, §15), so the UAC has to send a BYE once the 2xx is ACKed. The
     /// dialog was already abandoned, so no `Confirmed` state is reported.
     pub(super) async fn bye_2xx_after_cancel(&self, resp: &Response) -> Result<()> {
-        if let Some(tag) = resp.to_header()?.tag()? {
-            self.inner.update_remote_tag(tag.value())?;
-        }
-        self.update_remote_target_from_2xx(resp)?;
+        let Ok(tag) = super::to_tag(resp) else {
+            return self.inner.bye_forked_branch(resp).await;
+        };
+        let contact = Self::contact_uri(resp)?;
+        self.inner.update_route_set_from_response(resp);
+        self.inner
+            .set_remote_target(contact, Some(resp.contact_header()?.clone()));
+        self.inner
+            .update_peer(|id, seq| id.hear(tag.as_deref().unwrap_or_default(), seq));
         self.inner.send_cleanup_bye().await?;
         Ok(())
     }
 
-    /// End a forked dialog a later 2xx established (RFC 3261 §13.2.2.4).
-    ///
-    /// Called from the Accepted-window drainer for every message the client
-    /// INVITE transaction delivers after the dialog confirmed. A 2xx whose To
-    /// tag differs from the confirmed dialog's is a forked branch: the
-    /// transaction has already ACKed it, and the UAC — keeping a single
-    /// session — terminates it with a BYE. Everything else (retransmitted
-    /// 2xx with the same tag, non-2xx) is ignored. `seen` holds the forked
-    /// tags already BYE'd, so a retransmitted forked 2xx sends one BYE only.
     fn end_forked_branch(
         &self,
         msg: &SipMessage,
-        confirmed_remote_tag: &str,
-        seen: &mut Vec<String>,
+        seen: &mut Vec<Answerer>,
     ) -> Option<impl core::future::Future<Output = ()> + Send + 'static> {
         let SipMessage::Response(resp) = msg else {
             return None;
         };
-        if resp.status_code.kind() != StatusCodeKind::Successful {
+        let answerer = Answerer::from_response(resp)?;
+        if seen.contains(&answerer) {
             return None;
         }
-        let tag = resp.to_header().ok()?.tag().ok()??.value().to_string();
-        if tag == confirmed_remote_tag || seen.iter().any(|seen| seen == &tag) {
-            return None;
-        }
-        // The transaction fixes Call-ID/local tag; each distinct remote tag
-        // identifies one fork. Reserve it before polling any cleanup future.
-        seen.push(tag.clone());
+        let tag = match &answerer {
+            Answerer::Tag(Some(tag)) => tag.clone(),
+            Answerer::Tag(None) => "none".into(),
+            Answerer::Faulty(_) => "faulty".into(),
+        };
+        seen.push(answerer);
         let id = self.id();
-        info!(
-            id = %id,
-            tag = %tag,
-            "forked 2xx acknowledged; ending the extra branch with a BYE (RFC 3261 §13.2.2.4)"
-        );
+        info!(%id, %tag, "ending extra branch with a BYE (RFC 3261 §13.2.2.4)");
         let dialog = self.clone();
         let response = resp.clone();
         Some(async move {
             if let Err(e) = dialog.inner.bye_forked_branch(&response).await {
-                warn!(id = %id, tag = %tag, error = %e, "failed to BYE the forked branch");
+                warn!(%id, %tag, error = %e, "failed to BYE the forked branch");
             }
         })
     }
@@ -686,12 +697,23 @@ impl InviteDialog {
     /// polled receive could interrupt its ACK send. Dropping this owner drops
     /// every pending cleanup; normal completion drains them using their own
     /// transaction deadlines, without a second timeout or detached tasks.
-    pub(super) async fn drain_accepted(&self, mut tx: Transaction, confirmed_tag: &str) {
-        let mut seen = Vec::new();
+    pub(super) async fn drain_accepted(&self, mut tx: Transaction) {
+        let mut seen = tx
+            .last_response
+            .as_ref()
+            .and_then(Answerer::from_response)
+            .into_iter()
+            .collect();
         let mut cleanups = FuturesUnordered::new();
         loop {
             let message = {
-                let mut received = core::pin::pin!(tx.receive());
+                let mut received = core::pin::pin!(tx.receive_with_response_observer(|resp, _| {
+                    if resp.status_code.kind() == StatusCodeKind::Successful {
+                        if let Ok(Some(tag)) = super::to_tag(resp) {
+                            self.inner.id.lock().fork_answered(&tag);
+                        }
+                    }
+                }));
                 loop {
                     if cleanups.is_empty() {
                         break received.await;
@@ -703,7 +725,7 @@ impl InviteDialog {
                 }
             };
             let Some(message) = message else { break };
-            if let Some(cleanup) = self.end_forked_branch(&message, confirmed_tag, &mut seen) {
+            if let Some(cleanup) = self.end_forked_branch(&message, &mut seen) {
                 cleanups.push(cleanup);
             }
         }

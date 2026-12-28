@@ -41,7 +41,8 @@ fn create_invite_request(from_tag: &str, to_tag: &str, call_id: &str, branch: &s
             .into(),
             CSeq::new("1 INVITE").into(),
             From::new(&format!("Alice <sip:alice@example.com>;tag={}", from_tag)).into(),
-            To::new(&format!("Bob <sip:bob@example.com>;tag={}", to_tag)).into(),
+            To::new(format!("Bob <sip:bob@example.com>;tag={}", to_tag).trim_end_matches(";tag="))
+                .into(),
             CallId::new(call_id).into(),
             Contact::new("<sip:alice@alice.example.com:5060>").into(),
             MaxForwards::new("70").into(),
@@ -843,5 +844,24 @@ async fn test_make_invite_request_without_route_set_has_no_route() -> crate::Res
         "no Route header expected when route_set is empty"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_early_reinvite_is_pending() -> crate::Result<()> {
+    use crate::sip::{Method, SipMessage, StatusCode};
+    let mut call = super::test_forked_2xx_bye::Call::new().await?;
+    call.provisional(";tag=t").await;
+    let (mut tx, mut out) = call.incoming(Method::Invite, ";tag=t", 1).await;
+    let mut dialog =
+        call.layer
+            .get_or_create_server_invite(&tx, unbounded_channel().0, None, None)?;
+    dialog.handle(&mut tx).await?;
+    let crate::transport::TransportEvent::Incoming(SipMessage::Response(resp), _, _) =
+        out.try_recv().unwrap()
+    else {
+        panic!("response")
+    };
+    assert_eq!(resp.status_code, StatusCode::RequestPending);
     Ok(())
 }

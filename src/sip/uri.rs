@@ -420,13 +420,13 @@ impl TryFrom<(&str, Option<&str>)> for Param {
 impl FromStr for Param {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.trim_start_matches(';').trim();
+        let s = s.trim_start_matches(';').trim_matches([' ', '\t']);
         if s.is_empty() {
             return Err(Error::ParseError("empty parameter".into()));
         }
         if let Some(eq) = s.find('=') {
-            let name = s[..eq].trim();
-            let value = s[eq + 1..].trim();
+            let name = s[..eq].trim_matches([' ', '\t']);
+            let value = s[eq + 1..].trim_matches([' ', '\t']);
             Param::try_from((name, Some(value)))
         } else {
             Param::try_from((s, None))
@@ -481,6 +481,21 @@ macro_rules! string_newtype {
 string_newtype!(Branch);
 string_newtype!(Received);
 string_newtype!(Tag);
+
+impl Tag {
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if self.is_empty() {
+            return Err(Error::ParseError("empty tag".into()));
+        }
+        if self
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || matches!(b, b'"' | b';' | b',' | b'<' | b'>' | b'\\'))
+        {
+            return Err(Error::ParseError("invalid tag character".into()));
+        }
+        Ok(())
+    }
+}
 string_newtype!(Expires);
 string_newtype!(Q);
 string_newtype!(User);
@@ -746,17 +761,20 @@ fn split_unquoted_semicolons(s: &str) -> Result<Vec<&str>, Error> {
 }
 
 pub fn parse_params(s: &str) -> Result<Vec<Param>, Error> {
-    let s = s.trim();
+    let s = s.trim_matches([' ', '\t']);
     if s.is_empty() {
         return Ok(vec![]);
     }
-    let s = s.strip_suffix(';').map(str::trim).unwrap_or(s);
+    let s = s
+        .strip_suffix(';')
+        .map(|s| s.trim_matches([' ', '\t']))
+        .unwrap_or(s);
     if s.is_empty() {
         return Err(Error::ParseError("empty parameter".into()));
     }
     let mut params = Vec::new();
     for part in split_unquoted_semicolons(s)? {
-        let part = part.trim();
+        let part = part.trim_matches([' ', '\t']);
         if part.is_empty() {
             return Err(Error::ParseError("empty parameter".into()));
         }

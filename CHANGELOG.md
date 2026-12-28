@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Dialog identity (RFC 3261 §12)
+
+- The public fields `DialogInner::id` and `DialogInner::to` are now private to
+  the dialog implementation. `DialogInner::update_remote_tag` is gone. Use
+  `InviteDialog::id()` and `Dialog::to()` to read the current values.
+- `DialogId::try_from` now accepts a missing peer tag as an empty
+  `remote_tag`. Applications relying on a conversion error to refuse these
+  callers now accept them. All four conversions reject malformed tags and
+  repeated From or To headers.
+- Use `match_dialog` for received requests, then use the returned dialog's
+  id with `get_dialog` or `remove_dialog`. Passing a request id directly can
+  find or cancel a client INVITE still waiting for an answer.
+- A 2xx without a tag leaves `id().remote_tag` empty even after a tagged
+  180. Use the id from `Confirmed` for lookup and removal. The old `Early`
+  id no longer finds the dialog.
+- For a cancelled INVITE followed by a 2xx, `Terminated` carries the id
+  known before the 2xx. For an unanswered 401 or 407 it carries the
+  challenge's tag instead of the provisional tag.
+- A malformed tag or missing Contact on the first 2xx makes `do_invite`
+  return an error and report `Terminated(UacOther(400))` unless cancelled.
+- An ACK on the INVITE branch must identify the dialog of the 2xx.
+- Header values and parameters trim only space and horizontal tab at the
+  edges. Control characters in checked parameter values reject the message.
+  Other values retain these characters and non-ASCII whitespace.
+
 ## 0.8.13
 
 - Server transactions no longer wait indefinitely when a queued final response fails to send.

@@ -54,8 +54,11 @@ fn create_wss_invite_request(from_tag: &str, to_tag: &str, call_id: &str, branch
             Via::new(format!("SIP/2.0/WSS vfa095afrt10.invalid;branch={branch}").as_str()).into(),
             CSeq::new("2421 INVITE").into(),
             From::new(format!("<sip:agent@pbx.example.com>;tag={from_tag}").as_str()).into(),
-            To::new(format!("<sip:+12761187472182@58.246.19.74:6988>;tag={to_tag}").as_str())
-                .into(),
+            To::new(
+                format!("<sip:+12761187472182@58.246.19.74:6988>;tag={to_tag}")
+                    .trim_end_matches(";tag="),
+            )
+            .into(),
             CallId::new(call_id).into(),
             Contact::new("<sip:skpn0n1b@vfa095afrt10.invalid;transport=ws;ob>").into(),
             MaxForwards::new("69").into(),

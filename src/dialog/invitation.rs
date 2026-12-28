@@ -231,7 +231,6 @@ impl Drop for DialogGuardForUnconfirmed {
         }
 
         match client_dialog.state() {
-            DialogState::Terminated(_, _) => {}
             state @ (DialogState::Calling(_)
             | DialogState::Trying(_)
             | DialogState::Early(_, _)) => {
@@ -304,50 +303,38 @@ impl Drop for DialogGuardForUnconfirmed {
                     bye_if_2xx(&client_dialog, final_response).await;
                 });
             }
-            // Reaching `Confirmed` here with `self.dialog.is_some()` means
-            // `do_invite` / `do_invite_async` was dropped/aborted AFTER
-            // `establish_from_2xx` confirmed and registered the dialog, BEFORE
-            // `process_invite` returned ownership to the caller (e.g. while
-            // awaiting `send_ack()`). Normal completion clears `self.dialog`
-            // first and returns at the top of `drop()`.
-            //
-            // Remove the confirmed registry entry, finish the initial ACK if
-            // not sent yet (avoiding a duplicate ACK), let `drop(tx)` hand the
-            // cached ACK to `EndpointInner::finished_invite_acks` for any
-            // retransmitted 2xx, and send BYE.
-            DialogState::Confirmed(confirmed_id, _) => {
-                self.dialog_layer_inner.dialogs.remove(&confirmed_id);
-                let invite_tx = self.invite_tx.take();
-                debug!(
-                    %confirmed_id,
-                    "confirmed invite dropped before completion; finishing ACK + BYE"
-                );
+            // Dropped during the initial ACK. Finish it even if CANCEL or
+            // a remote BYE already moved the dialog to Terminated.
+            state @ (DialogState::Confirmed(..) | DialogState::Terminated(..)) => {
+                let confirmed = state.is_confirmed();
+                if let DialogState::Confirmed(id, _) = state {
+                    self.dialog_layer_inner.dialogs.remove(&id);
+                }
+                let Some(mut tx) = self
+                    .invite_tx
+                    .take()
+                    .filter(|tx| tx.state == TransactionState::Accepted)
+                else {
+                    return;
+                };
                 crate::platform::spawn_detached(async move {
-                    if let Some(mut tx) = invite_tx {
-                        if tx.state == TransactionState::Accepted
-                            && !tx.last_ack_sent()
-                            && !tx.defer_success_ack
-                        {
-                            let conn = tx.last_response_connection();
-                            if let Err(e) = tx.send_ack(conn).await {
-                                warn!(
-                                    id = %confirmed_id,
-                                    error = %e,
-                                    "dropped confirmed invite ACK failed"
-                                );
-                            }
+                    if !tx.last_ack_sent() && !tx.defer_success_ack {
+                        let conn = tx.last_response_connection();
+                        if let Err(e) = tx.send_ack(conn).await {
+                            warn!(id = %client_dialog.id(), error = %e, "dropped invite ACK failed");
                         }
-                        if tx.last_ack_sent() {
-                            client_dialog.inner.finish_initial_ack();
-                        }
-                        drop(tx);
                     }
-                    if let Err(e) = client_dialog.hangup().await {
-                        warn!(
-                            id = %confirmed_id,
-                            error = %e,
-                            "dropped confirmed invite BYE failed"
-                        );
+                    if tx.last_ack_sent() {
+                        client_dialog.inner.finish_initial_ack();
+                    }
+                    let response = tx.last_response.clone();
+                    drop(tx);
+                    if confirmed {
+                        if let Err(e) = client_dialog.hangup().await {
+                            warn!(id = %client_dialog.id(), error = %e, "dropped invite BYE failed");
+                        }
+                    } else if client_dialog.inner.id.lock().is_awaited() {
+                        bye_if_2xx(&client_dialog, response).await;
                     }
                 });
             }
@@ -365,16 +352,8 @@ async fn prack_if_reliable(dialog: &InviteDialog, resp: &Response) {
         return;
     }
     let guard = dialog.inner.outgoing.lock().await;
-    if let Ok(Some(tag)) = resp.to_header().and_then(|to| to.tag()) {
-        let tag_changed = dialog.id().remote_tag != tag.value();
-        if let Err(e) = dialog.inner.update_remote_tag(tag.value()) {
-            warn!(
-                id = %dialog.id(),
-                error = %e,
-                "failed to update remote tag for reliable provisional after CANCEL"
-            );
-            return;
-        }
+    if let Ok(Some(tag)) = super::to_tag(resp) {
+        let tag_changed = dialog.inner.update_peer(|id, seq| id.hear(&tag, seq));
         if tag_changed || !resp.record_route_headers().is_empty() {
             dialog.inner.update_route_set_from_response(resp);
         }
@@ -419,10 +398,17 @@ async fn wait_response(
 /// End the session a 2xx to an abandoned INVITE established.
 pub(super) async fn bye_if_2xx(client_dialog: &InviteDialog, resp: Option<Response>) {
     if let Some(resp) = resp.filter(|r| r.status_code.kind() == StatusCodeKind::Successful) {
-        info!(id = %client_dialog.id(), "2xx after CANCEL, sending BYE");
+        info!(id = %client_dialog.id(), "ending unused 2xx with BYE");
         if let Err(e) = client_dialog.bye_2xx_after_cancel(&resp).await {
-            warn!(id = %client_dialog.id(), error = %e, "BYE after CANCEL failed");
+            warn!(id = %client_dialog.id(), error = %e, "BYE for unused 2xx failed");
         }
+    }
+}
+
+fn drain_accepted(dialog: &InviteDialog, tx: Transaction) {
+    if tx.state == TransactionState::Accepted {
+        let dialog = dialog.clone();
+        crate::platform::spawn_detached(async move { dialog.drain_accepted(tx).await });
     }
 }
 
@@ -779,8 +765,10 @@ impl DialogLayer {
             .as_mut()
             .expect("transcation should be avaible");
 
+        let mut registered = false;
         let r = dialog
             .process_invite_with_registration(tx, |new_id| {
+                registered = true;
                 self.inner.dialogs.with_mut(|dialogs| {
                     dialogs.remove(&id);
                     dialogs.insert(new_id.clone(), Dialog::Invite(dialog.clone()));
@@ -789,39 +777,14 @@ impl DialogLayer {
             .boxed()
             .await;
         guard.dialog = None;
-        if !dialog.inner.is_confirmed() {
+        if !registered {
             self.inner.dialogs.remove(&id);
         }
 
-        match r {
-            Ok((new_dialog_id, resp)) => {
-                match resp {
-                    Some(ref r)
-                        if r.status_code.kind() == crate::sip::StatusCodeKind::Successful =>
-                    {
-                        // Registration happened before ACK, and must not be
-                        // repeated after a concurrent BYE/remove_dialog.
-                        // RFC 6026 §7.2: the client transaction is in Accepted
-                        // with Timer M (64*T1) armed. Keep receiving until it
-                        // ends so retransmitted 2xx keep being re-ACKed and
-                        // forked 2xx are observed; abandoning the transaction
-                        // here would leave it (and its timers) in the
-                        // endpoint's table and silently stop the re-ACKs.
-                        if let Some(tx) = guard.invite_tx.take() {
-                            let dlg = dialog.clone();
-                            let confirmed_tag = new_dialog_id.remote_tag.clone();
-                            crate::platform::spawn_detached(async move {
-                                dlg.drain_accepted(tx, &confirmed_tag).await;
-                                debug!(id = %new_dialog_id, "accepted transaction drained (Timer M expired)");
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-                Ok((dialog, resp))
-            }
-            Err(e) => Err(e),
+        if let Some(tx) = guard.invite_tx.take() {
+            drain_accepted(&dialog, tx);
         }
+        r.map(|(_, resp)| (dialog, resp))
     }
 
     /// Asynchronously executes an INVITE transaction in the background.
@@ -907,8 +870,10 @@ impl DialogLayer {
                 .invite_tx
                 .as_mut()
                 .expect("transaction should be available");
+            let mut registered = false;
             let r = dialog_clone
                 .process_invite_with_registration(invite_tx, |new_id| {
+                    registered = true;
                     inner.dialogs.with_mut(|dialogs| {
                         dialogs.remove(&id0);
                         dialogs.insert(new_id.clone(), Dialog::Invite(dialog_clone.clone()));
@@ -922,38 +887,14 @@ impl DialogLayer {
                 .take()
                 .expect("transaction should be available");
 
-            if !dialog_clone.inner.is_confirmed() {
+            if !registered {
                 inner.dialogs.remove(&id0);
             }
 
-            match &r {
-                Ok((new_id, resp_opt)) => {
-                    let is_2xx = resp_opt
-                        .as_ref()
-                        .map(|resp| {
-                            resp.status_code.kind() == crate::sip::StatusCodeKind::Successful
-                        })
-                        .unwrap_or(false);
-
-                    if is_2xx {
-                        // The full key was registered before ACK. Do not
-                        // resurrect a dialog the application already removed.
-                        // RFC 6026 §7.2: keep draining the Accepted transaction
-                        // until Timer M ends it (re-ACKs retransmitted 2xx,
-                        // observes forked 2xx, and detaches it from the
-                        // endpoint's table). See do_invite for the rationale.
-                        let confirmed_id = new_id.clone();
-                        let confirmed_tag = new_id.remote_tag.clone();
-                        let forked_dlg = dialog_clone.clone();
-                        crate::platform::spawn_detached(async move {
-                            forked_dlg.drain_accepted(tx, &confirmed_tag).await;
-                            debug!(id = %confirmed_id, "accepted transaction drained (Timer M expired)");
-                        });
-                    }
-                }
-                Err(e) => debug!(%id0, error = %e, "async invite failed"),
+            drain_accepted(&dialog_clone, tx);
+            if let Err(e) = &r {
+                debug!(%id0, error = %e, "async invite failed");
             }
-
             r
         };
 

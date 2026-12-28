@@ -61,16 +61,39 @@ impl DialogLayerInner {
         })
     }
 
+    fn find_owner(&self, id: &DialogId, owns: impl Fn(&Dialog) -> bool) -> Option<Dialog> {
+        let mut start = id.clone();
+        start.remote_tag.clear();
+        self.dialogs.with(|dialogs| {
+            let mut matches = dialogs
+                .range(start..)
+                .take_while(|(key, _)| key.call_id == id.call_id && key.local_tag == id.local_tag)
+                .map(|(_, dialog)| dialog)
+                .filter(|d| owns(d));
+            let first = matches.next()?;
+            matches.next().is_none().then(|| first.clone())
+        })
+    }
+
+    pub(super) fn match_request(&self, id: &DialogId) -> Option<Dialog> {
+        self.find_owner(id, |d| d.owns(id))
+    }
+
     pub(crate) fn admit_invite_request(
         &self,
         id: &DialogId,
         cseq: u32,
         tx: &mut Transaction,
     ) -> bool {
-        let Some(Dialog::Invite(dialog)) = self.get_dialog(id) else {
+        let Some(Dialog::Invite(dialog)) = self.match_request(id) else {
             return false;
         };
+        let identity = dialog.inner.id.lock();
+        if !identity.owns(id) {
+            return false;
+        }
         let admission = dialog.inner.admit_remote_cseq(cseq);
+        drop(identity);
         if admission.is_ok() {
             // The later of two overlapping INVITEs is refused (RFC 3261
             // §14.2), whichever task runs first.
@@ -81,7 +104,7 @@ impl DialogLayerInner {
     }
 
     pub(crate) fn save_initial_ack(&self, id: &DialogId, ack: &crate::sip::Request) {
-        if let Some(Dialog::Invite(dialog)) = self.get_dialog(id) {
+        if let Some(Dialog::Invite(dialog)) = self.match_request(id) {
             dialog.inner.save_initial_ack(ack);
         }
     }
@@ -217,7 +240,7 @@ impl DialogLayer {
     ) -> Result<InviteDialog> {
         let mut id = DialogId::try_from(tx)?;
         if !id.local_tag.is_empty() {
-            let dlg = self.inner.dialogs.get(&id);
+            let dlg = self.inner.match_request(&id);
             match dlg {
                 Some(Dialog::Invite(dlg)) => return Ok(dlg),
                 _ => {
@@ -297,7 +320,7 @@ impl DialogLayer {
     ) -> Result<ServerSubscriptionDialog> {
         let mut id = DialogId::try_from(tx)?;
         if !id.local_tag.is_empty() {
-            let dlg = self.inner.dialogs.get(&id);
+            let dlg = self.inner.match_request(&id);
             match dlg {
                 Some(Dialog::ServerSubscription(dlg)) => return Ok(dlg),
                 _ => {
@@ -351,7 +374,7 @@ impl DialogLayer {
     ) -> Result<ServerPublicationDialog> {
         let mut id = DialogId::try_from(tx)?;
         if !id.local_tag.is_empty() {
-            let dlg = self.inner.dialogs.get(&id);
+            let dlg = self.inner.match_request(&id);
             match dlg {
                 Some(Dialog::ServerPublication(dlg)) => return Ok(dlg),
                 _ => {
@@ -520,6 +543,8 @@ impl DialogLayer {
             .with(|m| m.keys().map(ToString::to_string).collect())
     }
 
+    /// Use the dialog's own id. For a received request, call [`Self::match_dialog`]
+    /// first. An empty remote tag can also identify a pending INVITE.
     pub fn get_dialog(&self, id: &DialogId) -> Option<Dialog> {
         self.inner.get_dialog(id)
     }
@@ -652,6 +677,8 @@ impl DialogLayer {
             }))
     }
 
+    /// Use the dialog's own id. For a received request, call [`Self::match_dialog`]
+    /// first. An empty remote tag can also identify a pending INVITE.
     pub fn remove_dialog(&self, id: &DialogId) {
         let dialog = self.inner.dialogs.with_mut(|dialogs| {
             if let Some(dialog) = dialogs.remove(id) {
@@ -675,7 +702,7 @@ impl DialogLayer {
 
     pub fn match_dialog(&self, tx: &Transaction) -> Option<Dialog> {
         let id = DialogId::try_from(tx).ok()?;
-        self.get_dialog(&id)
+        self.inner.match_request(&id)
     }
 
     pub fn new_dialog_state_channel(&self) -> (DialogStateSender, DialogStateReceiver) {

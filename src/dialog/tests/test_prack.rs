@@ -560,3 +560,40 @@ async fn client_dialog_unanswered_prack_does_not_block_invite_200() -> crate::Re
     token.cancel();
     Ok(())
 }
+
+#[tokio::test]
+async fn peer_reliable_provisional_tags() -> crate::Result<()> {
+    use crate::sip::HeadersExt;
+    use futures::FutureExt;
+    for cancel in [false, true] {
+        let mut call = super::test_forked_2xx_bye::Call::new().await?;
+        if cancel {
+            call.dialog.cancel().await?;
+        }
+        for (i, tag) in [";tag=t;tag=u", ";tag=t;x=y", ";x=y;tag=t"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut resp = call.answer(StatusCode::SessionProgress, tag);
+            resp.headers.push(Header::Require("100rel".into()));
+            resp.headers.push(Header::RSeq("1".into()));
+            if i == 0 {
+                resp.headers
+                    .unique_push(Header::Contact("<sip:wrong@127.0.0.1:5060>".into()));
+            }
+            call.deliver(resp).await;
+            assert!(call.pending.as_mut().now_or_never().is_none());
+            if i == 0 && cancel {
+                call.sent(Method::Cancel).await;
+            }
+            if i == 1 {
+                let prack = call.sent(Method::PRack).await;
+                assert_eq!(prack.to_header()?.tag()?.unwrap().value(), "t");
+                assert_eq!(prack.uri.user(), Some("answered"));
+            }
+            assert!(call.out.is_empty());
+            assert_ne!(call.dialog.snapshot().remote_uri.user(), Some("wrong"));
+        }
+    }
+    Ok(())
+}

@@ -9,6 +9,7 @@ pub mod authenticate;
 pub mod client_dialog;
 pub mod dialog;
 pub mod dialog_layer;
+mod identity;
 pub mod invitation;
 pub mod invite_dialog;
 pub mod lifecycle;
@@ -48,8 +49,7 @@ mod tests;
 ///
 /// # Notes
 ///
-/// - During early dialog establishment, `remote_tag` may be an empty string
-/// - Dialog ID remains constant throughout the dialog lifetime
+/// - An empty `remote_tag` means an unknown tag or a peer without a tag (RFC 3261 §12).
 /// - Used for managing and routing SIP messages at the dialog layer
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DialogId {
@@ -58,65 +58,91 @@ pub struct DialogId {
     pub remote_tag: String,
 }
 
+fn header_tag(message: &impl HeadersExt, from: bool) -> Result<Option<String>> {
+    use crate::sip::{prelude::ToTypedHeader, Header, Param};
+    let mut headers = message
+        .headers()
+        .iter()
+        .filter(|h| matches!((from, h), (true, Header::From(_)) | (false, Header::To(_))));
+    let header = headers
+        .next()
+        .ok_or_else(|| Error::Error("missing dialog header".into()))?;
+    if headers.next().is_some() {
+        return Err(Error::Error("repeated dialog header".into()));
+    }
+    let params = match header {
+        Header::From(h) => h.typed()?.params,
+        Header::To(h) => h.typed()?.params,
+        _ => unreachable!(),
+    };
+    let mut tag = None;
+    for param in params {
+        match param {
+            Param::Tag(t) => {
+                t.check()?;
+                if tag.replace(t.to_string()).is_some() {
+                    return Err(Error::Error("repeated tag".into()));
+                }
+            }
+            Param::Other(name, None) if name.eq_ignore_ascii_case("tag") => {
+                return Err(Error::Error("bare tag".into()))
+            }
+            _ => {}
+        }
+    }
+    Ok(tag)
+}
+
+fn from_tag(message: &impl HeadersExt) -> Result<Option<String>> {
+    header_tag(message, true)
+}
+pub(crate) fn to_tag(message: &impl HeadersExt) -> Result<Option<String>> {
+    header_tag(message, false)
+}
+
+impl DialogId {
+    fn from_message(
+        message: &impl HeadersExt,
+        role: TransactionRole,
+        response: bool,
+    ) -> Result<Self> {
+        let call_id = message.call_id_header()?.value().to_string();
+        let from = from_tag(message)?;
+        let to = to_tag(message)?;
+        let (local, remote) = match role {
+            TransactionRole::Client => (from, to),
+            TransactionRole::Server => (to, from),
+        };
+        if local.is_none() && (response || role == TransactionRole::Client) {
+            return Err(Error::Error("local tag not found".into()));
+        }
+        Ok(Self {
+            call_id,
+            local_tag: local.unwrap_or_default(),
+            remote_tag: remote.unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn matches_response(&self, response: &Response) -> bool {
+        Self::try_from((response, TransactionRole::Client)).is_ok_and(|id| {
+            self.call_id == id.call_id
+                && self.local_tag == id.local_tag
+                && (self.remote_tag.is_empty() || self.remote_tag == id.remote_tag)
+        })
+    }
+}
+
 impl TryFrom<(&Request, TransactionRole)> for DialogId {
     type Error = crate::Error;
-
-    fn try_from((request, direction): (&Request, TransactionRole)) -> Result<Self> {
-        let call_id = request.call_id_header()?.value().to_string();
-
-        let from_tag = match request.from_header()?.tag()? {
-            Some(tag) => tag.value().to_string(),
-            None => return Err(Error::Error("from tag not found".to_string())),
-        };
-
-        let to_tag = match request.to_header()?.tag()? {
-            Some(tag) => tag.value().to_string(),
-            None => "".to_string(),
-        };
-
-        match direction {
-            TransactionRole::Client => Ok(DialogId {
-                call_id,
-                local_tag: from_tag,
-                remote_tag: to_tag,
-            }),
-            TransactionRole::Server => Ok(DialogId {
-                call_id,
-                local_tag: to_tag,
-                remote_tag: from_tag,
-            }),
-        }
+    fn try_from((request, role): (&Request, TransactionRole)) -> Result<Self> {
+        Self::from_message(request, role, false)
     }
 }
 
 impl TryFrom<(&Response, TransactionRole)> for DialogId {
     type Error = crate::Error;
-
-    fn try_from((resp, direction): (&Response, TransactionRole)) -> Result<Self> {
-        let call_id = resp.call_id_header()?.value().to_string();
-
-        let from_tag = match resp.from_header()?.tag()? {
-            Some(tag) => tag.value().to_string(),
-            None => return Err(Error::Error("from tag not found".to_string())),
-        };
-
-        let to_tag = match resp.to_header()?.tag()? {
-            Some(tag) => tag.value().to_string(),
-            None => return Err(Error::Error("to tag not found".to_string())),
-        };
-
-        match direction {
-            TransactionRole::Client => Ok(DialogId {
-                call_id,
-                local_tag: from_tag,
-                remote_tag: to_tag,
-            }),
-            TransactionRole::Server => Ok(DialogId {
-                call_id,
-                local_tag: to_tag,
-                remote_tag: from_tag,
-            }),
-        }
+    fn try_from((response, role): (&Response, TransactionRole)) -> Result<Self> {
+        Self::from_message(response, role, true)
     }
 }
 

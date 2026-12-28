@@ -623,3 +623,80 @@ async fn test_dropped_confirmed_invite_sends_single_ack_then_bye_and_reacks_2xx(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn peer_without_tag_during_ack() -> crate::Result<()> {
+    use futures::FutureExt;
+    for cancel in [false, true] {
+        let mut call = super::test_forked_2xx_bye::Call::new().await?;
+        if cancel {
+            call.dialog.cancel().await?;
+        }
+        call.block().await;
+        call.deliver(call.answer(StatusCode::OK, "")).await;
+        assert!(call.pending.as_mut().now_or_never().is_none());
+        assert_eq!(call.owns(""), !cancel);
+        if cancel {
+            drop(call.pending);
+            for method in [Method::Invite, Method::Ack, Method::Bye] {
+                tokio::task::yield_now().await;
+                let Ok(crate::transport::TransportEvent::Incoming(SipMessage::Request(req), _, _)) =
+                    call.out.try_recv()
+                else {
+                    panic!("missing {method}")
+                };
+                assert_eq!(req.method, method);
+            }
+            assert!(call.out.is_empty());
+        } else {
+            call.check_request(Method::Bye, "", 1, StatusCode::OK).await;
+            call.sent(Method::Invite).await;
+            call.pending.as_mut().now_or_never().unwrap()?;
+            call.sent(Method::Ack).await;
+            call.check_request(Method::Notify, "", 2, StatusCode::OK)
+                .await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_fork_forgets_early_tag_before_ack() -> crate::Result<()> {
+    use futures::FutureExt;
+    let mut call = super::test_forked_2xx_bye::Call::new().await?;
+    call.provisional(";tag=t").await;
+    call.deliver(call.answer(StatusCode::OK, "")).await;
+    call.pending.as_mut().now_or_never().unwrap()?;
+    assert!(call.owns("t") && call.owns(""));
+    // The first ACK fills the channel. The fork's ACK waits behind it.
+    call.deliver(call.answer(StatusCode::OK, ";tag=t")).await;
+    tokio::task::yield_now().await;
+    call.check_request(
+        Method::Bye,
+        ";tag=t",
+        1,
+        StatusCode::CallTransactionDoesNotExist,
+    )
+    .await;
+    assert!(call.dialog.state().is_confirmed());
+    call.sent(Method::Ack).await;
+    call.sent(Method::Ack).await;
+    call.sent(Method::Bye).await;
+    let dialog = call.dialog.clone();
+    let mut re = Box::pin(dialog.reinvite(None, Some(b"offer".to_vec())));
+    assert!(re.as_mut().now_or_never().is_none());
+    let req = call.sent(Method::Invite).await;
+    assert!(req.to_header()?.tag()?.is_none());
+    let mut answer = call.answer(StatusCode::OK, ";tag=new");
+    answer
+        .headers
+        .unique_push(Header::Via(req.via_header()?.clone()));
+    answer
+        .headers
+        .unique_push(Header::CSeq(req.cseq_header()?.clone()));
+    call.deliver(answer).await;
+    assert!(re.now_or_never().unwrap()?.is_some());
+    call.sent(Method::Ack).await;
+    assert!(call.owns("") && !call.owns("new"));
+    Ok(())
+}

@@ -252,7 +252,7 @@ pub(crate) fn write_display_name_addr(
 }
 
 pub fn parse_display_uri_params_str(s: &str) -> Result<(Option<String>, Uri, Vec<Param>), Error> {
-    let s = s.trim();
+    let s = s.trim_matches([' ', '\t']);
     if let Some(lt) = find_unquoted_lt(s)? {
         let display = validate_display_name(&s[..lt])?;
         let rest = &s[lt + 1..];
@@ -263,7 +263,7 @@ pub fn parse_display_uri_params_str(s: &str) -> Result<(Option<String>, Uri, Vec
         if uri_str.is_empty() || uri_str.chars().any(char::is_whitespace) {
             return Err(Error::ParseError("invalid URI in <>".into()));
         }
-        let after_gt = rest[gt + 1..].trim();
+        let after_gt = rest[gt + 1..].trim_matches([' ', '\t']);
         let params = if after_gt.is_empty() {
             vec![]
         } else {

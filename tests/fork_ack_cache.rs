@@ -173,3 +173,84 @@ async fn alternating_forks_keep_exact_acks_while_accepted() -> Result<()> {
 async fn alternating_forks_keep_exact_acks_after_owner_drops_transaction() -> Result<()> {
     alternating_forks(true).await
 }
+
+#[tokio::test]
+async fn peer_without_tag_keeps_ack_by_contact_and_route() -> Result<()> {
+    use rsipstack::transport::{
+        channel::ChannelConnection, SipAddr, SipConnection, TransportEvent,
+    };
+    use tokio::sync::mpsc::unbounded_channel;
+    for same_contact in [false, true] {
+        let endpoint = EndpointBuilder::new().build();
+        let mut peers = Vec::new();
+        for port in [5060, 5061] {
+            let (_, incoming) = unbounded_channel();
+            let (outgoing, rx) = unbounded_channel();
+            let addr = SipAddr::try_from(&rsipstack::sip::Uri::try_from(
+                format!("sip:127.0.0.1:{port}").as_str(),
+            )?)?;
+            let conn: SipConnection =
+                ChannelConnection::create_connection(incoming, outgoing, addr, None)
+                    .await?
+                    .into();
+            endpoint.inner.transport_layer.add_connection(conn.clone());
+            peers.push((conn, rx));
+        }
+        let invite:Request="INVITE sip:bob@127.0.0.1:5060 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK-null\r\nFrom: <sip:alice@example.org>;tag=o\r\nTo: <sip:bob@example.org>\r\nCall-ID: null\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n".try_into()?;
+        let key = TransactionKey::from_request(&invite, TransactionRole::Client)?;
+        let mut tx = Transaction::new_client(
+            key,
+            invite.clone(),
+            endpoint.inner.clone(),
+            Some(peers[0].0.clone()),
+        );
+        tx.send().await?;
+        peers[0].1.try_recv()?;
+        let mut original = [None, None];
+        let mut owner = Some(tx);
+        for dropped in [false, true] {
+            if dropped {
+                drop(owner.take());
+            }
+            for i in [0, 1, 0, 1] {
+                let port = 5060 + i;
+                let mut resp = endpoint.inner.make_response(&invite, StatusCode::OK, None);
+                resp.headers
+                    .unique_push(Header::To(invite.to_header()?.clone()));
+                let target = if same_contact { 5060 } else { port };
+                resp.headers.push(Header::Contact(
+                    format!("<sip:bob@127.0.0.1:{target}>").into(),
+                ));
+                if same_contact {
+                    resp.headers.push(Header::RecordRoute(
+                        format!("<sip:127.0.0.1:{port};lr>").into(),
+                    ));
+                }
+                let (conn, out) = &mut peers[i];
+                endpoint
+                    .inner
+                    .on_received_message(resp.clone().into(), conn.clone(), conn.get_addr())
+                    .await?;
+                if let Some(tx) = &mut owner {
+                    tx.receive().await.ok_or("transaction ended")?;
+                }
+                let TransportEvent::Incoming(SipMessage::Request(ack), _, _) = out.try_recv()?
+                else {
+                    panic!("ACK")
+                };
+                assert_eq!(ack.method, Method::Ack);
+                assert_eq!(ack.uri.to_string(), format!("sip:bob@127.0.0.1:{target}"));
+                assert_eq!(
+                    ack.route_header().map(|h| h.value()),
+                    resp.record_route_headers().first().map(|h| h.value())
+                );
+                assert_eq!(
+                    original[i].get_or_insert_with(|| ack.to_string()),
+                    &ack.to_string()
+                );
+            }
+        }
+        assert_ne!(original[0], original[1]);
+    }
+    Ok(())
+}

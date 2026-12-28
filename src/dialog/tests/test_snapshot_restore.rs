@@ -120,3 +120,49 @@ async fn snapshot_restore_still_skips_non_confirmed_states() -> crate::Result<()
     assert!(layer.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn peer_snapshot_without_tag() -> crate::Result<()> {
+    use crate::sip::{prelude::ToTypedHeader, HeadersExt, Method};
+    for role in [TransactionRole::Client, TransactionRole::Server] {
+        let layer = DialogLayer::new(EndpointBuilder::new().build().inner);
+        let mut stored = snapshot(role);
+        stored.id.remote_tag.clear();
+        match role {
+            TransactionRole::Client => stored.to = stored.to.with_tag("".into()),
+            TransactionRole::Server => stored.from = stored.from.with_tag("".into()),
+        }
+        let id = stored.id.clone();
+        assert!(layer.restore_from_snapshot(stored, unbounded_channel().0)?);
+        let Some(Dialog::Invite(dialog)) = layer.inner.match_request(&id) else {
+            panic!("restored peer")
+        };
+        let bye = dialog.inner.make_request_with_vias(
+            Method::Bye,
+            None,
+            vec![create_invite_request("a", "b", "c").via_header()?.typed()?],
+            None,
+            None,
+        )?;
+        assert!(bye.to_header()?.tag()?.is_none());
+        let mut incoming = bye.clone();
+        incoming
+            .headers
+            .unique_push(crate::sip::Header::From(bye.to_header()?.value().into()));
+        incoming
+            .headers
+            .unique_push(crate::sip::Header::To(bye.from_header()?.value().into()));
+        let key = crate::transaction::key::TransactionKey::from_request(
+            &incoming,
+            TransactionRole::Server,
+        )?;
+        let tx = crate::transaction::transaction::Transaction::new_server(
+            key,
+            incoming,
+            layer.endpoint.clone(),
+            None,
+        );
+        assert!(layer.match_dialog(&tx).is_some());
+    }
+    Ok(())
+}

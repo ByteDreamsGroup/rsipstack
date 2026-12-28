@@ -24,7 +24,8 @@ pub fn create_invite_request(from_tag: &str, to_tag: &str, call_id: &str) -> Req
                 .into(),
             CSeq::new("1 INVITE").into(),
             From::new(&format!("Alice <sip:alice@example.com>;tag={}", from_tag)).into(),
-            To::new(&format!("Bob <sip:bob@example.com>;tag={}", to_tag)).into(),
+            To::new(format!("Bob <sip:bob@example.com>;tag={}", to_tag).trim_end_matches(";tag="))
+                .into(),
             CallId::new(call_id).into(),
             Contact::new("<sip:alice@alice.example.com:5060>").into(),
             MaxForwards::new("70").into(),
@@ -51,7 +52,8 @@ fn create_response(status: StatusCode, from_tag: &str, to_tag: &str, call_id: &s
             Via::new("SIP/2.0/UDP alice.example.com:5060;branch=z9hG4bKnashds").into(),
             CSeq::new("1 INVITE").into(),
             From::new(&format!("Alice <sip:alice@example.com>;tag={}", from_tag)).into(),
-            To::new(&format!("Bob <sip:bob@example.com>;tag={}", to_tag)).into(),
+            To::new(format!("Bob <sip:bob@example.com>;tag={}", to_tag).trim_end_matches(";tag="))
+                .into(),
             CallId::new(call_id).into(),
             Contact::new("<sip:bob@bob.example.com:5060>").into(),
         ]
@@ -791,4 +793,75 @@ async fn test_info_answered_after_bye_does_not_notify_confirmed() -> crate::Resu
         DialogState::Terminated(_, TerminatedReason::UacBye)
     ));
     Ok(())
+}
+
+#[test]
+fn peer_tag_parameters() {
+    use crate::sip::{Header, SipMessage};
+    for (value, valid) in [
+        ("a/b:c", true),
+        ("abc==", true),
+        ("[::1]", true),
+        ("a%b", true),
+        ("a@b", true),
+        ("?", true),
+        ("", false),
+        ("x;tag=y", false),
+        ("\"x\"", false),
+        ("a b", false),
+        ("a,b", false),
+        ("a<b", false),
+        ("a>b", false),
+        ("a\\b", false),
+        ("x\u{b}", false),
+        ("x\u{a0}", false),
+        ("é", false),
+        ("\r0", false),
+    ] {
+        for name in ["From", "To"] {
+            let mut req = create_invite_request("local", "local", "tags");
+            let address = format!("<sip:peer@example.org>;tag={value}");
+            req.headers.unique_push(if name == "From" {
+                Header::From(address.into())
+            } else {
+                Header::To(address.into())
+            });
+            let parsed = SipMessage::try_from(req.to_string().as_str());
+            let result = parsed.ok().and_then(|msg| match msg {
+                SipMessage::Request(r) => DialogId::try_from((
+                    &r,
+                    if name == "From" {
+                        TransactionRole::Server
+                    } else {
+                        TransactionRole::Client
+                    },
+                ))
+                .ok(),
+                _ => None,
+            });
+            assert_eq!(
+                result.as_ref().map(|id| id.remote_tag.as_str()),
+                valid.then_some(value),
+                "{name} {value:?}"
+            );
+        }
+    }
+    for name in ["From", "To"] {
+        for extra in [";tag", ";tag;tag=t", ";tag=t;tag"] {
+            let mut req = create_invite_request("local", "local", "tags");
+            let address = format!("<sip:peer@example.org>{extra}");
+            req.headers.unique_push(if name == "From" {
+                Header::From(address.into())
+            } else {
+                Header::To(address.into())
+            });
+            assert!(DialogId::try_from((&req, TransactionRole::Server)).is_err());
+        }
+    }
+    for extra in ["From", "f", "To", "t"] {
+        let wire = format!("INVITE sip:a@example.org SIP/2.0\r\nFrom: <sip:b@example.org>\r\nTo: <sip:a@example.org>\r\n{extra}: <sip:b@example.org>;tag=hidden\r\nCall-ID: tags\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n");
+        let req = Request::try_from(wire.as_str()).unwrap();
+        let error = DialogId::try_from((&req, TransactionRole::Server)).unwrap_err();
+        assert!(!error.to_string().contains("hidden"));
+    }
 }

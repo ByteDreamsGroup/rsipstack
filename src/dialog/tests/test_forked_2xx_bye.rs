@@ -251,3 +251,288 @@ async fn test_forked_2xx_is_byed_without_touching_the_confirmed_dialog() -> crat
     token.cancel();
     Ok(())
 }
+
+use crate::dialog::{
+    dialog::DialogStateReceiver, invitation::InviteAsyncResult, invite_dialog::InviteDialog,
+};
+use crate::sip::{Header, Response, StatusCode};
+use crate::transport::{channel::ChannelConnection, SipConnection, TransportEvent};
+use futures::FutureExt;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+/// Poll the INVITE to the next read or blocked write. No timer driver runs.
+pub(super) struct Call {
+    pub layer: Arc<DialogLayer>,
+    pub dialog: InviteDialog,
+    pub states: DialogStateReceiver,
+    pub invite: Request,
+    pub conn: SipConnection,
+    pub pending: futures::future::BoxFuture<'static, InviteAsyncResult>,
+    pub out: mpsc::Receiver<TransportEvent>,
+}
+
+impl Call {
+    pub async fn new() -> crate::Result<Self> {
+        let endpoint = EndpointBuilder::new().build();
+        let (_, incoming) = unbounded_channel();
+        let (outgoing, mut out) = mpsc::channel(1);
+        let addr = "127.0.0.1:5060".parse::<std::net::SocketAddr>()?.into();
+        let conn: SipConnection =
+            ChannelConnection::create_connection_bounded(incoming, outgoing, addr, None)
+                .await?
+                .into();
+        endpoint.inner.transport_layer.add_transport(conn.clone());
+        endpoint.inner.transport_layer.add_connection(conn.clone());
+        let layer = Arc::new(DialogLayer::new(endpoint.inner));
+        let (sender, states) = unbounded_channel();
+        let (dialog, future) = layer.do_invite_future(
+            InviteOption {
+                caller: "sip:alice@127.0.0.1".try_into()?,
+                callee: "sip:bob@127.0.0.1:5060".try_into()?,
+                contact: "sip:alice@127.0.0.1:5060".try_into()?,
+                destination: Some(conn.get_addr().clone()),
+                credential: Some(crate::dialog::authenticate::Credential {
+                    username: "alice".into(),
+                    password: "secret".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            sender,
+        )?;
+        let mut pending = future.boxed();
+        assert!(pending.as_mut().now_or_never().is_none());
+        let TransportEvent::Incoming(SipMessage::Request(invite), _, _) = out.try_recv().unwrap()
+        else {
+            panic!("INVITE")
+        };
+        Ok(Self {
+            layer,
+            dialog,
+            states,
+            invite,
+            conn,
+            pending,
+            out,
+        })
+    }
+
+    pub fn answer(&self, status: StatusCode, tag: &str) -> Response {
+        let mut resp = self
+            .layer
+            .endpoint
+            .make_response(&self.invite, status, None);
+        resp.headers
+            .unique_push(Header::To(format!("<sip:bob@127.0.0.1>{tag}").into()));
+        resp.headers
+            .unique_push(Header::Contact("<sip:answered@127.0.0.1:5060>".into()));
+        resp
+    }
+
+    pub async fn deliver(&self, msg: impl Into<SipMessage>) {
+        self.layer
+            .endpoint
+            .on_received_message(msg.into(), self.conn.clone(), self.conn.get_addr())
+            .await
+            .unwrap();
+    }
+
+    pub async fn provisional(&mut self, tag: &str) {
+        self.deliver(self.answer(StatusCode::Ringing, tag)).await;
+        assert!(self.pending.as_mut().now_or_never().is_none());
+    }
+
+    pub fn owns(&self, tag: &str) -> bool {
+        let mut id = self.dialog.id();
+        id.remote_tag = tag.into();
+        self.layer.inner.match_request(&id).is_some()
+    }
+
+    pub async fn sent(&mut self, method: Method) -> Request {
+        tokio::task::yield_now().await;
+        let TransportEvent::Incoming(SipMessage::Request(req), _, _) = self.out.try_recv().unwrap()
+        else {
+            panic!("expected {method}")
+        };
+        assert_eq!(req.method, method);
+        req
+    }
+}
+
+#[tokio::test]
+async fn peer_fork_answers() -> crate::Result<()> {
+    for (first, second, cancel, missing) in [
+        (";tag=t;tag=x", ";tag=u", false, false),
+        (";tag=t;tag=x", ";tag=u", true, false),
+        ("", ";tag=u", false, false),
+        (";tag=t", "", false, false),
+        (";tag=t", ";tag=t", false, true),
+        ("", "", false, true),
+    ] {
+        let mut call = Call::new().await?;
+        if cancel {
+            call.dialog.cancel().await?;
+        }
+        let mut a = call.answer(StatusCode::OK, first);
+        if missing {
+            a.headers.retain(|h| !matches!(h, Header::Contact(_)));
+        }
+        call.deliver(a.clone()).await;
+        let result = call
+            .pending
+            .as_mut()
+            .now_or_never()
+            .expect("final response");
+        let error = missing || first.contains(";tag=x");
+        assert_eq!(result.is_err(), error);
+        if error {
+            use crate::dialog::dialog::{DialogState, TerminatedReason};
+            assert!(matches!(
+                (cancel, call.dialog.state()),
+                (
+                    true,
+                    DialogState::Terminated(_, TerminatedReason::UacCancel)
+                ) | (
+                    false,
+                    DialogState::Terminated(_, TerminatedReason::UacOther(StatusCode::BadRequest))
+                )
+            ));
+        }
+        if !error {
+            assert_eq!(
+                call.dialog.id().remote_tag,
+                first.trim_start_matches(";tag=")
+            );
+        }
+        if !missing {
+            call.sent(Method::Ack).await;
+            if error {
+                assert!(call
+                    .sent(Method::Bye)
+                    .await
+                    .to_header()?
+                    .value()
+                    .ends_with(first));
+            }
+            call.deliver(a).await;
+            call.sent(Method::Ack).await;
+        } else {
+            assert!(call.out.is_empty() && !call.owns(""));
+        }
+        let mut b = call.answer(StatusCode::OK, second);
+        b.headers
+            .push(Header::RecordRoute("<sip:proxy@127.0.0.1:5060;lr>".into()));
+        call.deliver(b.clone()).await;
+        call.sent(Method::Ack).await;
+        let bye = call.sent(Method::Bye).await;
+        assert_eq!(bye.to_header()?.value(), b.to_header()?.value());
+        assert_eq!(
+            bye.route_header().unwrap().value(),
+            "<sip:proxy@127.0.0.1:5060;lr>"
+        );
+        call.deliver(b).await;
+        call.sent(Method::Ack).await;
+        tokio::task::yield_now().await;
+        assert!(call.out.is_empty());
+    }
+    Ok(())
+}
+
+impl Call {
+    pub async fn incoming(
+        &self,
+        method: Method,
+        tag: &str,
+        seq: u32,
+    ) -> (
+        crate::transaction::transaction::Transaction,
+        mpsc::UnboundedReceiver<TransportEvent>,
+    ) {
+        use crate::transaction::{
+            key::{TransactionKey, TransactionRole},
+            transaction::Transaction,
+        };
+        let (conn, out) = super::test_target_refresh::channel().await;
+        let mut req = self.invite.clone();
+        req.headers
+            .unique_push(Header::From(format!("<sip:bob@127.0.0.1>{tag}").into()));
+        req.headers.unique_push(Header::To(
+            self.invite.from_header().unwrap().value().into(),
+        ));
+        req.headers
+            .unique_push(Header::CSeq(format!("{seq} {method}").into()));
+        req.headers
+            .unique_push(Header::Contact("<sip:ringing@127.0.0.1:5060>".into()));
+        req.method = method;
+        let key = TransactionKey::from_request(&req, TransactionRole::Server).unwrap();
+        let mut tx = Transaction::new_server(key, req, self.layer.endpoint.clone(), Some(conn));
+        let id = DialogId::try_from(&tx).unwrap();
+        self.layer.inner.admit_invite_request(&id, seq, &mut tx);
+        (tx, out)
+    }
+
+    pub async fn check_request(
+        &mut self,
+        method: Method,
+        tag: &str,
+        seq: u32,
+        expected: StatusCode,
+    ) {
+        let (mut tx, mut out) = self.incoming(method, tag, seq).await;
+        if let Some(mut dialog) = self.layer.match_dialog(&tx) {
+            let mut handle = Box::pin(dialog.handle(&mut tx));
+            if let Some(result) = handle.as_mut().now_or_never() {
+                result.unwrap();
+            } else {
+                self.reply_event().await;
+                handle.await.unwrap();
+            }
+        } else {
+            tx.reply(StatusCode::CallTransactionDoesNotExist)
+                .await
+                .unwrap();
+        }
+        let TransportEvent::Incoming(SipMessage::Response(r), _, _) = out.try_recv().unwrap()
+        else {
+            panic!("response")
+        };
+        assert_eq!(r.status_code, expected);
+    }
+
+    pub async fn reply_event(&mut self) {
+        use crate::dialog::dialog::DialogState;
+        while let Ok(event) = self.states.try_recv() {
+            if let DialogState::Updated(_, _, h)
+            | DialogState::Notify(_, _, h)
+            | DialogState::Options(_, _, h) = event
+            {
+                h.reply(StatusCode::OK).await.unwrap();
+                return;
+            }
+        }
+        panic!("missing application request");
+    }
+
+    pub async fn block(&self) {
+        self.conn
+            .send(self.invite.clone().into(), None)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn peer_answer_after_early_bye() -> crate::Result<()> {
+    let mut call = Call::new().await?;
+    call.provisional(";tag=t").await;
+    call.check_request(Method::Bye, ";tag=t", 1, StatusCode::OK)
+        .await;
+    call.deliver(call.answer(StatusCode::OK, "")).await;
+    call.pending.as_mut().now_or_never().unwrap()?;
+    assert!(!call.owns(""));
+    call.sent(Method::Ack).await;
+    let bye = call.sent(Method::Bye).await;
+    assert!(bye.to_header()?.tag()?.is_none());
+    Ok(())
+}

@@ -82,7 +82,7 @@ pub(crate) fn parse_message_head(data: &[u8]) -> Result<(SipMessage, usize), Err
                     );
                 }
                 val.push(' ');
-                val.push_str(line.trim());
+                val.push_str(line.trim_matches([' ', '\t']));
             }
             continue;
         }
@@ -93,7 +93,7 @@ pub(crate) fn parse_message_head(data: &[u8]) -> Result<(SipMessage, usize), Err
 
         if let Some(colon) = line.find(':') {
             let name = line[..colon].trim().to_string();
-            let val = line[colon + 1..].trim().to_string();
+            let val = line[colon + 1..].trim_matches([' ', '\t']).to_string();
             pending = Some((name, val));
         }
     }

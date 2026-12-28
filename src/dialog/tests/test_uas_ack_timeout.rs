@@ -1148,3 +1148,158 @@ async fn test_cancel_on_a_server_dialog_fails() -> crate::Result<()> {
     token.cancel();
     Ok(())
 }
+
+#[tokio::test]
+async fn peer_without_from_tag() -> crate::Result<()> {
+    use crate::dialog::reinvite::{AckBody, InviteAnswerHandler, ReinviteOptions};
+    use crate::sip::{Header, Request, Response, StatusCode};
+    use crate::transaction::{
+        key::{TransactionKey, TransactionRole},
+        transaction::{Transaction, TransactionEvent},
+        TransactionTimer,
+    };
+    use crate::transport::TransportEvent;
+    use futures::FutureExt;
+
+    struct Answer;
+    #[async_trait::async_trait]
+    impl InviteAnswerHandler for Answer {
+        async fn answer(&self, _: Response) -> crate::Result<AckBody> {
+            Ok(AckBody::sdp(b"answer".to_vec()))
+        }
+        fn fallback_answer(&self, _: &Response) -> AckBody {
+            panic!("answer failed")
+        }
+    }
+    for timeout in [true, false] {
+        let ep = EndpointBuilder::new().build();
+        let (conn, mut out) = super::test_target_refresh::channel().await;
+        ep.inner.transport_layer.add_transport(conn.clone());
+        ep.inner.transport_layer.add_connection(conn.clone());
+        let layer = DialogLayer::new(ep.inner.clone());
+        let (sender, mut states) = unbounded_channel();
+        let mut req = super::test_dialog_states::create_invite_request("unused", "", CALL_ID);
+        req.headers
+            .unique_push(Header::From("<sip:alice@127.0.0.1>".into()));
+        req.headers
+            .unique_push(Header::Contact("<sip:alice@127.0.0.1:5060>".into()));
+        let server = |req: Request| {
+            Transaction::new_server(
+                TransactionKey::from_request(&req, TransactionRole::Server).unwrap(),
+                req,
+                ep.inner.clone(),
+                Some(conn.clone()),
+            )
+        };
+        let mut tx = server(req.clone());
+        let mut dialog = layer.get_or_create_server_invite(&tx, sender, None, None)?;
+        assert!(dialog.id().remote_tag.is_empty());
+        dialog.accept(None, None)?;
+        req.headers.unique_push(Header::To(
+            format!("<sip:bob@example.com>;tag={}", dialog.id().local_tag).into(),
+        ));
+        for seq in 1..=2 {
+            if seq == 2 {
+                req.headers.unique_push(Header::CSeq("2 INVITE".into()));
+                req.headers
+                    .unique_push(Header::Via("SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKr2".into()));
+                tx = server(req.clone());
+                assert!(layer.match_dialog(&tx).is_some());
+            }
+            let events = tx.tu_sender.clone();
+            let key = tx.key.clone();
+            let mut serving = Box::pin(dialog.handle(&mut tx));
+            assert!(serving.as_mut().now_or_never().is_none());
+            if seq == 2 {
+                loop {
+                    if let DialogState::Updated(_, _, handle) = states.try_recv().unwrap() {
+                        handle.reply(StatusCode::OK).await.unwrap();
+                        break;
+                    }
+                }
+                assert!(serving.as_mut().now_or_never().is_none());
+            }
+            let TransportEvent::Incoming(SipMessage::Response(ok), _, _) = out.try_recv().unwrap()
+            else {
+                panic!("expected 200")
+            };
+            assert_eq!(ok.status_code, StatusCode::OK);
+            if timeout {
+                events.send(TransactionEvent::Timer(TransactionTimer::TimerL(key)))?;
+                let _ = serving.as_mut().now_or_never();
+                let TransportEvent::Incoming(SipMessage::Request(bye), _, _) =
+                    out.try_recv().unwrap()
+                else {
+                    panic!("timeout BYE")
+                };
+                assert_eq!(bye.method, Method::Bye);
+                assert!(bye.to_header()?.tag()?.is_none());
+                break;
+            }
+            let mut ack = req.clone();
+            ack.method = Method::Ack;
+            ack.headers
+                .unique_push(Header::CSeq(format!("{seq} ACK").into()));
+            ack.headers.unique_push(Header::Via(
+                format!("SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKack{seq}").into(),
+            ));
+            ep.inner
+                .on_received_message(ack.into(), conn.clone(), conn.get_addr())
+                .await?;
+            serving.now_or_never().expect("ACK delivery")?;
+            assert!(dialog.state().is_confirmed());
+        }
+        if timeout {
+            continue;
+        }
+        for offer in [true, false] {
+            let prepared = dialog.prepare_reinvite(None, offer.then(|| b"offer".to_vec()))?;
+            let mut options = ReinviteOptions::default();
+            if !offer {
+                options.answer_handler = Some(Arc::new(Answer));
+            }
+            let mut sending = Box::pin(dialog.send_reinvite(prepared, options));
+            assert!(sending.as_mut().now_or_never().is_none());
+            let TransportEvent::Incoming(SipMessage::Request(invite), _, _) =
+                out.recv().await.unwrap()
+            else {
+                panic!("re-INVITE")
+            };
+            assert!(invite.to_header()?.tag()?.is_none());
+            let mut ok = ep.inner.make_response(&invite, StatusCode::OK, None);
+            ok.headers.unique_push(Header::To(
+                if offer {
+                    "<sip:alice@127.0.0.1>;tag=x"
+                } else {
+                    "<sip:alice@127.0.0.1>"
+                }
+                .into(),
+            ));
+            ok.headers
+                .unique_push(Header::Contact(req.contact_header()?.clone()));
+            ok.body = b"offer".to_vec();
+            ep.inner
+                .on_received_message(ok.into(), conn.clone(), conn.get_addr())
+                .await?;
+            tokio::task::yield_now().await;
+            assert!(sending
+                .now_or_never()
+                .expect("response delivered")?
+                .is_some());
+            let TransportEvent::Incoming(SipMessage::Request(ack), _, _) = out.try_recv().unwrap()
+            else {
+                panic!("ACK")
+            };
+            assert_eq!(ack.method, Method::Ack);
+            if !offer {
+                assert_eq!(ack.body, b"answer");
+            }
+        }
+        req.method = Method::Bye;
+        req.headers.unique_push(Header::CSeq("3 BYE".into()));
+        let mut tx = server(req);
+        layer.match_dialog(&tx).unwrap().handle(&mut tx).await?;
+        assert!(dialog.state().is_terminated());
+    }
+    Ok(())
+}

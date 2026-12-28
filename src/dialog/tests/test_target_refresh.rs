@@ -933,7 +933,7 @@ async fn first_subscribe_accepts_tagged_response_and_challenge() {
         );
         assert_eq!(dlg.inner.remote_uri.lock().to_string(), NEW);
 
-        dlg.inner.update_remote_tag("bob").unwrap();
+        dlg.inner.update_peer(|id, seq| id.hear("bob", seq));
         let peer = async {
             let TransportEvent::Incoming(SipMessage::Request(request), _, _) =
                 out.recv().await.unwrap()
@@ -962,4 +962,57 @@ async fn first_subscribe_accepts_tagged_response_and_challenge() {
         assert_eq!(dlg.id().remote_tag, "bob");
         assert_eq!(dlg.inner.remote_uri.lock().to_string(), NEW);
     }
+}
+
+#[tokio::test]
+async fn peer_sequences_follow_the_answering_branch() -> crate::Result<()> {
+    use futures::FutureExt;
+    for retry in [false, true] {
+        let mut call = super::test_forked_2xx_bye::Call::new().await?;
+        call.provisional(";tag=t").await;
+        let (mut tx, _out) = call.incoming(Method::Update, ";tag=t", 90).await;
+        let mut dialog = call.layer.match_dialog(&tx).unwrap();
+        let mut update = Box::pin(dialog.handle(&mut tx));
+        assert!(update.as_mut().now_or_never().is_none());
+        if retry {
+            call.block().await;
+            let mut challenge = call.answer(StatusCode::ProxyAuthenticationRequired, ";tag=proxy");
+            challenge.headers.push(Header::ProxyAuthenticate(
+                r#"Digest realm="example.com", nonce="nonce", algorithm=MD5"#.into(),
+            ));
+            call.deliver(challenge).await;
+            assert!(call.pending.as_mut().now_or_never().is_none());
+            assert!(!call.owns("") && !call.owns("t"));
+            call.sent(Method::Invite).await;
+            assert!(call.pending.as_mut().now_or_never().is_none());
+            call.sent(Method::Ack).await;
+            assert!(!call.owns("") && !call.owns("t"));
+            assert!(call.pending.as_mut().now_or_never().is_none());
+            call.invite = call.sent(Method::Invite).await;
+        }
+        let tag = if retry { "" } else { ";tag=u" };
+        call.deliver(call.answer(StatusCode::OK, tag)).await;
+        call.pending.as_mut().now_or_never().unwrap()?;
+        call.sent(Method::Ack).await;
+        call.reply_event().await;
+        update.await?;
+        assert_eq!(call.dialog.snapshot().remote_uri.user(), Some("answered"));
+        call.check_request(Method::Bye, tag, 1, StatusCode::OK)
+            .await;
+    }
+    let mut call = super::test_forked_2xx_bye::Call::new().await?;
+    call.provisional(";tag=t").await;
+    call.check_request(Method::Options, ";tag=t", 90, StatusCode::OK)
+        .await;
+    call.provisional(";tag=u").await;
+    call.deliver(call.answer(StatusCode::OK, ";tag=t")).await;
+    call.pending.as_mut().now_or_never().unwrap()?;
+    call.check_request(
+        Method::Update,
+        ";tag=t",
+        89,
+        StatusCode::ServerInternalError,
+    )
+    .await;
+    Ok(())
 }
