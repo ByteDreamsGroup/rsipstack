@@ -51,9 +51,8 @@ pub(crate) fn content_length(headers: &Headers) -> Result<Option<usize>, Error> 
     Ok(length)
 }
 
-/// Parse only the start line and headers, never an incomplete body. UDP may use
-/// these headers to answer a framing error; they must not reach the application.
-pub(crate) fn parse_message_head(data: &[u8]) -> Result<(SipMessage, usize), Error> {
+/// Read the header block for stream framing before validating the message.
+pub(crate) fn parse_headers(data: &[u8]) -> Result<(&str, Headers, usize), Error> {
     let sep = find_double_crlf(data)
         .ok_or_else(|| Error::ParseError("SIP message: missing \\r\\n\\r\\n separator".into()))?;
 
@@ -102,6 +101,13 @@ pub(crate) fn parse_message_head(data: &[u8]) -> Result<(SipMessage, usize), Err
         headers.push(make_header(&name, val));
     }
 
+    Ok((start_line, headers, body_start))
+}
+
+/// Parse only the start line and headers, never an incomplete body. UDP may use
+/// these headers to answer a framing error; they must not reach the application.
+pub(crate) fn parse_message_head(data: &[u8]) -> Result<(SipMessage, usize), Error> {
+    let (start_line, headers, body_start) = parse_headers(data)?;
     let start_str = core::str::from_utf8(start_line.as_bytes())
         .map_err(|_| Error::ParseError("SIP start line: invalid UTF-8".into()))?;
 

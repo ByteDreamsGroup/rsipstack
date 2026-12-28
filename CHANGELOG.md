@@ -2,6 +2,7 @@
 
 ## 0.8.13
 
+- A refused SIP message with a valid Content-Length no longer closes the stream (RFC 3261 §18.3).
 - Server transactions no longer wait indefinitely when a queued final response fails to send.
 - Typed `Session-Expires` and `Min-SE` headers (RFC 4028) expose the session
   interval, the optional refresher on `Session-Expires` and other parameters.

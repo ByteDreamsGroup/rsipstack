@@ -275,3 +275,53 @@ async fn udp_malformed_cancel_never_gets_stateless_response() {
     )
     .await;
 }
+
+pub(crate) fn refused_then_good() -> Vec<u8> {
+    let request = String::from_utf8(packet(false, "Content-Length: 3\r\n", b"bad")).unwrap();
+    let response = String::from_utf8(packet(true, "Content-Length: 0\r\n", b"")).unwrap();
+    [
+        request.replace("1 INVITE", "1 BYE"),
+        response.replace("To: ", "To: \""),
+        request.replacen("SIP/2.0", "SIP/7.0", 1),
+        request
+            .replace("Content-Length", "X-SomeTag=3; etc\r\nContent-Length")
+            .replace("bad", "yes"),
+    ]
+    .concat()
+    .into_bytes()
+}
+
+#[test]
+fn stream_skips_refused_messages() {
+    let mut bytes = BytesMut::from(refused_then_good().as_slice());
+    let Some(SipCodecType::Message(message)) = SipCodec::new().decode(&mut bytes).unwrap() else {
+        panic!("missing request")
+    };
+    assert_eq!(body(message), b"yes");
+    assert!(bytes.is_empty());
+}
+
+#[tokio::test]
+async fn stream_skips_missing_via() -> crate::Result<()> {
+    use crate::transport::stream::StreamConnectionInner;
+    use tokio::io::AsyncWriteExt;
+    let (addr, conn) = super::test_stream_write::test_connection().await?;
+    let (socket, mut peer) = tokio::io::duplex(1024);
+    let (read, write) = tokio::io::split(socket);
+    let stream = StreamConnectionInner::new(addr.clone(), addr, read, write);
+    let (sender, mut events) = unbounded_channel();
+    let good = packet(false, "Content-Length: 3\r\n", b"yes");
+    let missing = String::from_utf8(packet(false, "Content-Length: 0\r\n", b""))
+        .unwrap()
+        .replace("Via:", "X-Via:");
+    peer.write_all(missing.as_bytes()).await?;
+    peer.write_all(&good).await?;
+    peer.shutdown().await?;
+    stream.serve_loop(sender, conn, Duration::ZERO).await?;
+    let TransportEvent::Incoming(message, _, _) = events.try_recv().unwrap() else {
+        panic!("missing request")
+    };
+    assert_eq!(body(message), b"yes");
+    assert!(events.try_recv().is_err());
+    Ok(())
+}

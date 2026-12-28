@@ -1,5 +1,5 @@
 use crate::platform::sync::Mutex as SyncMutex;
-use crate::sip::prelude::{HasHeaders, HeadersExt};
+use crate::sip::prelude::HeadersExt;
 use crate::sip::SipMessage;
 use crate::{
     transport::{
@@ -65,42 +65,42 @@ impl Decoder for SipCodec {
     type Error = crate::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
-        if src.len() >= 4 && &src[0..4] == KEEPALIVE_REQUEST {
-            src.advance(4);
-            return Ok(Some(SipCodecType::KeepaliveRequest));
-        }
+        loop {
+            if src.len() >= 4 && &src[0..4] == KEEPALIVE_REQUEST {
+                src.advance(4);
+                return Ok(Some(SipCodecType::KeepaliveRequest));
+            }
 
-        if src.len() >= 2 && &src[0..2] == KEEPALIVE_RESPONSE {
-            src.advance(2);
-            return Ok(Some(SipCodecType::KeepaliveResponse));
-        }
+            if src.len() >= 2 && &src[0..2] == KEEPALIVE_RESPONSE {
+                src.advance(2);
+                return Ok(Some(SipCodecType::KeepaliveResponse));
+            }
 
-        if let Some(headers_end) = memmem::find(src, b"\r\n\r\n") {
-            let (mut message, body_start) =
-                crate::sip::parser::parse_message_head(&src[..headers_end + 4])?;
-            let content_length = crate::sip::parser::content_length(message.headers())?
-                .ok_or_else(|| {
+            let Some(headers_end) = memmem::find(src, b"\r\n\r\n") else {
+                if src.len() > MAX_SIP_MESSAGE_SIZE {
+                    return Err(crate::Error::Error("SIP message too large".to_string()));
+                }
+                return Ok(None);
+            };
+            let (_, headers, body_start) =
+                crate::sip::parser::parse_headers(&src[..headers_end + 4])?;
+            let content_length =
+                crate::sip::parser::content_length(&headers)?.ok_or_else(|| {
                     crate::Error::Error("Missing Content-Length on SIP stream".into())
                 })?;
             let total_len = body_start
                 .checked_add(content_length)
                 .filter(|len| *len <= MAX_SIP_MESSAGE_SIZE)
                 .ok_or_else(|| crate::Error::Error("SIP message too large".into()))?;
-            if src.len() >= total_len {
-                let msg_data = src.split_to(total_len);
-                let body = msg_data[body_start..].to_vec();
-                match &mut message {
-                    SipMessage::Request(r) => r.body = body,
-                    SipMessage::Response(r) => r.body = body,
-                }
-                return Ok(Some(SipCodecType::Message(message)));
+            if src.len() < total_len {
+                return Ok(None);
+            }
+            let frame = src.split_to(total_len);
+            match crate::sip::parser::parse_message(&frame) {
+                Ok(message) => return Ok(Some(SipCodecType::Message(message))),
+                Err(e) => warn!(error = ?e, "Error parsing SIP message"),
             }
         }
-
-        if src.len() > MAX_SIP_MESSAGE_SIZE {
-            return Err(crate::Error::Error("SIP message too large".to_string()));
-        }
-        Ok(None)
     }
 }
 
@@ -302,11 +302,17 @@ where
                             SipCodecType::Message(sip_msg) => {
                                 info!(src = %remote_addr, raw_message = ?sip_msg.to_string(), "received message");
                                 let remote_socket_addr = remote_addr.get_socketaddr()?;
-                                let sip_msg = SipConnection::update_msg_received(
+                                let sip_msg = match SipConnection::update_msg_received(
                                     sip_msg,
                                     remote_socket_addr,
                                     remote_addr.r#type.unwrap_or_default(),
-                                )?;
+                                ) {
+                                    Ok(msg) => msg,
+                                    Err(e) => {
+                                        warn!(error = ?e, "Error updating received SIP message");
+                                        continue;
+                                    }
+                                };
 
                                 if let Err(e) = sender.send(TransportEvent::Incoming(
                                     sip_msg,

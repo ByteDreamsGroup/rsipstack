@@ -13,7 +13,6 @@
 //! `l:` honoured), messages coalesced or split across reads.
 
 use crate::platform::CancellationToken;
-use crate::sip::HasHeaders;
 use crate::sip::{SipMessage, Transport};
 use crate::transport::connection::{TransportEvent, TransportSender};
 use crate::transport::connection::{KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE};
@@ -176,13 +175,20 @@ impl PlatformTlsConnection {
                         buffer.drain(..KEEPALIVE_RESPONSE.len());
                     }
                     Some(Frame::Message(len)) => {
-                        let msg = SipMessage::try_from(&buffer[..len])?;
-                        buffer.drain(..len);
-                        let msg = SipConnection::update_msg_received(
-                            msg,
-                            remote_socket_addr,
-                            self.transport,
-                        )?;
+                        let parsed = SipMessage::try_from(buffer.drain(..len).as_slice());
+                        let msg = match parsed.map_err(Error::from).and_then(|msg| {
+                            SipConnection::update_msg_received(
+                                msg,
+                                remote_socket_addr,
+                                self.transport,
+                            )
+                        }) {
+                            Ok(msg) => msg,
+                            Err(e) => {
+                                tracing::warn!(error = ?e, "Error receiving SIP message");
+                                continue;
+                            }
+                        };
                         if let Err(e) = sender.send(TransportEvent::Incoming(
                             msg,
                             connection.clone(),
@@ -249,8 +255,8 @@ fn frame(buf: &[u8]) -> Result<Option<Frame>> {
         }
         return Ok(None);
     };
-    let (message, body_start) = crate::sip::parser::parse_message_head(&buf[..headers_end + 4])?;
-    let content_length = crate::sip::parser::content_length(message.headers())?
+    let (_, headers, body_start) = crate::sip::parser::parse_headers(&buf[..headers_end + 4])?;
+    let content_length = crate::sip::parser::content_length(&headers)?
         .ok_or_else(|| Error::Error("Missing Content-Length on SIP stream".into()))?;
     let total = body_start
         .checked_add(content_length)
@@ -432,6 +438,33 @@ mod tcp_connector_tests {
         fn local_addr(&self) -> Result<SocketAddr> {
             Ok(self.local)
         }
+    }
+
+    #[tokio::test]
+    async fn platform_stream_skips_refused_messages() -> Result<()> {
+        use crate::transport::tests::test_message_framing::refused_then_good;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let target = SipAddr::from(listener.local_addr()?);
+        let conn = PlatformTlsConnection::connect_with(
+            Arc::new(TcpConnector),
+            Transport::Tcp,
+            &target,
+            None,
+            None,
+        )
+        .await?;
+        let (mut peer, _) = listener.accept().await?;
+        peer.write_all(&refused_then_good()).await?;
+        peer.shutdown().await?;
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        conn.serve_loop(sender).await?;
+        let TransportEvent::Incoming(SipMessage::Request(req), _, _) = events.try_recv().unwrap()
+        else {
+            panic!("missing request")
+        };
+        assert_eq!(req.body, b"yes");
+        assert!(events.try_recv().is_err());
+        Ok(())
     }
 
     #[tokio::test]

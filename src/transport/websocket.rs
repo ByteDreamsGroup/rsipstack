@@ -368,11 +368,17 @@ impl StreamConnection for WebSocketConnection {
                     match SipMessage::try_from(text.as_str()) {
                         Ok(sip_msg) => {
                             let remote_socket_addr = remote_addr.get_socketaddr()?;
-                            let sip_msg = SipConnection::update_msg_received(
+                            let sip_msg = match SipConnection::update_msg_received(
                                 sip_msg,
                                 remote_socket_addr,
                                 remote_addr.r#type.unwrap_or_default(),
-                            )?;
+                            ) {
+                                Ok(msg) => msg,
+                                Err(e) => {
+                                    warn!(error = ?e, "Error updating received SIP message");
+                                    continue;
+                                }
+                            };
 
                             if let Err(e) = sender.send(TransportEvent::Incoming(
                                 sip_msg,
