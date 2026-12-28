@@ -589,7 +589,7 @@ impl EndpointInner {
             msg
         };
 
-        let (msg, connection) = if let Some(tu) = self.transactions.get(&key) {
+        let (msg, connection, send_error) = if let Some(tu) = self.transactions.get(&key) {
             if let (Some(time), Some(receipts)) = (received_at, self.receipt_times.get(&key)) {
                 receipts.record(&msg, time);
             }
@@ -604,17 +604,22 @@ impl EndpointInner {
             }
             match tu.send(TransactionEvent::Received(msg, Some(connection))) {
                 Ok(()) => return Ok(()),
-                Err(error::SendError(TransactionEvent::Received(msg, Some(connection)))) => {
-                    (msg, connection)
+                Err(err) => {
+                    let reason = err.to_string();
+                    let TransactionEvent::Received(msg, Some(connection)) = err.0 else {
+                        unreachable!();
+                    };
+                    (msg, connection, Some(reason))
                 }
-                Err(_) => unreachable!(),
             }
         } else {
-            (msg, connection)
+            (msg, connection, None)
         };
-        let request = match msg {
-            SipMessage::Request(req) => req,
-            SipMessage::Response(resp) => {
+        let (request, send_error) = match (msg, send_error) {
+            (SipMessage::Request(req), err) if req.method != crate::sip::Method::Ack => (req, err),
+            (_, Some(reason)) => return Err(Error::TransactionError(reason, key)),
+            (SipMessage::Request(_), None) => return Ok(()),
+            (SipMessage::Response(resp), None) => {
                 if resp.cseq_header()?.method()? != crate::sip::Method::Cancel {
                     debug!(%key, response = %resp, "the transaction does not exist");
                 }
@@ -622,19 +627,22 @@ impl EndpointInner {
             }
         };
 
-        match request.method {
-            crate::sip::Method::Cancel => {
-                let message = self.finished_transactions.get(&key).flatten();
-                let response = Self::final_response(message.as_ref());
-                return self.reply_cancel(&request, response, &connection).await;
-            }
-            crate::sip::Method::Ack => return Ok(()),
-            _ => {}
-        }
-
         // The transaction may have ended since the first lookup, even during tu.send.
-        if let Some(response) = self.finished_transactions.get(&key).flatten() {
-            return self.repeat_response(&request, response, &connection).await;
+        if let Some(message) = self.finished_transactions.get(&key).flatten() {
+            if request.method != crate::sip::Method::Cancel {
+                return self.repeat_response(&request, message, &connection).await;
+            }
+            if let Some(response) = Self::final_response(Some(&message)) {
+                return self
+                    .reply_cancel(&request, Some(response), &connection)
+                    .await;
+            }
+        }
+        if let Some(reason) = send_error {
+            return Err(Error::TransactionError(reason, key));
+        }
+        if request.method == crate::sip::Method::Cancel {
+            return self.reply_cancel(&request, None, &connection).await;
         }
 
         let mut tx =
