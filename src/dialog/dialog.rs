@@ -440,8 +440,8 @@ pub struct DialogInner {
     pub(super) cancel_headers: Mutex<Option<Vec<Header>>>,
     pub(super) initial_ack: Mutex<Option<Arc<InviteAck>>>,
     pub(super) reinvite_ack: Mutex<Option<Arc<InviteAck>>>,
-    /// Our BYE was handed to its transaction, which ends the session (RFC 3261
-    /// §15.1.1). The dialog stays `Confirmed` until the BYE is answered.
+    /// Local teardown has claimed the BYE, possibly before the transaction
+    /// starts. The guard ends the dialog when the attempt finishes.
     bye_sent: AtomicBool,
 }
 
@@ -2120,13 +2120,13 @@ impl DialogInner {
     ) -> Result<Option<Response>> {
         use crate::platform::{select2, Either};
 
-        // Timers stop with the endpoint, including while an earlier request
-        // still holds the send queue.
+        // Poll the queue and send first so shutdown still allows an immediate
+        // BYE, but never waits for the queue or a response once timers stop.
         let shutdown = self.endpoint_inner.cancel_token.cancelled();
         let mut shutdown = core::pin::pin!(shutdown);
-        let guard = match select2(&mut shutdown, core::pin::pin!(self.outgoing.lock())).await {
-            Either::A(()) => None,
-            Either::B(guard) => Some(guard),
+        let guard = match select2(core::pin::pin!(self.outgoing.lock()), &mut shutdown).await {
+            Either::A(guard) => Some(guard),
+            Either::B(()) => None,
         };
         let stopped = || crate::Error::Error("endpoint shut down during BYE".into());
         let (_claim, request) = {
@@ -2150,9 +2150,9 @@ impl DialogInner {
             }
         };
         let sending = self.send_dialog_request(request?, None, guard, None);
-        match select2(shutdown, core::pin::pin!(sending)).await {
-            Either::A(()) => Err(stopped()),
-            Either::B(result) => result,
+        match select2(core::pin::pin!(sending), shutdown).await {
+            Either::A(result) => result,
+            Either::B(()) => Err(stopped()),
         }
     }
 

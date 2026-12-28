@@ -892,6 +892,15 @@ async fn bye_through_request_returns_481_and_ends_the_dialog() {
 }
 
 #[tokio::test]
+async fn bye_writes_after_shutdown_when_the_send_queue_is_free() {
+    let mut f = Fixture::new(TransactionRole::Client).await;
+    f.dialog.inner.endpoint_inner.cancel_token.cancel();
+    assert!(f.dialog.bye().await.is_err());
+    f.next_request(Method::Bye);
+    assert!(f.wire.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn shutdown_ends_a_bye_waiting_in_the_send_queue() {
     let mut f = Fixture::new(TransactionRole::Client).await;
     let dialog = f.dialog.clone();
