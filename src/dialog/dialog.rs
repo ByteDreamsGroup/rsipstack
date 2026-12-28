@@ -1752,7 +1752,7 @@ impl DialogInner {
                             if abort_on_terminated {
                                 match self.register_active_client_tx(&tx) {
                                     Some(guard) => _active_tx_guard = Some(guard),
-                                    None => break,
+                                    None => return Ok(None),
                                 }
                             }
                             tx.defer_success_ack =

@@ -940,9 +940,8 @@ impl InviteDialog {
 
     /// Handle an incoming transaction routed to this dialog.
     ///
-    /// A request that arrives behind the ACK for the 2xx waits until the
-    /// `handle()` of the initial INVITE has taken that ACK, so the application
-    /// must drive the two concurrently.
+    /// A request that arrives behind the ACK for the 2xx confirms the dialog
+    /// first, even if the `handle()` of the initial INVITE has yet to run.
     pub async fn handle(&mut self, tx: &mut Transaction) -> Result<()> {
         trace!(
             id = %self.id(),
@@ -1059,11 +1058,13 @@ impl InviteDialog {
             // Re-INVITE and overlapping INVITE admission.
             Method::Invite => match &state {
                 DialogState::WaitAck(_, invite_2xx)
-                    if !invite_2xx.body.is_empty()
+                    if !tx.overlaps_invite
+                        && !invite_2xx.body.is_empty()
                         && self.inner.initial_request.lock().body.is_empty() =>
                 {
                     // RFC 5407 §3.1.5: if our initial 2xx carried an SDP offer
                     // (offerless initial INVITE), the ACK owes the answer -> 491.
+                    // An INVITE from before that 2xx gets 500 (RFC 3261 §14.2).
                     tx.reply(StatusCode::RequestPending).await
                 }
                 DialogState::Confirmed(..) | DialogState::WaitAck(..) => {

@@ -347,7 +347,7 @@ impl ServerInviteDialog {
     /// # Returns
     ///
     /// * `Ok(Some(Response))` - Response to the re-INVITE
-    /// * `Ok(None)` - Dialog not confirmed, or its BYE was already sent; no request sent
+    /// * `Ok(None)` - Dialog not confirmed, or it ended before the final response
     /// * `Err(Error)` - Failed to send re-INVITE
     ///
     /// # Examples
@@ -385,7 +385,7 @@ impl ServerInviteDialog {
     /// # Returns
     ///
     /// * `Ok(Some(Response))` - Response to the UPDATE
-    /// * `Ok(None)` - Dialog not confirmed, or its BYE was already sent; no request sent
+    /// * `Ok(None)` - Dialog not confirmed, or it ended before the final response
     /// * `Err(Error)` - Failed to send UPDATE
     ///
     /// # Examples
@@ -421,7 +421,7 @@ impl ServerInviteDialog {
     /// # Returns
     ///
     /// * `Ok(Some(Response))` - Response to the INFO
-    /// * `Ok(None)` - Dialog not confirmed, or its BYE was already sent; no request sent
+    /// * `Ok(None)` - Dialog not confirmed, or it ended before the final response
     /// * `Err(Error)` - Failed to send INFO
     ///
     /// # Examples
