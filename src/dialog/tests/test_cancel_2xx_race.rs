@@ -14,9 +14,10 @@ use crate::dialog::{
     dialog::{DialogState, DialogStateReceiver, TerminatedReason},
     dialog_layer::DialogLayer,
     invitation::InviteOption,
+    reinvite::{AckBody, InviteAnswerHandler, ReinviteOptions},
     DialogId,
 };
-use crate::sip::{prelude::HeadersExt, Method, Request, SipMessage, StatusCode, Uri};
+use crate::sip::{prelude::HeadersExt, Method, Request, Response, SipMessage, StatusCode, Uri};
 use crate::transaction::endpoint::EndpointOption;
 use crate::transport::{udp::UdpConnection, TransportLayer};
 use crate::EndpointBuilder;
@@ -28,6 +29,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::sync::CancellationToken;
 
 const PEER_TAG: &str = "peer-tag";
+const SDP: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 10000 RTP/AVP 0\r\n";
 
 /// Receive the next request with `method` on the raw peer socket within
 /// `wait`, skipping anything else.
@@ -1278,5 +1280,288 @@ async fn test_dropped_invite_pracks_consecutive_rseqs_in_order_without_waiting_f
     assert!(prack2.cseq_header()?.seq()? > prack1.cseq_header()?.seq()?);
 
     token.cancel();
+    Ok(())
+}
+
+/// Get the connection a UDP listener reports for a packet from this peer.
+async fn peer_connection(
+    peer: &UdpSocket,
+    request: &Request,
+) -> crate::Result<crate::transport::SipConnection> {
+    let listener = UdpConnection::create_connection("127.0.0.1:0".parse()?, None, None).await?;
+    let (sender, mut events) = unbounded_channel();
+    peer.send_to(&request.to_bytes(), listener.get_addr().get_socketaddr()?)
+        .await?;
+    tokio::select! {
+        result = listener.serve_loop(sender) => panic!("listener ended: {result:?}"),
+        event = tokio::time::timeout(Duration::from_secs(2), events.recv()) => {
+            let Some(crate::transport::TransportEvent::Incoming(_, conn, _)) = event.unwrap() else {
+                panic!("expected a packet from the peer");
+            };
+            Ok(conn)
+        }
+    }
+}
+
+async fn symmetric_uac(token: &CancellationToken) -> crate::Result<Uac> {
+    setup_with(
+        token,
+        EndpointOption {
+            symmetric_udp: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn moved_udp_peer(before_send: bool) -> crate::Result<()> {
+    for code in [486, 200] {
+        let token = CancellationToken::new();
+        let _guard = token.clone().drop_guard();
+        let uac = symmetric_uac(&token).await?;
+        let peer = uac.peer;
+        let (sender, mut states) = unbounded_channel();
+        let (dialog, invite) = uac.dialog_layer.do_invite_future(uac.option, sender)?;
+        let moved = UdpSocket::bind("127.0.0.1:0").await?;
+        let connection = peer_connection(&moved, &dialog.initial_request()).await?;
+        if before_send {
+            dialog.set_connection(connection.clone());
+        }
+        let inviting = tokio::spawn(invite);
+        let wait = Duration::from_secs(2);
+        let (invite, uac) = recv_request(&peer, Method::Invite, wait).await;
+        reply(&peer, uac, &invite, 180, "Ringing").await;
+        wait_for_state(&mut states, "Early", wait, |s| {
+            matches!(s, DialogState::Early(..))
+        })
+        .await;
+        if !before_send {
+            dialog.set_connection(connection);
+        }
+        let answer_cancel = async {
+            let (cancel, from) = recv_request(&peer, Method::Cancel, wait).await;
+            reply(&peer, from, &cancel, 200, "OK").await;
+        };
+        let (cancelled, ()) = tokio::join!(dialog.cancel(), answer_cancel);
+        cancelled?;
+        if code == 486 {
+            reply(&peer, uac, &invite, 486, "Busy Here").await;
+            let (ack, _) = recv_request(&peer, Method::Ack, wait).await;
+            assert_eq!(ack.uri, invite.uri);
+        } else {
+            // The Contact still names the old port. Only the next hop moves.
+            reply(&peer, uac, &invite, 200, "OK").await;
+            let target = format!("sip:bob@{}", peer.local_addr()?);
+            let (ack, _) = recv_request(&moved, Method::Ack, wait).await;
+            assert_eq!(ack.uri.to_string(), target);
+            let (bye, from) = recv_request(&moved, Method::Bye, wait).await;
+            assert_eq!(bye.uri.to_string(), target);
+            reply(&moved, from, &bye, 200, "OK").await;
+        }
+        inviting.await.unwrap()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_moved_udp_peer_before_invite() -> crate::Result<()> {
+    moved_udp_peer(true).await
+}
+
+#[tokio::test]
+async fn test_moved_udp_peer_while_ringing() -> crate::Result<()> {
+    moved_udp_peer(false).await
+}
+
+#[tokio::test]
+async fn test_abandoned_invite_ack_and_bye_follow_udp_move() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let uac = symmetric_uac(&token).await?;
+    let peer = uac.peer;
+    let wait = Duration::from_secs(2);
+    let (sender, mut states) = unbounded_channel();
+    let (dialog, task) = uac.dialog_layer.do_invite_async(uac.option, sender)?;
+    let (invite, uac) = recv_request(&peer, Method::Invite, wait).await;
+    reply(&peer, uac, &invite, 180, "Ringing").await;
+    wait_for_state(&mut states, "Early", wait, |s| {
+        matches!(s, DialogState::Early(..))
+    })
+    .await;
+
+    let moved = UdpSocket::bind("127.0.0.1:0").await?;
+    dialog.set_connection(peer_connection(&moved, &invite).await?);
+    task.abort();
+    let _ = task.await;
+    let (cancel, from) = recv_request(&peer, Method::Cancel, wait).await;
+    reply(&peer, from, &cancel, 200, "OK").await;
+    reply(&peer, uac, &invite, 200, "OK").await;
+    let (ack, _) = recv_request(&moved, Method::Ack, wait).await;
+    assert_in_dialog(&ack, &invite, "ACK");
+    let (bye, from) = recv_request(&moved, Method::Bye, wait).await;
+    assert_in_dialog(&bye, &invite, "BYE");
+    reply(&moved, from, &bye, 200, "OK").await;
+    Ok(())
+}
+
+async fn answered_udp_call(
+    token: &CancellationToken,
+) -> crate::Result<(crate::dialog::invite_dialog::InviteDialog, UdpSocket)> {
+    let uac = symmetric_uac(token).await?;
+    let peer = uac.peer;
+    let (sender, _states) = unbounded_channel();
+    let (dialog, task) = uac.dialog_layer.do_invite_async(uac.option, sender)?;
+    let wait = Duration::from_secs(2);
+    let (invite, uac) = recv_request(&peer, Method::Invite, wait).await;
+    reply(&peer, uac, &invite, 200, "OK").await;
+    recv_request(&peer, Method::Ack, wait).await;
+    task.await.unwrap()?;
+    Ok((dialog, peer))
+}
+
+async fn reinvite_ack_follows_move(bye: bool) -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (dialog, peer) = answered_udp_call(&token).await?;
+    let moved = UdpSocket::bind("127.0.0.1:0").await?;
+    let wait = Duration::from_secs(2);
+    let answer = async {
+        let (invite, uac) = recv_request(&peer, Method::Invite, wait).await;
+        dialog.set_connection(peer_connection(&moved, &invite).await?);
+        if bye {
+            let answer_bye = async {
+                let (bye, from) = recv_request(&moved, Method::Bye, wait).await;
+                reply(&moved, from, &bye, 200, "OK").await;
+            };
+            let (ended, ()) = tokio::join!(dialog.bye(), answer_bye);
+            ended?;
+        }
+        reply(&peer, uac, &invite, 200, "OK").await;
+        let (ack, _) = recv_request(&moved, Method::Ack, wait).await;
+        assert_eq!(ack.uri, invite.uri);
+        Ok::<_, crate::Error>(())
+    };
+    tokio::try_join!(dialog.reinvite(None, None), answer)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_reinvite_ack_follows_udp_move() -> crate::Result<()> {
+    reinvite_ack_follows_move(false).await
+}
+
+#[tokio::test]
+async fn test_reinvite_ack_follows_udp_move_after_bye() -> crate::Result<()> {
+    reinvite_ack_follows_move(true).await
+}
+
+/// The peer moves while the application prepares the answer for the ACK.
+struct MoveAndAnswer {
+    dialog: crate::dialog::invite_dialog::InviteDialog,
+    connection: crate::transport::SipConnection,
+}
+
+#[async_trait::async_trait]
+impl InviteAnswerHandler for MoveAndAnswer {
+    async fn answer(&self, response: Response) -> crate::Result<AckBody> {
+        self.dialog.set_connection(self.connection.clone());
+        Ok(self.fallback_answer(&response))
+    }
+
+    fn fallback_answer(&self, _: &Response) -> AckBody {
+        AckBody::sdp(SDP)
+    }
+}
+
+#[tokio::test]
+async fn test_answer_in_reinvite_ack_follows_udp_move() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (dialog, peer) = answered_udp_call(&token).await?;
+    let moved = UdpSocket::bind("127.0.0.1:0").await?;
+    let handler = MoveAndAnswer {
+        dialog: dialog.clone(),
+        connection: peer_connection(&moved, &dialog.initial_request()).await?,
+    };
+    let options = ReinviteOptions {
+        answer_handler: Some(Arc::new(handler)),
+        ..Default::default()
+    };
+    let wait = Duration::from_secs(2);
+    let answer = async {
+        let (invite, uac) = recv_request(&peer, Method::Invite, wait).await;
+        let contact = format!("sip:bob@{}", peer.local_addr()?);
+        let offer = response(&invite, 200, "OK", &contact).replace(
+            "Content-Length: 0\r\n\r\n",
+            &format!(
+                "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{SDP}",
+                SDP.len()
+            ),
+        );
+        peer.send_to(offer.as_bytes(), uac).await?;
+        let (ack, _) = recv_request(&moved, Method::Ack, wait).await;
+        assert_eq!(ack.body, SDP.as_bytes());
+        Ok::<_, crate::Error>(())
+    };
+    let request = dialog.prepare_reinvite(None, None)?;
+    tokio::try_join!(dialog.send_reinvite(request, options), answer)?;
+    Ok(())
+}
+
+/// A further branch with a Record-Route is ended where the INVITE went.
+#[tokio::test]
+async fn test_routed_fork_does_not_follow_udp_move() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let uac = symmetric_uac(&token).await?;
+    let peer = uac.peer;
+    let (sender, _states) = unbounded_channel();
+    let (dialog, task) = uac.dialog_layer.do_invite_async(uac.option, sender)?;
+    let wait = Duration::from_secs(2);
+    let (invite, uac) = recv_request(&peer, Method::Invite, wait).await;
+    let moved = UdpSocket::bind("127.0.0.1:0").await?;
+    dialog.set_connection(peer_connection(&moved, &invite).await?);
+    reply(&peer, uac, &invite, 200, "OK").await;
+    recv_request(&moved, Method::Ack, wait).await;
+    task.await.unwrap()?;
+
+    // The peer is the proxy of this branch. Nothing may go to the Contact itself.
+    let phone = UdpSocket::bind("127.0.0.1:0").await?;
+    let contact = format!("sip:bob@{}", phone.local_addr()?);
+    let routed = response(&invite, 200, "OK", &contact)
+        .replace(PEER_TAG, "other-tag")
+        .replace(
+            "Contact:",
+            &format!("Record-Route: <sip:{};lr>\r\nContact:", peer.local_addr()?),
+        );
+    peer.send_to(routed.as_bytes(), uac).await?;
+    recv_request(&peer, Method::Ack, wait).await;
+    let (bye, from) = recv_request(&peer, Method::Bye, wait).await;
+    reply(&peer, from, &bye, 200, "OK").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_supplied_udp_peer_does_not_move_ack() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let uac = symmetric_uac(&token).await?;
+    let peer = uac.peer;
+    let local = crate::transport::SipAddr::try_from(&uac.option.contact)?.get_socketaddr()?;
+    let (sender, _states) = unbounded_channel();
+    let (dialog, mut tx) = uac
+        .dialog_layer
+        .create_client_invite_dialog(uac.option, sender)?;
+    let other = UdpSocket::bind("127.0.0.1:0").await?;
+    tx.connection = Some(peer_connection(&other, &tx.original).await?);
+    tx.destination = Some(peer.local_addr()?.into());
+    let wait = Duration::from_secs(2);
+    let answer = async {
+        let (invite, _) = recv_request(&peer, Method::Invite, wait).await;
+        reply(&peer, local, &invite, 200, "OK").await;
+        recv_request(&peer, Method::Ack, wait).await;
+    };
+    let (result, ()) = tokio::join!(dialog.process_invite(&mut tx), answer);
+    result?;
     Ok(())
 }

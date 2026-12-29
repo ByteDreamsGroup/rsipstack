@@ -430,6 +430,9 @@ pub struct DialogInner {
     /// connection is unavailable: immune to missing received/rport params and
     /// valid even after the socket object died.
     pub(super) dialback_target: Mutex<Option<SipAddr>>,
+    /// The UDP address to which the application moved the peer. Later requests
+    /// and the ACK of a 2xx go there, CANCEL does not.
+    moved_peer: Mutex<Option<SipAddr>>,
     /// Where a UAC dialog's initial INVITE was sent. Its CANCEL must go to
     /// the same address, port and transport (RFC 3261 §9.1), whatever the
     /// Request-URI resolves to.
@@ -680,6 +683,7 @@ impl DialogInner {
             remote_termination_request: Mutex::new(None),
             server_connection: Mutex::new(None),
             dialback_target: Mutex::new(None),
+            moved_peer: Mutex::new(None),
             invite_destination: Mutex::new(None),
             cancel_requested: AtomicBool::new(false),
             cancel_deferred: AtomicBool::new(false),
@@ -751,16 +755,73 @@ impl DialogInner {
         // client dialogs after the initial INVITE is sent (see
         // `ClientInviteDialog::process_invite`). Drives RFC 5626/7118 flow
         // affinity and the dial-back ladder for both legs.
-        *self.server_connection.lock() = connection.clone();
+        self.store_connection(&mut self.server_connection.lock(), connection);
+    }
+
+    fn store_connection(
+        &self,
+        stored: &mut Option<SipConnection>,
+        connection: Option<SipConnection>,
+    ) {
+        if connection.as_ref().is_some_and(SipConnection::is_reliable) {
+            *self.moved_peer.lock() = None;
+        }
         // Capture the structural source address for the dial-back ladder.
-        *self.dialback_target.lock() = connection.and_then(|conn| conn.get_remote_addr().cloned());
+        *self.dialback_target.lock() = connection
+            .as_ref()
+            .and_then(|conn| conn.get_remote_addr().cloned());
+        *stored = connection;
+    }
+
+    pub(super) fn set_peer_connection(&self, connection: SipConnection) {
+        use crate::sip::uri::ParamsExt;
+
+        let peer = match &connection {
+            SipConnection::Udp(udp) => udp.get_remote_addr().cloned(),
+            _ => None,
+        };
+        // Dropping the initial INVITE can report UacCancel before CANCEL
+        // goes out. A subscription can still change flow after a BYE.
+        let pending = match &*self.state.lock() {
+            DialogState::Terminated(_, reason) => matches!(reason, TerminatedReason::UacCancel),
+            state => state.can_cancel(),
+        };
+        let pending_invite = pending
+            && self.role == TransactionRole::Client
+            && self.initial_request.lock().method == Method::Invite;
+        let sent_over = self
+            .invite_destination
+            .lock()
+            .as_ref()
+            .and_then(|a| a.r#type);
+        let over_udp = {
+            let uri = &self.initial_request.lock().uri;
+            sent_over
+                .or_else(|| uri.transport().copied())
+                .map_or(uri.scheme != Some(crate::sip::Scheme::Sips), |transport| {
+                    transport == crate::sip::Transport::Udp
+                })
+        };
+        // Held to the end so that concurrent changes apply one after the other.
+        let mut stored = self.server_connection.lock();
+        if !pending_invite {
+            self.store_connection(&mut stored, Some(connection));
+        } else if peer.is_none()
+            || !over_udp
+            || !self.endpoint_inner.option.symmetric_udp
+            || stored.as_ref().is_some_and(SipConnection::is_reliable)
+        {
+            return;
+        }
+        *self.moved_peer.lock() = peer;
     }
 
     /// Remember the concrete peer address an unreliable (UDP) initial INVITE
     /// actually went out to, so CANCEL follows RFC 3261 §9.1 without re-running
     /// DNS or TargetLocator (which can lag or pick another peer). Reliable flows
     /// already reuse their exact connection via `resolve_affinity_connection()`.
-    /// Symmetric UDP also uses this address without changing the Request-URI.
+    /// Symmetric UDP uses this address when no peer address is stored,
+    /// without changing the Request-URI.
     pub(super) fn record_invite_destination(&self, tx: &Transaction) {
         if let (Some(conn), Some(dest)) = (&tx.connection, &tx.destination) {
             if !conn.is_reliable() {
@@ -769,16 +830,30 @@ impl DialogInner {
         }
     }
 
-    fn symmetric_destination(&self) -> Option<SipAddr> {
-        let endpoint = &self.endpoint_inner;
-        if !endpoint.option.symmetric_udp
-            || endpoint.transport_layer.outbound.is_some()
-            || !self.route_set.lock().is_empty()
-        {
+    fn use_symmetric_udp(&self) -> bool {
+        self.endpoint_inner.option.symmetric_udp
+            && self.endpoint_inner.transport_layer.outbound.is_none()
+            && self.route_set.lock().is_empty()
+    }
+
+    /// Only an explicit move overrides the resolved destination of a 2xx ACK.
+    pub(super) fn ack_destination(&self, resp: &Response) -> Option<SipAddr> {
+        if resp.status_code.kind() != StatusCodeKind::Successful || !self.use_symmetric_udp() {
             return None;
         }
-        let source = self.dialback_target.lock().clone();
-        source
+        self.moved_peer.lock().clone()
+    }
+
+    fn symmetric_destination(&self) -> Option<SipAddr> {
+        self.symmetric_destination_after(self.moved_peer.lock().clone())
+    }
+
+    fn symmetric_destination_after(&self, moved: Option<SipAddr>) -> Option<SipAddr> {
+        if !self.use_symmetric_udp() {
+            return None;
+        }
+        moved
+            .or_else(|| self.dialback_target.lock().clone())
             .or_else(|| self.invite_destination.lock().clone())
             .filter(|addr| addr.r#type.unwrap_or_default() == crate::sip::Transport::Udp)
             .map(|addr| SipAddr::new(crate::sip::Transport::Udp, addr.addr))
@@ -966,7 +1041,7 @@ impl DialogInner {
     ) -> Result<Option<Response>> {
         let mut auth = AuthRetry::new();
         while let Some(msg) = tx
-            .receive_with_write_callback(|| drop(send_guard.take()))
+            .receive_with_write_callback(|| drop(send_guard.take()), |_, _| None)
             .await
         {
             drop(send_guard.take());
@@ -1620,15 +1695,22 @@ impl DialogInner {
         let method = tx.original.method().to_owned();
         let answer_in_ack = tx.defer_success_ack;
         let abort_on_terminated = active_tx.is_some();
+        let routes = self.route_set.lock().clone();
+        // Only the BYE of a forked branch has a route that this dialog lacks.
+        // The move is that of this dialog's peer, so such a BYE does not follow it.
+        let routed_fork =
+            method == Method::Bye && routes.is_empty() && tx.original.route_header().is_some();
         // A live flow supplies its actual peer address to before_send.
         if tx.connection.is_none() {
             tx.destination = if method == Method::Cancel {
                 self.invite_destination.lock().clone()
+            } else if routed_fork {
+                self.symmetric_destination_after(None)
             } else {
                 self.symmetric_destination()
             };
         }
-        tx.dialog_route_set = Some(self.route_set.lock().clone());
+        tx.dialog_route_set = Some(routes);
         let need_fallback_retry;
         let mut send_error = None;
         match tx.send().await {
@@ -1750,7 +1832,10 @@ impl DialogInner {
             .map(|o| super::reinvite::RequestCancellation::new(&tx, Some(o.cancellation.clone())));
         let mut auth = AuthRetry::new();
         while let Some(msg) = tx
-            .receive_with_write_callback(|| drop(send_guard.take()))
+            .receive_with_write_callback(
+                || drop(send_guard.take()),
+                |resp, _| self.ack_destination(resp),
+            )
             .await
         {
             drop(send_guard.take());
@@ -1967,8 +2052,15 @@ impl DialogInner {
             tx.force_success_ack = true;
             // Timers stop with the endpoint, so the task ends with it as well.
             let shutdown = self.endpoint_inner.cancel_token.clone();
+            let dialog = self.clone();
             crate::platform::spawn_detached(async move {
-                let finished = async { while tx.receive().await.is_some() {} };
+                let finished = async {
+                    while tx
+                        .receive_with_response_observer(|resp, _| dialog.ack_destination(resp))
+                        .await
+                        .is_some()
+                    {}
+                };
                 crate::platform::select2(
                     core::pin::pin!(shutdown.cancelled()),
                     core::pin::pin!(finished),
@@ -2437,6 +2529,7 @@ impl DialogInner {
             remote_termination_request: Mutex::new(None),
             server_connection: Mutex::new(None),
             dialback_target: Mutex::new(None),
+            moved_peer: Mutex::new(None),
             invite_destination: Mutex::new(None),
             cancel_requested: AtomicBool::new(false),
             cancel_deferred: AtomicBool::new(false),

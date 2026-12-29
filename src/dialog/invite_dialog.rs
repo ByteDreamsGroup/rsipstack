@@ -65,12 +65,10 @@ impl InviteDialog {
 
     /// Use this connection for subsequent dialog requests. A UDP peer address
     /// applies only with `symmetric_udp` and without a route set or outbound proxy.
-    /// Ignored on unconfirmed client dialogs so CANCEL follows the INVITE.
+    /// While the initial client INVITE can be cancelled, only a UDP peer
+    /// change is accepted and CANCEL still follows the INVITE.
     pub fn set_connection(&self, connection: crate::transport::SipConnection) {
-        if self.role() == TransactionRole::Client && !self.inner.is_confirmed() {
-            return;
-        }
-        self.inner.set_server_connection(Some(connection));
+        self.inner.set_peer_connection(connection);
     }
 
     pub fn id(&self) -> DialogId {
@@ -446,6 +444,7 @@ impl InviteDialog {
                         self.inner.initial_ack.lock().replace(ack.clone());
                         established = self.establish_from_2xx(resp, received_at, &mut register);
                     }
+                    self.inner.ack_destination(resp)
                 })
                 .await;
             ack.finish();

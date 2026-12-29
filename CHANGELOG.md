@@ -2,6 +2,7 @@
 
 ## 0.8.13
 
+- With `symmetric_udp` and no route set or outbound proxy, a UDP peer change during an initial INVITE or re-INVITE now applies to the 2xx ACK. CANCEL and non-2xx ACK still follow the INVITE.
 - CANCEL during an INVITE authentication retry waits for the new INVITE's first provisional response and uses its CSeq and Via.
 - A TLS listener can take a renewed certificate and key as rustls's own type, without PEM.
 - A Route URI with any value for `lr` now uses loose routing and keeps the value. `remove_lr` removes `lr` with a value too.

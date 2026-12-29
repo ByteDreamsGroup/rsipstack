@@ -516,6 +516,12 @@ impl DialogInner {
             .unique_push(Header::ContentLength((ack.body.len() as u32).into()));
         tx.last_response = Some(response.clone());
         tx.last_ack = Some(ack);
+        if let Some(addr) = self
+            .ack_destination(response)
+            .filter(|_| !tx.connection.as_ref().is_some_and(|c| c.is_reliable()))
+        {
+            tx.destination = Some(addr);
+        }
         tx.send_ack(tx.connection.clone()).await?;
         if let Some(event) = terminal_event {
             tx.tu_sender.send(event).ok();
