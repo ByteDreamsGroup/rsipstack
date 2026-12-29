@@ -480,8 +480,13 @@ impl TlsListenerConnection {
     /// its certificate chain and private key into rustls's own type.
     ///
     /// Later full handshakes present the new certificate. Open connections and resumed
-    /// sessions keep theirs. Fails if the listener has no certificate yet: one made with
-    /// [`Self::new`] loads it in [`Self::serve_listener`].
+    /// sessions keep theirs. The caller makes sure that the key belongs to the chain, as
+    /// [`CertifiedKey::from_der`] does.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the listener has no certificate yet. One made with [`Self::new`] loads it
+    /// in [`Self::serve_listener`].
     pub fn reload_certified_key(&self, certified_key: Arc<CertifiedKey>) -> Result<()> {
         self.cert_resolver()?.replace(certified_key);
         Ok(())
