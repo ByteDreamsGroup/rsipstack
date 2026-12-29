@@ -118,7 +118,7 @@ pub struct Registration {
     ///
     /// The caller chooses the transport: a `sips:` registrar needs a TLS connection.
     /// A UDP connection needs an IP address in the server URI or `outbound_proxy`.
-    /// A closed connection is not replaced: `register` returns 503.
+    /// A failed stream write returns 503. `register` never replaces the connection.
     pub connection: Option<SipConnection>,
     pub contact: Option<crate::sip::typed::Contact>,
     pub allow: Option<crate::sip::headers::Allow>,
