@@ -2,6 +2,7 @@
 
 ## 0.8.13
 
+- A Route URI with any value for `lr` now uses loose routing and keeps the value. `remove_lr` removes `lr` with a value too.
 - Listeners close connections after 10 seconds if the TLS handshake or WebSocket upgrade is unfinished.
 - Registration can use a given connection for REGISTER and authentication retries.
 - REGISTER keeps a caller-supplied Contact address across authentication retries and refreshes.

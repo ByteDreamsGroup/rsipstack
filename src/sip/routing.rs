@@ -69,3 +69,17 @@ pub(crate) fn ack_routes(
     routes.reverse();
     Ok(routes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lr_true_keeps_the_remote_target_and_route_set() {
+        let target = Uri::try_from("sip:bob@example.com").unwrap();
+        let routes = vec![Route::new("<sip:proxy.example.com;lr=true>")];
+        let (uri, encoded) = encode(target.clone(), &routes).unwrap();
+        assert_eq!(uri, target);
+        assert_eq!(encoded, routes);
+    }
+}
