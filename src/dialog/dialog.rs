@@ -308,6 +308,20 @@ impl Dialog {
         }
     }
 
+    /// Use this connection for subsequent dialog requests. A UDP peer address
+    /// applies only with `symmetric_udp` and without a route set or outbound proxy.
+    /// While the initial client INVITE can be cancelled, only a UDP peer
+    /// change is accepted and CANCEL still follows the INVITE.
+    pub fn set_connection(&self, connection: SipConnection) {
+        match self {
+            Dialog::Invite(d) => d.set_connection(connection),
+            Dialog::ServerSubscription(d) => d.inner.set_peer_connection(connection),
+            Dialog::ClientSubscription(d) => d.inner.set_peer_connection(connection),
+            Dialog::ServerPublication(d) => d.inner.set_peer_connection(connection),
+            Dialog::ClientPublication(d) => d.inner.set_peer_connection(connection),
+        }
+    }
+
     /// Convert this dialog to a subscription dialog if possible.
     /// For INVITE dialogs, this creates a subscription dialog sharing the same inner state.
     pub fn as_subscription(&self) -> Option<Dialog> {

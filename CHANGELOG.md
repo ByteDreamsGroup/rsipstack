@@ -2,6 +2,7 @@
 
 ## 0.8.13
 
+- `Dialog::set_connection` sets the connection for INVITE, subscription and publication dialogs, including subscriptions that outlive a call.
 - With `symmetric_udp` and no route set or outbound proxy, a UDP peer change during an initial INVITE or re-INVITE now applies to the 2xx ACK. CANCEL and non-2xx ACK still follow the INVITE.
 - CANCEL during an INVITE authentication retry waits for the new INVITE's first provisional response and uses its CSeq and Via.
 - A TLS listener can take a renewed certificate and key as rustls's own type, without PEM.

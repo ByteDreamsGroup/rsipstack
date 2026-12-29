@@ -38,6 +38,10 @@ struct Harness {
 }
 
 async fn setup(token: &CancellationToken) -> crate::Result<Harness> {
+    setup_with_udp(token, false).await
+}
+
+async fn setup_with_udp(token: &CancellationToken, symmetric_udp: bool) -> crate::Result<Harness> {
     let transport_layer = TransportLayer::new(token.child_token());
     let udp = UdpConnection::create_connection(
         "127.0.0.1:0".parse().unwrap(),
@@ -52,6 +56,7 @@ async fn setup(token: &CancellationToken) -> crate::Result<Harness> {
         .with_transport_layer(transport_layer)
         .with_cancel_token(token.child_token())
         .with_option(EndpointOption {
+            symmetric_udp,
             t1: Duration::from_millis(20),
             t1x64: Duration::from_millis(64 * 20),
             ..Default::default()
@@ -463,5 +468,29 @@ async fn test_notify_refer_unconfirmed_dialog_returns_none() -> crate::Result<()
         .await?
         .is_none());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_notify_after_dialog_set_connection() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let mut harness = setup_with_udp(&token, true).await?;
+    let (invite, _, _) = establish_confirmed_dialog(&mut harness, CALL_ID).await?;
+    let subscription = invite.as_subscription();
+    let moved = UdpSocket::bind("127.0.0.1:0").await?;
+    let connection =
+        super::test_cancel_2xx_race::peer_connection(&moved, &invite.initial_request()).await?;
+    subscription.set_connection(connection);
+    let Dialog::ServerSubscription(dialog) = subscription else {
+        panic!("expected a server subscription");
+    };
+    let (response, notify) =
+        tokio::try_join!(dialog.notify(None, None), recv_notify_and_reply(&moved))?;
+    assert_eq!(response.unwrap().status_code, StatusCode::OK);
+    assert!(notify.starts_with(&format!(
+        "NOTIFY sip:alice@{} SIP/2.0",
+        harness.peer.local_addr()?
+    )));
     Ok(())
 }

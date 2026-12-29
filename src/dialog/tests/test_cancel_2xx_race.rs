@@ -1284,7 +1284,7 @@ async fn test_dropped_invite_pracks_consecutive_rseqs_in_order_without_waiting_f
 }
 
 /// Get the connection a UDP listener reports for a packet from this peer.
-async fn peer_connection(
+pub(super) async fn peer_connection(
     peer: &UdpSocket,
     request: &Request,
 ) -> crate::Result<crate::transport::SipConnection> {
@@ -1373,8 +1373,7 @@ async fn test_moved_udp_peer_while_ringing() -> crate::Result<()> {
     moved_udp_peer(false).await
 }
 
-#[tokio::test]
-async fn test_abandoned_invite_ack_and_bye_follow_udp_move() -> crate::Result<()> {
+async fn abandon_after_connection_change(tcp: bool) -> crate::Result<()> {
     let token = CancellationToken::new();
     let _guard = token.clone().drop_guard();
     let uac = symmetric_uac(&token).await?;
@@ -1390,18 +1389,41 @@ async fn test_abandoned_invite_ack_and_bye_follow_udp_move() -> crate::Result<()
     .await;
 
     let moved = UdpSocket::bind("127.0.0.1:0").await?;
-    dialog.set_connection(peer_connection(&moved, &invite).await?);
+    let listener;
+    let next = if tcp {
+        listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let target = crate::transport::SipAddr::new(
+            crate::sip::Transport::Tcp,
+            listener.local_addr()?.into(),
+        );
+        let connection = crate::transport::tcp::TcpConnection::connect(&target, None).await?;
+        dialog.as_subscription().set_connection(connection.into());
+        &peer
+    } else {
+        dialog.set_connection(peer_connection(&moved, &invite).await?);
+        &moved
+    };
     task.abort();
     let _ = task.await;
     let (cancel, from) = recv_request(&peer, Method::Cancel, wait).await;
     reply(&peer, from, &cancel, 200, "OK").await;
     reply(&peer, uac, &invite, 200, "OK").await;
-    let (ack, _) = recv_request(&moved, Method::Ack, wait).await;
+    let (ack, _) = recv_request(next, Method::Ack, wait).await;
     assert_in_dialog(&ack, &invite, "ACK");
-    let (bye, from) = recv_request(&moved, Method::Bye, wait).await;
+    let (bye, from) = recv_request(next, Method::Bye, wait).await;
     assert_in_dialog(&bye, &invite, "BYE");
-    reply(&moved, from, &bye, 200, "OK").await;
+    reply(next, from, &bye, 200, "OK").await;
     Ok(())
+}
+
+#[tokio::test]
+async fn test_abandoned_invite_subscription_cannot_move_cancel_to_tcp() -> crate::Result<()> {
+    abandon_after_connection_change(true).await
+}
+
+#[tokio::test]
+async fn test_abandoned_invite_ack_and_bye_follow_udp_move() -> crate::Result<()> {
+    abandon_after_connection_change(false).await
 }
 
 async fn answered_udp_call(
@@ -1563,5 +1585,26 @@ async fn test_supplied_udp_peer_does_not_move_ack() -> crate::Result<()> {
     };
     let (result, ()) = tokio::join!(dialog.process_invite(&mut tx), answer);
     result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_subscription_can_move_to_tcp_after_bye() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (dialog, peer) = answered_udp_call(&token).await?;
+    let subscription = dialog.as_subscription();
+    let answer = async {
+        let (bye, from) = recv_request(&peer, Method::Bye, Duration::from_secs(2)).await;
+        reply(&peer, from, &bye, 200, "OK").await;
+    };
+    let (result, ()) = tokio::join!(dialog.bye(), answer);
+    result?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target =
+        crate::transport::SipAddr::new(crate::sip::Transport::Tcp, listener.local_addr()?.into());
+    let connection = crate::transport::tcp::TcpConnection::connect(&target, None).await?;
+    subscription.set_connection(connection.into());
+    assert!(dialog.inner.test_resolve_affinity_connection().is_some());
     Ok(())
 }
