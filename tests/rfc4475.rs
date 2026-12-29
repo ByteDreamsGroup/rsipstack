@@ -61,10 +61,10 @@ fn rfc4475_messages() -> Result<(), Error> {
         ("baddate", Parse, None), // An unused Date may be ignored.
         ("regbadct", Reject("unbracketed Contact URI"), None),
         ("badaspec", Reject("invalid URI in <>"), None),
-        ("baddn", Reject("display name"), None), // Append the missing CRLF before parsing.
+        ("baddn", Reject("invalid display name"), None),
         ("badvers", Reject("Request-Line: unsupported version"), None), // 505
-        ("mismatch01", Reject("CSeq method"), None), // 400
-        ("mismatch02", Reject("CSeq method"), None), // 501 or 400
+        ("mismatch01", Reject("CSeq method"), None),                    // 400
+        ("mismatch02", Reject("CSeq method"), None),                    // 501 or 400
         ("bigcode", Reject("Status-Line: invalid code"), None),
         // 3.2 Transaction semantics
         ("badbranch", LegacyKey, Some(BranchKey)), // 400 or legacy key. Bare cookie passes the prefix check.
@@ -92,6 +92,9 @@ fn rfc4475_messages() -> Result<(), Error> {
     for (name, rfc, exception) in cases {
         let mut bytes = fixture(name);
         if name == "baddn" {
+            // The archive lacks the final blank line of this message.
+            assert!(matches!(parse_message(&bytes),
+                Err(Error::ParseError(e)) if e.contains("separator")));
             bytes.extend_from_slice(b"\r\n");
         }
         let expected = exception.unwrap_or(rfc);
@@ -226,6 +229,9 @@ fn rfc4475_escaping() -> Result<(), Error> {
     assert_eq!(req.uri.user(), Some("user;par=u%40example.net"));
 
     let req = request("escnull")?;
+    let user = Some("null-%00-null");
+    assert_eq!(req.to_header()?.typed()?.uri.user(), user);
+    assert_eq!(req.from_header()?.typed()?.uri.user(), user);
     let contacts = req.typed_contact_headers()?;
     assert_eq!(contacts.len(), 2);
     assert_eq!(contacts[0].uri.user(), Some("%00"));
