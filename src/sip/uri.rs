@@ -1091,9 +1091,14 @@ mod tests {
 
     #[test]
     fn uri_lr_with_any_value_is_treated_as_loose_route() {
-        for param in ["lr=on", "lr=true", "lr=yes", "lr=1", "LR=Other"] {
-            let text = format!("sip:proxy.example.com;{param}");
-            let mut uri = parse_uri(&text).unwrap();
+        for text in [
+            "sip:proxy.example.com;lr=on",
+            "sip:proxy.example.com;lr=true",
+            "sip:proxy.example.com;lr=yes",
+            "sip:proxy.example.com;lr=1",
+            "sip:proxy.example.com;LR=Other",
+        ] {
+            let mut uri = parse_uri(text).unwrap();
             assert!(uri.has_lr());
             assert_eq!(uri.to_string(), text);
             uri.remove_lr();
