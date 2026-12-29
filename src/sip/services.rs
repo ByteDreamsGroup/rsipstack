@@ -5,7 +5,7 @@ use crate::sip::{
     Method, Uri,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DigestGenerator<'a> {
     pub username: &'a str,
     pub password: &'a str,
@@ -15,6 +15,20 @@ pub struct DigestGenerator<'a> {
     pub method: &'a Method,
     pub qop: Option<&'a AuthQop>,
     pub algorithm: Algorithm,
+}
+
+impl core::fmt::Debug for DigestGenerator<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DigestGenerator")
+            .field("username", &self.username)
+            .field("nonce", &self.nonce)
+            .field("uri", &self.uri)
+            .field("realm", &self.realm)
+            .field("method", &self.method)
+            .field("qop", &self.qop)
+            .field("algorithm", &self.algorithm)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> DigestGenerator<'a> {
@@ -129,6 +143,26 @@ mod tests {
     use super::DigestGenerator;
     use crate::sip::headers::auth::{Algorithm, AuthQop};
     use crate::sip::{Method, Uri};
+
+    #[test]
+    fn digest_debug_omits_passwords() {
+        let uri = Uri::try_from("sip:bob:uri-secret@example.org").unwrap();
+        let generator = DigestGenerator {
+            username: "alice",
+            password: "digest-secret",
+            nonce: "nonce",
+            uri: &uri,
+            realm: "example.org",
+            method: &Method::Register,
+            qop: None,
+            algorithm: Algorithm::Md5,
+        };
+        let debug = format!("{generator:?}");
+        assert!(debug.contains("alice"));
+        assert!(debug.contains("bob"));
+        assert!(!debug.contains("digest-secret"));
+        assert!(!debug.contains("uri-secret"));
+    }
 
     /// Golden vectors computed with an independent implementation
     /// (`hashlib`) for the `-sess` session-key derivation
