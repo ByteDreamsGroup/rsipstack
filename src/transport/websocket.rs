@@ -1,6 +1,6 @@
 use crate::platform::CancellationToken;
 use crate::sip::SipMessage;
-use crate::transport::tcp_listener::{accept_or_cancelled, set_tcp_options};
+use crate::transport::tcp_listener::{accept_or_cancelled, set_tcp_options, HANDSHAKE_TIMEOUT};
 use crate::{
     transport::{
         connection::{TransportSender, KEEPALIVE_REQUEST, KEEPALIVE_RESPONSE},
@@ -168,14 +168,14 @@ impl WebSocketListenerConnection {
                         Ok(response)
                     };
 
-                    let ws_stream = match tokio_tungstenite::accept_hdr_async(
-                        maybe_tls_stream,
-                        callback,
-                    )
-                    .await
-                    {
-                        Ok(ws) => ws,
-                        Err(e) => {
+                    let upgrade = tokio_tungstenite::accept_hdr_async(maybe_tls_stream, callback);
+                    let ws_stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, upgrade).await {
+                        Ok(Ok(ws)) => ws,
+                        Err(_) => {
+                            warn!(remote = %remote_addr, "WebSocket upgrade timed out");
+                            return;
+                        }
+                        Ok(Err(e)) => {
                             warn!(error = %e, remote = %remote_addr, "Error upgrading to WebSocket");
                             return;
                         }

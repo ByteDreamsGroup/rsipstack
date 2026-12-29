@@ -112,8 +112,7 @@ async fn test_websocket_listener_closed_on_cancel() -> Result<()> {
 }
 
 #[cfg(feature = "rustls")]
-#[tokio::test]
-async fn test_tls_listener_closed_on_cancel() -> Result<()> {
+async fn tls_listener(addr: SocketAddr) -> Result<SipConnection> {
     use crate::transport::{TlsConfig, TlsListenerConnection};
 
     let (cert, key) = super::test_tls_reload::generate_test_cert("localhost")?;
@@ -122,10 +121,71 @@ async fn test_tls_listener_closed_on_cancel() -> Result<()> {
         key: Some(key.into_bytes()),
         ..Default::default()
     };
+    Ok(TlsListenerConnection::new(addr, None, config).await?.into())
+}
+
+#[cfg(feature = "rustls")]
+#[tokio::test]
+async fn test_tls_listener_closed_on_cancel() -> Result<()> {
     let addr = free_port();
-    let listener = TlsListenerConnection::new(addr, None, config).await?;
-    assert_listener_closed_on_cancel(listener.into(), addr).await;
+    assert_listener_closed_on_cancel(tls_listener(addr).await?, addr).await;
     Ok(())
+}
+
+#[cfg(any(feature = "rustls", feature = "websocket"))]
+async fn assert_handshake_timeout(listener: SipConnection, addr: SocketAddr) -> Result<()> {
+    use std::io::{ErrorKind, Read};
+
+    let cancel = CancellationToken::new();
+    let layer = TransportLayer::new(cancel.clone());
+    let (tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+    let paused = std::sync::Arc::new(tokio::sync::Notify::new());
+    layer.set_whitelist({
+        let paused = paused.clone();
+        move |_| {
+            tx.send(()).unwrap();
+            let paused = paused.clone();
+            async move {
+                paused.notified().await;
+                true
+            }
+        }
+    });
+    layer.add_transport(listener);
+    layer.serve_listens().await?;
+    let mut client = tokio::net::TcpStream::connect(addr).await?.into_std()?;
+    accepted.recv().await.expect("listener accepted connection");
+    // The handshake and its limit start in paused time.
+    tokio::time::pause();
+    paused.notify_one();
+    // Paused time advances only after the spawned handshake has run and is pending.
+    tokio::time::sleep(Duration::from_millis(9950)).await;
+    let mut buf = [0];
+    assert_eq!(
+        client.read(&mut buf).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client.set_nonblocking(false)?;
+    client.set_read_timeout(Some(Duration::from_secs(1)))?;
+    assert_eq!(client.read(&mut buf)?, 0);
+    cancel.cancel();
+    Ok(())
+}
+
+#[cfg(feature = "websocket")]
+#[tokio::test]
+async fn test_websocket_handshake_timeout() -> Result<()> {
+    let addr = free_port();
+    let listener = WebSocketListenerConnection::new(addr, None, false).await?;
+    assert_handshake_timeout(listener.into(), addr).await
+}
+
+#[cfg(feature = "rustls")]
+#[tokio::test]
+async fn test_tls_handshake_timeout() -> Result<()> {
+    let addr = free_port();
+    assert_handshake_timeout(tls_listener(addr).await?, addr).await
 }
 
 /// A listener on `::` accepts IPv4 clients too; their connections have the
