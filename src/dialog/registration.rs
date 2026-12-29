@@ -114,6 +114,12 @@ pub struct Registration {
     pub last_seq: u32,
     pub endpoint: EndpointInnerRef,
     pub credential: Option<Credential>,
+    /// Send REGISTER and authentication retries on this connection, skipping lookup.
+    ///
+    /// The caller chooses the transport: a `sips:` registrar needs a TLS connection.
+    /// A UDP connection needs an IP address in the server URI or `outbound_proxy`.
+    /// A failed stream write returns 503. `register` never replaces the connection.
+    pub connection: Option<SipConnection>,
     pub contact: Option<crate::sip::typed::Contact>,
     pub allow: Option<crate::sip::headers::Allow>,
     /// Public address detected by the server (IP and port)
@@ -186,6 +192,7 @@ impl Registration {
             last_seq: 0,
             endpoint,
             credential,
+            connection: None,
             contact: None,
             allow: None,
             public_address: None,
@@ -400,13 +407,9 @@ impl Registration {
     ///
     /// # Contact Header
     ///
-    /// The method will automatically update the Contact header with the public
-    /// address discovered during the registration process. This is essential
-    /// for proper NAT traversal in SIP communications.
-    ///
-    /// If you want to use a specific Contact header, you can set it manually
-    /// before calling this method.
-    ///
+    /// A generated Contact follows the public address learned from the
+    /// registrar. Set `contact` to keep a specific address across authentication
+    /// retries and refreshes.
     pub async fn register(
         &mut self,
         server: crate::sip::Uri,
@@ -455,26 +458,33 @@ impl Registration {
         //
         // With an outbound proxy the packets go to the proxy, so look that up
         // instead: the registrar domain may not even resolve from here.
+        //
+        // A given connection needs no lookup.
         let proxy_target = self.outbound_proxy_target(&server);
-        let via_target = match &proxy_target {
-            Some(proxy) => Ok(proxy.clone()),
-            None => SipAddr::try_from(&server),
-        };
-        let via = match via_target {
-            Ok(target_addr) => {
-                match self
-                    .endpoint
-                    .transport_layer
-                    .lookup(&target_addr, None)
-                    .await
-                {
-                    Ok((connection, _resolved)) => self
+        let via = if let Some(connection) = &self.connection {
+            self.endpoint
+                .get_via(Some(connection.get_addr().clone()), None)?
+        } else {
+            let via_target = match &proxy_target {
+                Some(proxy) => Ok(proxy.clone()),
+                None => SipAddr::try_from(&server),
+            };
+            match via_target {
+                Ok(target_addr) => {
+                    match self
                         .endpoint
-                        .get_via(Some(connection.get_addr().clone()), None)?,
-                    Err(_) => self.endpoint.get_via(None, None)?,
+                        .transport_layer
+                        .lookup(&target_addr, None)
+                        .await
+                    {
+                        Ok((connection, _resolved)) => self
+                            .endpoint
+                            .get_via(Some(connection.get_addr().clone()), None)?,
+                        Err(_) => self.endpoint.get_via(None, None)?,
+                    }
                 }
+                Err(_) => self.endpoint.get_via(None, None)?,
             }
-            Err(_) => self.endpoint.get_via(None, None)?,
         };
 
         // Contact address selection priority:
@@ -514,8 +524,6 @@ impl Registration {
             None,
         );
 
-        // Thanks to https://github.com/restsend/rsipstack/issues/32
-        let contact_for_retry = contact.clone();
         // The Contact of the request that finally gets the 200 OK; matched
         // against the response bindings to find the granted expiration.
         let mut sent_contact = contact.clone();
@@ -543,12 +551,18 @@ impl Registration {
         }
 
         let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
-        let mut tx = Transaction::new_client(key, request, self.endpoint.clone(), None);
+        let mut tx =
+            Transaction::new_client(key, request, self.endpoint.clone(), self.connection.clone());
 
         // Override transport destination if outbound proxy is configured.
         // This keeps the domain in SIP headers (Request-URI, From, To) while
         // sending all packets to the pinned proxy IP for NAT consistency.
-        if proxy_target.is_some() {
+        // A given reliable connection reports its own peer as the destination.
+        let given_peer = self
+            .connection
+            .as_ref()
+            .is_some_and(SipConnection::is_reliable);
+        if proxy_target.is_some() && !given_peer {
             tx.destination = proxy_target;
         }
 
@@ -574,15 +588,6 @@ impl Registration {
                                 "updated public address from 401 response"
                             );
                             self.public_address = received;
-                            // Update the Contact's host/port but preserve URI params
-                            // (e.g., transport=tcp) so they persist across re-registrations.
-                            if let Some(ref mut contact) = self.contact {
-                                if let Some(ref pa) = self.public_address {
-                                    contact.uri.host_with_port = pa.clone();
-                                }
-                            } else {
-                                self.contact = None;
-                            }
                         }
 
                         if !auth.should_answer(&resp) {
@@ -595,27 +600,13 @@ impl Registration {
 
                             tx = handle_client_authenticate(self.last_seq, &tx, resp, cred).await?;
 
-                            // Update Contact in the retry request to use the discovered
-                            // public address (rport/received from 401 Via header).
-                            // handle_client_authenticate clones tx.original which has
-                            // the stale Contact from the initial REGISTER.
-                            if let Some(ref pa) = self.public_address {
-                                let new_contact_uri = crate::sip::Uri {
-                                    auth: contact_for_retry.uri.auth.clone(),
-                                    scheme: Some(crate::sip::Scheme::Sip),
-                                    host_with_port: pa.clone(),
-                                    // Preserve URI params (e.g., transport=tcp) from original Contact
-                                    params: contact_for_retry.uri.params.clone(),
-                                    headers: vec![],
-                                };
-                                let mut new_contact = contact_for_retry.clone();
-                                new_contact.uri = new_contact_uri;
-                                tx.original
-                                    .headers
-                                    .retain(|h| !matches!(h, crate::sip::Header::Contact(_)));
-                                sent_contact = new_contact.clone();
-                                tx.original.headers.unique_push(new_contact.into());
+                            // Only a generated Contact follows the address learned from Via.
+                            if self.contact.is_none() {
+                                if let Some(ref pa) = self.public_address {
+                                    sent_contact.uri.host_with_port = pa.clone();
+                                }
                             }
+                            tx.original.headers.unique_push(sent_contact.clone().into());
 
                             tx.send().await?;
                             continue;
