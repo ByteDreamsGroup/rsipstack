@@ -9,10 +9,11 @@ use crate::dialog::{
     dialog::{DialogState, TerminatedReason},
     dialog_layer::DialogLayer,
     invitation::InviteOption,
+    invite_dialog::InviteDialog,
 };
-use crate::sip::{headers::*, Header, HeadersExt, Method, Response, StatusCode, Uri};
-use crate::transaction::TransactionReceiver;
-use crate::transport::{udp::UdpConnection, TransportLayer};
+use crate::sip::{headers::*, Header, HeadersExt, Method, Response, SipMessage, StatusCode, Uri};
+use crate::transaction::{endpoint::MessageInspector, TransactionReceiver};
+use crate::transport::{udp::UdpConnection, SipAddr, TransportLayer};
 use crate::EndpointBuilder;
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
@@ -35,6 +36,7 @@ struct Peers {
 async fn udp_endpoint(
     token: &CancellationToken,
     ua: &str,
+    inspector: Option<Box<dyn MessageInspector>>,
 ) -> crate::Result<(crate::transaction::endpoint::Endpoint, u16)> {
     let tl = TransportLayer::new(token.child_token());
     let udp = UdpConnection::create_connection(
@@ -45,7 +47,11 @@ async fn udp_endpoint(
     .await?;
     let port = udp.get_addr().addr.port.map(u16::from).unwrap_or(0);
     tl.add_transport(udp.into());
-    let endpoint = EndpointBuilder::new()
+    let mut builder = EndpointBuilder::new();
+    if let Some(inspector) = inspector {
+        builder.with_inspector(inspector);
+    }
+    let endpoint = builder
         .with_user_agent(ua)
         .with_transport_layer(tl)
         .with_cancel_token(token.child_token())
@@ -59,9 +65,15 @@ async fn udp_endpoint(
 
 /// Returns the peers and the UAS's incoming transactions.
 async fn peers() -> crate::Result<(Peers, TransactionReceiver)> {
+    peers_with_inspector(None).await
+}
+
+async fn peers_with_inspector(
+    inspector: Option<Box<dyn MessageInspector>>,
+) -> crate::Result<(Peers, TransactionReceiver)> {
     let token = CancellationToken::new();
-    let (uas, uas_port) = udp_endpoint(&token, "rsipstack-uas").await?;
-    let (uac, uac_port) = udp_endpoint(&token, "rsipstack-uac").await?;
+    let (uas, uas_port) = udp_endpoint(&token, "rsipstack-uas", None).await?;
+    let (uac, uac_port) = udp_endpoint(&token, "rsipstack-uac", inspector).await?;
     let uas_incoming = uas.incoming_transactions()?;
     let peers = Peers {
         token,
@@ -514,6 +526,174 @@ async fn test_cancelled_invite_is_not_retried_with_credential() -> crate::Result
     assert_eq!(seen.recv().await, Some(false));
     assert_no_more_invites(&mut seen).await;
 
+    p.token.cancel();
+    Ok(())
+}
+
+async fn challenge_after_provisional(
+    incoming: &mut TransactionReceiver,
+    provisional: StatusCode,
+) -> crate::Result<crate::transaction::Transaction> {
+    let mut first = incoming.recv().await.unwrap();
+    if provisional == StatusCode::Ringing {
+        first.original.to_header_mut()?.mut_tag("early".into())?;
+    }
+    first.reply(provisional).await?;
+    let status = StatusCode::ProxyAuthenticationRequired;
+    first
+        .reply_with(status.clone(), vec![challenge_header(&status)], None)
+        .await?;
+    let retry = incoming.recv().await.unwrap();
+    assert!(answers_challenge(&status, &retry.original.headers));
+    assert_ne!(
+        first.original.cseq_header()?.seq()?,
+        retry.original.cseq_header()?.seq()?
+    );
+    assert_ne!(first.original.via_header()?, retry.original.via_header()?);
+    Ok(retry)
+}
+
+struct CancelOnRetry {
+    dialog: std::sync::Arc<std::sync::Mutex<Option<InviteDialog>>>,
+    trying: std::sync::atomic::AtomicBool,
+}
+
+impl MessageInspector for CancelOnRetry {
+    fn before_send(&self, msg: SipMessage, _dest: Option<&SipAddr>) -> SipMessage {
+        use futures::FutureExt;
+        if let SipMessage::Request(req) = &msg {
+            if req.method == Method::Invite
+                && answers_challenge(&StatusCode::ProxyAuthenticationRequired, &req.headers)
+            {
+                // A retransmission passes here again.
+                let Some(dialog) = self.dialog.lock().unwrap().take() else {
+                    return msg;
+                };
+                // Poll inside send(), before the retry can reach the peer.
+                dialog
+                    .cancel()
+                    .now_or_never()
+                    .expect("CANCEL must be deferred")
+                    .unwrap();
+                assert!(dialog.id().remote_tag.is_empty());
+                assert_eq!(
+                    dialog.initial_request().via_header().unwrap(),
+                    req.via_header().unwrap()
+                );
+            } else if req.method == Method::Cancel {
+                assert!(
+                    self.trying.load(std::sync::atomic::Ordering::SeqCst),
+                    "CANCEL before 100"
+                );
+            }
+        }
+        msg
+    }
+
+    fn after_received(&self, msg: SipMessage, _from: Option<&SipAddr>) -> SipMessage {
+        // The first INVITE gets 180. Only the retry gets 100.
+        if matches!(&msg, SipMessage::Response(resp) if resp.status_code == StatusCode::Trying) {
+            self.trying.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        msg
+    }
+}
+
+#[tokio::test]
+async fn test_auth_retry_defers_cancel_until_its_own_provisional() -> crate::Result<()> {
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let inspector = CancelOnRetry {
+        dialog: pending.clone(),
+        trying: false.into(),
+    };
+    let (p, mut incoming) = peers_with_inspector(Some(Box::new(inspector))).await?;
+    let opt = invite_option(&p, Some(credential()));
+    let layer = std::sync::Arc::new(p.uac_layer);
+    let (states, _events) = unbounded_channel();
+    let (dialog, call) = layer.do_invite_future(opt, states)?;
+    *pending.lock().unwrap() = Some(dialog);
+    let peer = async {
+        let mut retry = challenge_after_provisional(&mut incoming, StatusCode::Ringing).await?;
+        let invite = retry.original.clone();
+        retry.reply(StatusCode::Trying).await?;
+        let Some(SipMessage::Request(cancel)) = retry.receive().await else {
+            panic!("missing CANCEL");
+        };
+        super::test_cancel_destination::assert_cancels(&cancel, &invite, None);
+        retry.reply(StatusCode::RequestTerminated).await?;
+        Ok::<_, crate::Error>(())
+    };
+    let ((_, resp), ()) = tokio::time::timeout(PROMPT, async { tokio::try_join!(call, peer) })
+        .await
+        .expect("cancelled retry did not complete")?;
+    assert_eq!(resp.unwrap().status_code, StatusCode::RequestTerminated);
+    p.token.cancel();
+    Ok(())
+}
+
+/// A stale nonce would allow another retry, unless cancelled before the challenge.
+#[tokio::test]
+async fn test_auth_retry_cancel_before_stale_challenge() -> crate::Result<()> {
+    let (p, mut incoming) = peers().await?;
+    let opt = invite_option(&p, Some(credential()));
+    let layer = std::sync::Arc::new(p.uac_layer);
+    let (states, _events) = unbounded_channel();
+    let (dialog, join) = layer.do_invite_async(opt, states)?;
+    tokio::time::timeout(PROMPT, async {
+        let mut retry = challenge_after_provisional(&mut incoming, StatusCode::Trying).await?;
+        tokio::select! {
+            result = dialog.cancel() => result?,
+            msg = retry.receive() => panic!("CANCEL before a provisional: {msg:?}"),
+        }
+        retry
+            .reply_with(
+                StatusCode::ProxyAuthenticationRequired,
+                vec![ProxyAuthenticate::new(STALE_CHALLENGE).into()],
+                None,
+            )
+            .await?;
+        let (_, resp) = tokio::select! {
+            result = join => result.unwrap()?,
+            _ = incoming.recv() => panic!("retried a cancelled INVITE"),
+        };
+        assert_eq!(
+            resp.unwrap().status_code,
+            StatusCode::ProxyAuthenticationRequired
+        );
+        assert!(dialog.state().is_terminated());
+        Ok::<_, crate::Error>(())
+    })
+    .await
+    .expect("stale challenge did not end the INVITE")?;
+    p.token.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_auth_retry_reports_calling_and_trying_again() -> crate::Result<()> {
+    let (p, mut incoming) = peers().await?;
+    let opt = invite_option(&p, Some(credential()));
+    let layer = std::sync::Arc::new(p.uac_layer);
+    let (states, mut events) = unbounded_channel();
+    let (dialog, join) = layer.do_invite_async(opt, states)?;
+    tokio::time::timeout(PROMPT, async {
+        let mut retry = challenge_after_provisional(&mut incoming, StatusCode::Trying).await?;
+        retry.reply(StatusCode::Trying).await?;
+        let contact = Contact::new(format!("<sip:bob@127.0.0.1:{}>", p.uas_port));
+        retry
+            .reply_with(StatusCode::OK, vec![contact.into()], None)
+            .await?;
+        let (_, resp) = join.await.unwrap()?;
+        assert_eq!(resp.unwrap().status_code, StatusCode::OK);
+        for _ in 0..2 {
+            assert!(matches!(events.try_recv(), Ok(DialogState::Calling(_))));
+            assert!(matches!(events.try_recv(), Ok(DialogState::Trying(_))));
+        }
+        assert!(dialog.state().is_confirmed());
+        Ok::<_, crate::Error>(())
+    })
+    .await
+    .expect("authenticated INVITE did not complete")?;
     p.token.cancel();
     Ok(())
 }

@@ -532,24 +532,23 @@ impl InviteDialog {
                             break;
                         }
                         if let Some(credential) = &self.inner.credential {
-                            *tx = handle_client_authenticate(
+                            let retry = handle_client_authenticate(
                                 self.inner.increment_local_seq(),
                                 tx,
-                                resp,
+                                resp.clone(),
                                 credential,
                             )
                             .await?;
-                            self.inner.reserve_invite(tx)?;
-                            tx.track_receipt_times(self.inner.lifecycle.lock().sender.is_some());
-                            tx.send().await?;
-                            self.inner.set_server_connection(tx.connection.clone());
-                            self.inner.record_invite_destination(tx);
-                            self.inner.update_remote_tag("").ok();
-                            {
-                                let mut req = self.inner.initial_request.lock();
-                                *req = tx.original.clone();
+                            if self.inner.begin_invite_retry(&retry)? {
+                                *tx = retry;
+                                tx.track_receipt_times(
+                                    self.inner.lifecycle.lock().sender.is_some(),
+                                );
+                                tx.send().await?;
+                                self.inner.set_server_connection(tx.connection.clone());
+                                self.inner.record_invite_destination(tx);
+                                continue;
                             }
-                            continue;
                         } else {
                             // No credential to retry with: the challenge is the
                             // final response (RFC 3261 §22.2, §22.3).

@@ -137,7 +137,8 @@ impl TransactionHandle {
 ///
 /// # States
 ///
-/// * `Calling` - Initial state when a dialog is created for an outgoing INVITE
+/// * `Calling` - Initial state when a dialog is created for an outgoing INVITE;
+///   again for each INVITE that is resent with credentials
 /// * `Trying` - Dialog has received a 100 Trying response
 /// * `Early` - Dialog is in early state (1xx response received, except 100)
 /// * `WaitAck` - Server dialog waiting for ACK after sending 2xx response
@@ -2691,6 +2692,24 @@ impl DialogInner {
         // applied, while still holding it, so notifications follow the order
         // in which the state changed.
         self.transition_locked(&mut self.state.lock(), state);
+    }
+
+    /// Publish an authenticated INVITE before sending it. Under the lock
+    /// `cancel()` takes, either the challenge ends the INVITE or CANCEL
+    /// waits for a provisional response to the new transaction (RFC 3261 §9.1).
+    /// Returns whether the retry should be sent.
+    pub(super) fn begin_invite_retry(&self, tx: &Transaction) -> Result<bool> {
+        let mut state = self.state.lock();
+        if self.cancel_requested.load(Ordering::SeqCst) || !state.can_cancel() {
+            return Ok(false);
+        }
+        self.reserve_invite(tx)?;
+
+        self.update_remote_tag("")?;
+        let id = self.id.lock().clone();
+        *self.initial_request.lock() = tx.original.clone();
+        self.transition_locked(&mut state, DialogState::Calling(id));
+        Ok(true)
     }
 
     /// `handle()` announcing an initial INVITE: re-enters `Calling` only while
