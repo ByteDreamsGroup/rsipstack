@@ -139,16 +139,25 @@ async fn assert_handshake_timeout(listener: SipConnection, addr: SocketAddr) -> 
     let cancel = CancellationToken::new();
     let layer = TransportLayer::new(cancel.clone());
     let (tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
-    layer.set_whitelist(move |_| {
-        tx.send(()).unwrap();
-        std::future::ready(true)
+    let paused = std::sync::Arc::new(tokio::sync::Notify::new());
+    layer.set_whitelist({
+        let paused = paused.clone();
+        move |_| {
+            tx.send(()).unwrap();
+            let paused = paused.clone();
+            async move {
+                paused.notified().await;
+                true
+            }
+        }
     });
     layer.add_transport(listener);
     layer.serve_listens().await?;
     let mut client = tokio::net::TcpStream::connect(addr).await?.into_std()?;
     accepted.recv().await.expect("listener accepted connection");
+    // The handshake and its limit start in paused time.
     tokio::time::pause();
-
+    paused.notify_one();
     // Paused time advances only after the spawned handshake has run and is pending.
     tokio::time::sleep(Duration::from_millis(9950)).await;
     let mut buf = [0];
@@ -157,6 +166,8 @@ async fn assert_handshake_timeout(listener: SipConnection, addr: SocketAddr) -> 
         ErrorKind::WouldBlock
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
+    client.set_nonblocking(false)?;
+    client.set_read_timeout(Some(Duration::from_secs(1)))?;
     assert_eq!(client.read(&mut buf)?, 0);
     cancel.cancel();
     Ok(())
