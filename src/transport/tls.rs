@@ -480,8 +480,7 @@ impl TlsListenerConnection {
     /// its certificate chain and private key into rustls's own type.
     ///
     /// Later full handshakes present the new certificate. Open connections and resumed
-    /// sessions keep theirs. The caller makes sure that the key belongs to the chain, as
-    /// [`CertifiedKey::from_der`] does.
+    /// sessions keep theirs. The caller makes sure that the key belongs to the chain.
     ///
     /// # Errors
     ///
