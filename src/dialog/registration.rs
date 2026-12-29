@@ -114,6 +114,12 @@ pub struct Registration {
     pub last_seq: u32,
     pub endpoint: EndpointInnerRef,
     pub credential: Option<Credential>,
+    /// Send REGISTER and authentication retries on this connection, skipping lookup.
+    ///
+    /// The caller chooses the transport: a `sips:` registrar needs a TLS connection.
+    /// A UDP connection needs an IP address in the server URI or `outbound_proxy`.
+    /// A failed stream write returns 503. `register` never replaces the connection.
+    pub connection: Option<SipConnection>,
     pub contact: Option<crate::sip::typed::Contact>,
     pub allow: Option<crate::sip::headers::Allow>,
     /// Public address detected by the server (IP and port)
@@ -186,6 +192,7 @@ impl Registration {
             last_seq: 0,
             endpoint,
             credential,
+            connection: None,
             contact: None,
             allow: None,
             public_address: None,
@@ -451,26 +458,33 @@ impl Registration {
         //
         // With an outbound proxy the packets go to the proxy, so look that up
         // instead: the registrar domain may not even resolve from here.
+        //
+        // A given connection needs no lookup.
         let proxy_target = self.outbound_proxy_target(&server);
-        let via_target = match &proxy_target {
-            Some(proxy) => Ok(proxy.clone()),
-            None => SipAddr::try_from(&server),
-        };
-        let via = match via_target {
-            Ok(target_addr) => {
-                match self
-                    .endpoint
-                    .transport_layer
-                    .lookup(&target_addr, None)
-                    .await
-                {
-                    Ok((connection, _resolved)) => self
+        let via = if let Some(connection) = &self.connection {
+            self.endpoint
+                .get_via(Some(connection.get_addr().clone()), None)?
+        } else {
+            let via_target = match &proxy_target {
+                Some(proxy) => Ok(proxy.clone()),
+                None => SipAddr::try_from(&server),
+            };
+            match via_target {
+                Ok(target_addr) => {
+                    match self
                         .endpoint
-                        .get_via(Some(connection.get_addr().clone()), None)?,
-                    Err(_) => self.endpoint.get_via(None, None)?,
+                        .transport_layer
+                        .lookup(&target_addr, None)
+                        .await
+                    {
+                        Ok((connection, _resolved)) => self
+                            .endpoint
+                            .get_via(Some(connection.get_addr().clone()), None)?,
+                        Err(_) => self.endpoint.get_via(None, None)?,
+                    }
                 }
+                Err(_) => self.endpoint.get_via(None, None)?,
             }
-            Err(_) => self.endpoint.get_via(None, None)?,
         };
 
         // Contact address selection priority:
@@ -537,12 +551,18 @@ impl Registration {
         }
 
         let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
-        let mut tx = Transaction::new_client(key, request, self.endpoint.clone(), None);
+        let mut tx =
+            Transaction::new_client(key, request, self.endpoint.clone(), self.connection.clone());
 
         // Override transport destination if outbound proxy is configured.
         // This keeps the domain in SIP headers (Request-URI, From, To) while
         // sending all packets to the pinned proxy IP for NAT consistency.
-        if proxy_target.is_some() {
+        // A given reliable connection reports its own peer as the destination.
+        let given_peer = self
+            .connection
+            .as_ref()
+            .is_some_and(SipConnection::is_reliable);
+        if proxy_target.is_some() && !given_peer {
             tx.destination = proxy_target;
         }
 
