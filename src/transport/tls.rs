@@ -322,7 +322,8 @@ impl TlsListenerConnection {
     ///
     /// The handshakes and a later [`Self::reload_tls_config`] use rustls's
     /// process-wide crypto provider, as described at [`TlsConfig`]. If rustls has none,
-    /// this call panics. A reload still takes PEM with a PKCS#8 or PKCS#1 key.
+    /// this call panics. [`Self::reload_certified_key`] takes another loaded certificate.
+    /// `reload_tls_config` takes PEM with a PKCS#8 or PKCS#1 key.
     pub async fn with_certified_key(
         local_addr: SocketAddr,
         external: Option<SocketAddr>,
@@ -478,7 +479,9 @@ impl TlsListenerConnection {
     /// Like [`Self::reload_tls_config`], for an application that has already loaded
     /// its certificate chain and private key into rustls's own type.
     ///
-    /// Later handshakes present the new certificate. Open connections keep theirs.
+    /// Later full handshakes present the new certificate. Open connections and resumed
+    /// sessions keep theirs. Fails if the listener has no certificate yet: one made with
+    /// [`Self::new`] loads it in [`Self::serve_listener`].
     pub fn reload_certified_key(&self, certified_key: Arc<CertifiedKey>) -> Result<()> {
         self.cert_resolver()?.replace(certified_key);
         Ok(())
