@@ -90,6 +90,10 @@ impl TcpListenerConnection {
     }
 }
 
+/// How long a client may take for its TLS handshake or its WebSocket upgrade.
+#[cfg(any(feature = "rustls", feature = "websocket"))]
+pub(crate) const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How long the kernel waits for a peer that takes no data before it ends the
 /// connection: 64 * T1, the default lifetime of a SIP transaction.
 #[cfg(any(target_os = "linux", target_os = "android"))]

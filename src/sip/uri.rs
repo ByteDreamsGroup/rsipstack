@@ -34,10 +34,18 @@ impl FromStr for Scheme {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Hash, Default)]
+#[derive(PartialEq, Eq, Clone, Hash, Default)]
 pub struct Auth {
     pub user: String,
     pub password: Option<String>,
+}
+
+impl fmt::Debug for Auth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Auth")
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Display for Auth {
