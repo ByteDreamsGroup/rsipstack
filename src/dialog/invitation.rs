@@ -256,7 +256,8 @@ impl Drop for DialogGuardForUnconfirmed {
                     if calling {
                         invite_tx.stop_retransmissions();
                         let window = invite_tx.endpoint_inner.option.t1x64;
-                        let first = wait_response(&mut invite_tx, window, false, None).await;
+                        let first =
+                            wait_response(&mut invite_tx, window, false, &client_dialog).await;
                         if !first
                             .as_ref()
                             .is_some_and(|r| r.status_code.kind() == StatusCodeKind::Provisional)
@@ -297,8 +298,7 @@ impl Drop for DialogGuardForUnconfirmed {
                     // before the final response is still PRACKed (RFC 3262 §4)
                     // without blocking final-response handling.
                     let final_response =
-                        wait_response(&mut invite_tx, final_window, true, Some(&client_dialog))
-                            .await;
+                        wait_response(&mut invite_tx, final_window, true, &client_dialog).await;
                     // Closing the command channel terminates the dialog loop.
                     drop(invite_tx);
                     bye_if_2xx(&client_dialog, final_response).await;
@@ -392,23 +392,29 @@ async fn prack_if_reliable(dialog: &InviteDialog, resp: &Response) {
     }
 }
 
-/// Wait up to `limit` for the INVITE transaction's first response, or its
+/// Wait up to `limit` for the initial INVITE transaction's first response, or its
 /// first final one.
 async fn wait_response(
     invite_tx: &mut Transaction,
     limit: core::time::Duration,
     final_only: bool,
-    prack_dialog: Option<&InviteDialog>,
+    dialog: &InviteDialog,
 ) -> Option<Response> {
     let wait = async {
-        while let Some(msg) = invite_tx.receive().await {
+        while let Some(msg) = invite_tx
+            .receive_with_response_observer(|resp, _| {
+                if resp.status_code.kind() == StatusCodeKind::Successful {
+                    dialog.inner.update_route_set_from_response(resp);
+                }
+                dialog.inner.ack_destination(resp)
+            })
+            .await
+        {
             if let SipMessage::Response(resp) = msg {
                 if !final_only || resp.status_code.kind() != StatusCodeKind::Provisional {
                     return Some(resp);
                 }
-                if let Some(dialog) = prack_dialog {
-                    prack_if_reliable(dialog, &resp).await;
-                }
+                prack_if_reliable(dialog, &resp).await;
             }
         }
         None

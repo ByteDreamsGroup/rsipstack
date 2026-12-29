@@ -3,6 +3,7 @@ use super::endpoint::EndpointInnerRef;
 use super::invite_usage::{InviteReservation, InviteUsage};
 use super::key::TransactionKey;
 use super::{SipConnection, TransactionState, TransactionTimer, TransactionType};
+use crate::dialog::lifecycle::LifecycleTime;
 use crate::dialog::DialogId;
 use crate::platform::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::platform::sync::Mutex;
@@ -772,7 +773,7 @@ impl Transaction {
     /// Reuses an ACK cached by dialog identity and INVITE CSeq, or builds one
     /// from `last_response` and the original INVITE. A non-2xx ACK follows
     /// the INVITE. A 2xx ACK follows the route set, then Contact unless
-    /// symmetric UDP selects the INVITE destination instead of Contact.
+    /// symmetric UDP selects the stored peer or the INVITE destination.
     /// For connection-oriented transports the ACK reuses
     /// the flow the response arrived on (RFC 7118 §5) instead of dialing
     /// the Record-Route/Contact target. The ACK is recorded as `last_ack`
@@ -1010,7 +1011,7 @@ impl Transaction {
     /// dedicated cancellation channel that the transaction itself
     /// observes via `TransactionEvent::Terminate`.
     pub async fn receive(&mut self) -> Option<SipMessage> {
-        self.receive_with_response_observer(|_, _| {}).await
+        self.receive_with_response_observer(|_, _| None).await
     }
 
     /// Release dialog send ordering once the request has first been handed to
@@ -1018,27 +1019,24 @@ impl Transaction {
     pub(crate) async fn receive_with_write_callback(
         &mut self,
         on_write: impl FnOnce() + Send,
+        mut observer: impl FnMut(&Response, LifecycleTime) -> Option<SipAddr> + Send,
     ) -> Option<SipMessage> {
-        let mut on_write = Some(on_write);
-        loop {
-            if self.request_written {
-                if let Some(callback) = on_write.take() {
-                    callback();
-                }
-                return self.receive().await;
-            }
+        while !self.request_written {
             let event = self.tu_receiver.recv().await?;
-            if let Some(result) = self.dispatch_event(event).await {
+            if let Some(result) = self.dispatch_event_observed(event, &mut observer).await {
                 return result;
             }
         }
+        on_write();
+        self.receive_with_response_observer(observer).await
     }
 
     /// Let the dialog install its state before an automatic ACK can suspend
     /// reception. The observer is synchronous and only sees accepted responses.
+    /// It may supply the dialog destination for an automatic 2xx ACK.
     pub(crate) async fn receive_with_response_observer(
         &mut self,
-        mut observer: impl FnMut(&Response, crate::dialog::lifecycle::LifecycleTime) + Send,
+        mut observer: impl FnMut(&Response, LifecycleTime) -> Option<SipAddr> + Send,
     ) -> Option<SipMessage> {
         while let Some(event) = self.tu_receiver.recv().await {
             if let Some(result) = self.dispatch_event_observed(event, &mut observer).await {
@@ -1054,13 +1052,13 @@ impl Transaction {
         &mut self,
         event: TransactionEvent,
     ) -> Option<Option<SipMessage>> {
-        self.dispatch_event_observed(event, &mut |_, _| {}).await
+        self.dispatch_event_observed(event, &mut |_, _| None).await
     }
 
     async fn dispatch_event_observed(
         &mut self,
         event: TransactionEvent,
-        observer: &mut (impl FnMut(&Response, crate::dialog::lifecycle::LifecycleTime) + Send),
+        observer: &mut (impl FnMut(&Response, LifecycleTime) -> Option<SipAddr> + Send),
     ) -> Option<Option<SipMessage>> {
         match event {
             TransactionEvent::Received(msg, connection) => {
@@ -1369,7 +1367,7 @@ impl Transaction {
         &mut self,
         resp: Response,
         connection: Option<SipConnection>,
-        observer: &mut (impl FnMut(&Response, crate::dialog::lifecycle::LifecycleTime) + Send),
+        observer: &mut (impl FnMut(&Response, LifecycleTime) -> Option<SipAddr> + Send),
     ) -> Option<SipMessage> {
         match self.transaction_type {
             TransactionType::ServerInvite | TransactionType::ServerNonInvite => return None,
@@ -1502,12 +1500,17 @@ impl Transaction {
 
         self.transition(new_state).ok();
 
-        observer(
+        let ack_destination = observer(
             &resp,
             self.last_received_at
                 .unwrap_or_else(crate::dialog::lifecycle::LifecycleTime::now),
         );
         if auto_ack_client_invite {
+            if let Some(addr) = ack_destination
+                .filter(|_| !connection.as_ref().is_some_and(SipConnection::is_reliable))
+            {
+                self.destination = Some(addr);
+            }
             self.last_ack_sent = false;
             self.last_response_connection = connection.clone();
             if let Err(e) = self.send_ack(connection).await {
