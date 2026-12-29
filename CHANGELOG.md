@@ -3,6 +3,7 @@
 ## 0.8.13
 
 - REGISTER keeps a caller-supplied Contact address across authentication retries and refreshes.
+- Debug output for `DigestGenerator` and SIP URI `Auth` omits passwords.
 - Invalid UTF-8 in display names, reason phrases, descriptive fields and unknown
   headers becomes U+FFFD in replies and forwarded messages. SIP-ETag and
   SIP-If-Match reject invalid UTF-8. UDP now checks later
