@@ -518,6 +518,139 @@ async fn test_cancelled_invite_is_not_retried_with_credential() -> crate::Result
     Ok(())
 }
 
+async fn challenge_after_provisional(
+    incoming: &mut TransactionReceiver,
+    provisional: StatusCode,
+) -> crate::Result<crate::transaction::Transaction> {
+    let mut first = incoming.recv().await.unwrap();
+    if provisional == StatusCode::Ringing {
+        first.original.to_header_mut()?.mut_tag("early".into())?;
+        first
+            .reply_with(
+                provisional,
+                vec![RecordRoute::new("<sip:proxy.example.com;lr>").into()],
+                None,
+            )
+            .await?;
+    } else {
+        first.reply(provisional).await?;
+    }
+    let status = StatusCode::ProxyAuthenticationRequired;
+    first
+        .reply_with(status.clone(), vec![challenge_header(&status)], None)
+        .await?;
+    let retry = incoming.recv().await.unwrap();
+    assert!(answers_challenge(&status, &retry.original.headers));
+    assert_ne!(
+        first.original.cseq_header()?.seq()?,
+        retry.original.cseq_header()?.seq()?
+    );
+    assert_ne!(first.original.via_header()?, retry.original.via_header()?);
+    Ok(retry)
+}
+
+#[tokio::test]
+async fn test_auth_retry_defers_cancel_until_its_own_provisional() -> crate::Result<()> {
+    let (p, mut incoming) = peers().await?;
+    let opt = invite_option(&p, Some(credential()));
+    let layer = std::sync::Arc::new(p.uac_layer);
+    let (states, _events) = unbounded_channel();
+    let (dialog, join) = layer.do_invite_async(opt, states)?;
+    tokio::time::timeout(PROMPT, async {
+        let mut retry = challenge_after_provisional(&mut incoming, StatusCode::Ringing).await?;
+        let invite = retry.original.clone();
+        let snapshot = dialog.snapshot();
+        assert!(snapshot.id.remote_tag.is_empty());
+        assert!(snapshot.to.tag().is_none());
+        assert!(snapshot.route_set.is_empty());
+
+        tokio::select! {
+            result = dialog.cancel() => result?,
+            msg = retry.receive() => panic!("CANCEL before a provisional: {msg:?}"),
+        }
+        retry.reply(StatusCode::Trying).await?;
+        let Some(crate::sip::SipMessage::Request(cancel)) = retry.receive().await else {
+            panic!("missing CANCEL");
+        };
+        super::test_cancel_destination::assert_cancels(&cancel, &invite, None);
+        retry.reply(StatusCode::RequestTerminated).await?;
+        let (_, resp) = join.await.unwrap()?;
+        assert_eq!(resp.unwrap().status_code, StatusCode::RequestTerminated);
+        Ok::<_, crate::Error>(())
+    })
+    .await
+    .expect("cancelled retry did not complete")?;
+    p.token.cancel();
+    Ok(())
+}
+
+/// A stale nonce would allow another retry, unless cancelled before the challenge.
+#[tokio::test]
+async fn test_auth_retry_cancel_before_stale_challenge() -> crate::Result<()> {
+    let (p, mut incoming) = peers().await?;
+    let opt = invite_option(&p, Some(credential()));
+    let layer = std::sync::Arc::new(p.uac_layer);
+    let (states, _events) = unbounded_channel();
+    let (dialog, join) = layer.do_invite_async(opt, states)?;
+    tokio::time::timeout(PROMPT, async {
+        let mut retry = challenge_after_provisional(&mut incoming, StatusCode::Trying).await?;
+        tokio::select! {
+            result = dialog.cancel() => result?,
+            msg = retry.receive() => panic!("CANCEL before a provisional: {msg:?}"),
+        }
+        retry
+            .reply_with(
+                StatusCode::ProxyAuthenticationRequired,
+                vec![ProxyAuthenticate::new(STALE_CHALLENGE).into()],
+                None,
+            )
+            .await?;
+        let (_, resp) = tokio::select! {
+            result = join => result.unwrap()?,
+            _ = incoming.recv() => panic!("retried a cancelled INVITE"),
+        };
+        assert_eq!(
+            resp.unwrap().status_code,
+            StatusCode::ProxyAuthenticationRequired
+        );
+        assert!(dialog.state().is_terminated());
+        Ok::<_, crate::Error>(())
+    })
+    .await
+    .expect("stale challenge did not end the INVITE")?;
+    p.token.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_auth_retry_reports_calling_and_trying_again() -> crate::Result<()> {
+    let (p, mut incoming) = peers().await?;
+    let opt = invite_option(&p, Some(credential()));
+    let layer = std::sync::Arc::new(p.uac_layer);
+    let (states, mut events) = unbounded_channel();
+    let (dialog, join) = layer.do_invite_async(opt, states)?;
+    tokio::time::timeout(PROMPT, async {
+        let mut retry = challenge_after_provisional(&mut incoming, StatusCode::Trying).await?;
+        retry.reply(StatusCode::Trying).await?;
+        let contact = Contact::new(format!("<sip:bob@127.0.0.1:{}>", p.uas_port));
+        retry
+            .reply_with(StatusCode::OK, vec![contact.into()], None)
+            .await?;
+        let (_, resp) = join.await.unwrap()?;
+        assert_eq!(resp.unwrap().status_code, StatusCode::OK);
+        for _ in 0..2 {
+            assert!(matches!(events.try_recv(), Ok(DialogState::Calling(_))));
+            assert!(matches!(events.try_recv(), Ok(DialogState::Trying(_))));
+        }
+        assert!(dialog.state().is_confirmed());
+        Ok::<_, crate::Error>(())
+    })
+    .await
+    .expect("authenticated INVITE did not complete")?;
+    p.token.cancel();
+    Ok(())
+}
+
 const STALE_CHALLENGE: &str =
     r#"Digest realm="example.com", nonce="0f9e8d7c6b5a", stale=true, algorithm=MD5"#;
 

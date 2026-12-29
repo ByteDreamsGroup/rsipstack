@@ -2693,6 +2693,30 @@ impl DialogInner {
         self.transition_locked(&mut self.state.lock(), state);
     }
 
+    /// Publish an authenticated INVITE before sending it. Under the lock
+    /// `cancel()` takes, either the challenge ends the INVITE or CANCEL
+    /// waits for a provisional response to the new transaction (§9.1).
+    pub(super) fn begin_invite_retry(&self, tx: &Transaction) -> Result<bool> {
+        let mut state = self.state.lock();
+        if self.cancel_requested.load(Ordering::SeqCst) || !state.can_cancel() {
+            return Ok(false);
+        }
+        self.reserve_invite(tx)?;
+
+        // A tagged 18x before the challenge belongs to the old early dialog.
+        *self.to.lock() = tx.original.to_header()?.typed()?;
+        self.route_set.lock().clear();
+        self.clear_remote_reliable();
+        let id = {
+            let mut id = self.id.lock();
+            id.remote_tag.clear();
+            id.clone()
+        };
+        *self.initial_request.lock() = tx.original.clone();
+        self.transition_locked(&mut state, DialogState::Calling(id));
+        Ok(true)
+    }
+
     /// `handle()` announcing an initial INVITE: re-enters `Calling` only while
     /// the dialog is still `Calling`. Checked under the state lock `accept()`,
     /// `ringing()` and `reject()` take, so one that ran first (`WaitAck`,
