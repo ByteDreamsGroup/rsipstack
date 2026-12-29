@@ -565,7 +565,10 @@ impl MessageInspector for CancelOnRetry {
             if req.method == Method::Invite
                 && answers_challenge(&StatusCode::ProxyAuthenticationRequired, &req.headers)
             {
-                let dialog = self.dialog.lock().unwrap().take().unwrap();
+                // A retransmission passes here again.
+                let Some(dialog) = self.dialog.lock().unwrap().take() else {
+                    return msg;
+                };
                 // Poll inside send(), before the retry can reach the peer.
                 dialog
                     .cancel()
