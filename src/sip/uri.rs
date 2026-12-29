@@ -342,6 +342,17 @@ pub enum Param {
     Other(OtherParam, Option<OtherParamValue>),
 }
 
+impl Param {
+    /// `lr` with or without a value.
+    fn is_lr(&self) -> bool {
+        match self {
+            Self::Lr => true,
+            Self::Other(name, _) => name.value().eq_ignore_ascii_case("lr"),
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for Param {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -827,12 +838,7 @@ pub trait ParamsExt {
         })
     }
     fn has_lr(&self) -> bool {
-        self.params().iter().any(|p| {
-            matches!(p, Param::Lr)
-                || matches!(p, Param::Other(name, Some(value))
-                    if name.value().eq_ignore_ascii_case("lr")
-                        && value.value().eq_ignore_ascii_case("on"))
-        })
+        self.params().iter().any(Param::is_lr)
     }
     fn expires(&self) -> Option<&str> {
         self.params().iter().find_map(|p| {
@@ -938,7 +944,7 @@ pub trait ParamsExt {
         self.params_mut().retain(|p| !matches!(p, Param::Rport(_)));
     }
     fn remove_lr(&mut self) {
-        self.params_mut().retain(|p| !matches!(p, Param::Lr));
+        self.params_mut().retain(|p| !p.is_lr());
     }
     fn remove_param(&mut self, name: &str) {
         self.params_mut().retain(|p| {
@@ -1084,10 +1090,23 @@ mod tests {
     }
 
     #[test]
-    fn uri_lr_on_is_treated_as_loose_route() {
-        let uri = parse_uri("sip:proxy.restsend.com;lr=on").unwrap();
-        assert!(uri.has_lr());
-        assert_eq!(uri.to_string(), "sip:proxy.restsend.com;lr=on");
+    fn uri_lr_with_any_value_is_treated_as_loose_route() {
+        for text in [
+            "sip:proxy.example.com;lr=on",
+            "sip:proxy.example.com;lr=true",
+            "sip:proxy.example.com;lr=yes",
+            "sip:proxy.example.com;lr=1",
+            "sip:proxy.example.com;LR=Other",
+        ] {
+            let mut uri = parse_uri(text).unwrap();
+            assert!(uri.has_lr());
+            assert_eq!(uri.to_string(), text);
+            uri.remove_lr();
+            assert!(!uri.has_lr());
+        }
+        assert!(!parse_uri("sip:proxy.example.com;lrx=true")
+            .unwrap()
+            .has_lr());
     }
 
     #[test]
