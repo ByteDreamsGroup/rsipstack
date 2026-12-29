@@ -407,13 +407,9 @@ impl Registration {
     ///
     /// # Contact Header
     ///
-    /// The method will automatically update the Contact header with the public
-    /// address discovered during the registration process. This is essential
-    /// for proper NAT traversal in SIP communications.
-    ///
-    /// If you want to use a specific Contact header, you can set it manually
-    /// before calling this method.
-    ///
+    /// A generated Contact follows the public address learned from the
+    /// registrar. Set `contact` to keep a specific address across authentication
+    /// retries and refreshes.
     pub async fn register(
         &mut self,
         server: crate::sip::Uri,
@@ -528,8 +524,6 @@ impl Registration {
             None,
         );
 
-        // Thanks to https://github.com/restsend/rsipstack/issues/32
-        let contact_for_retry = contact.clone();
         // The Contact of the request that finally gets the 200 OK; matched
         // against the response bindings to find the granted expiration.
         let mut sent_contact = contact.clone();
@@ -594,15 +588,6 @@ impl Registration {
                                 "updated public address from 401 response"
                             );
                             self.public_address = received;
-                            // Update the Contact's host/port but preserve URI params
-                            // (e.g., transport=tcp) so they persist across re-registrations.
-                            if let Some(ref mut contact) = self.contact {
-                                if let Some(ref pa) = self.public_address {
-                                    contact.uri.host_with_port = pa.clone();
-                                }
-                            } else {
-                                self.contact = None;
-                            }
                         }
 
                         if !auth.should_answer(&resp) {
@@ -615,27 +600,13 @@ impl Registration {
 
                             tx = handle_client_authenticate(self.last_seq, &tx, resp, cred).await?;
 
-                            // Update Contact in the retry request to use the discovered
-                            // public address (rport/received from 401 Via header).
-                            // handle_client_authenticate clones tx.original which has
-                            // the stale Contact from the initial REGISTER.
-                            if let Some(ref pa) = self.public_address {
-                                let new_contact_uri = crate::sip::Uri {
-                                    auth: contact_for_retry.uri.auth.clone(),
-                                    scheme: Some(crate::sip::Scheme::Sip),
-                                    host_with_port: pa.clone(),
-                                    // Preserve URI params (e.g., transport=tcp) from original Contact
-                                    params: contact_for_retry.uri.params.clone(),
-                                    headers: vec![],
-                                };
-                                let mut new_contact = contact_for_retry.clone();
-                                new_contact.uri = new_contact_uri;
-                                tx.original
-                                    .headers
-                                    .retain(|h| !matches!(h, crate::sip::Header::Contact(_)));
-                                sent_contact = new_contact.clone();
-                                tx.original.headers.unique_push(new_contact.into());
+                            // Only a generated Contact follows the address learned from Via.
+                            if self.contact.is_none() {
+                                if let Some(ref pa) = self.public_address {
+                                    sent_contact.uri.host_with_port = pa.clone();
+                                }
                             }
+                            tx.original.headers.unique_push(sent_contact.clone().into());
 
                             tx.send().await?;
                             continue;
