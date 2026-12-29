@@ -323,7 +323,7 @@ async fn test_reload_tls_config_reaches_handshake() -> Result<()> {
 }
 
 /// A listener made from a loaded `CertifiedKey` presents it, and a later
-/// `reload_tls_config` still replaces it.
+/// `reload_tls_config` or `reload_certified_key` replaces it.
 #[cfg(feature = "rustls")]
 #[tokio::test]
 async fn test_certified_key_reaches_handshake() -> Result<()> {
@@ -336,14 +336,14 @@ async fn test_certified_key_reaches_handshake() -> Result<()> {
 
     let (cert1, key1) = generate_test_cert("before.example.com")?;
     let (cert2, key2) = generate_test_cert("after.example.com")?;
+    let (cert3, key3) = generate_test_cert("last.example.com")?;
     let der1 = CertificateDer::from_pem_slice(cert1.as_bytes()).unwrap();
     let der2 = CertificateDer::from_pem_slice(cert2.as_bytes()).unwrap();
-    let certified_key = CertifiedKey::from_der(
-        vec![der1.clone()],
-        PrivateKeyDer::from_pem_slice(key1.as_bytes()).unwrap(),
-        &get_test_provider(),
-    )
-    .unwrap();
+    let der3 = CertificateDer::from_pem_slice(cert3.as_bytes()).unwrap();
+    let load = |cert: &CertificateDer<'static>, key: &str| {
+        let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+        Arc::new(CertifiedKey::from_der(vec![cert.clone()], key, &get_test_provider()).unwrap())
+    };
 
     // A free port; the listener binds with SO_REUSEADDR.
     let addr = {
@@ -353,7 +353,7 @@ async fn test_certified_key_reaches_handshake() -> Result<()> {
     let cancel = CancellationToken::new();
     let transport_layer = TransportLayer::new(cancel.clone());
     let listener =
-        TlsListenerConnection::with_certified_key(addr, None, Arc::new(certified_key)).await?;
+        TlsListenerConnection::with_certified_key(addr, None, load(&der1, &key1)).await?;
     listener
         .serve_listener(transport_layer.inner.clone())
         .await?;
@@ -371,6 +371,13 @@ async fn test_certified_key_reaches_handshake() -> Result<()> {
         .await
         .expect("second handshake timed out")?;
     assert_eq!(second, der2, "a reload replaces the loaded certificate");
+
+    listener.reload_certified_key(load(&der3, &key3))?;
+
+    let third = tokio::time::timeout(Duration::from_secs(5), handshake::presented_cert(addr))
+        .await
+        .expect("third handshake timed out")?;
+    assert_eq!(third, der3, "a loaded certificate replaces it again");
 
     cancel.cancel();
     Ok(())

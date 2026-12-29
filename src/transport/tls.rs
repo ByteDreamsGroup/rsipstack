@@ -192,13 +192,16 @@ impl ReloadableCertResolver {
             .map(|e| format!("expires={}", e))
             .unwrap_or_else(|| "expires=unknown".to_string());
 
-        let mut guard = self.key_and_cert.write();
-        guard.certified_key = certified_key;
+        self.replace(certified_key);
         warn!(
             "TLS certificate reloaded successfully [{}, {}]",
             sni_info, expires_info
         );
         Ok(())
+    }
+
+    fn replace(&self, certified_key: Arc<CertifiedKey>) {
+        self.key_and_cert.write().certified_key = certified_key;
     }
 }
 
@@ -469,14 +472,24 @@ impl TlsListenerConnection {
     }
 
     pub async fn reload_tls_config(&self, cert: Vec<u8>, key: Vec<u8>) -> Result<()> {
-        let resolver = {
-            let guard = self.inner.cert_resolver.lock();
-            guard
-                .as_ref()
-                .ok_or_else(|| Error::Error("No cert resolver available".to_string()))?
-                .clone()
-        };
-        resolver.reload(&cert, &key)
+        self.cert_resolver()?.reload(&cert, &key)
+    }
+
+    /// Like [`Self::reload_tls_config`], for an application that has already loaded
+    /// its certificate chain and private key into rustls's own type.
+    ///
+    /// Later handshakes present the new certificate. Open connections keep theirs.
+    pub fn reload_certified_key(&self, certified_key: Arc<CertifiedKey>) -> Result<()> {
+        self.cert_resolver()?.replace(certified_key);
+        Ok(())
+    }
+
+    fn cert_resolver(&self) -> Result<Arc<ReloadableCertResolver>> {
+        self.inner
+            .cert_resolver
+            .lock()
+            .clone()
+            .ok_or_else(|| Error::Error("No cert resolver available".to_string()))
     }
 }
 

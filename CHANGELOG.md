@@ -2,6 +2,7 @@
 
 ## 0.8.13
 
+- A TLS listener can take a renewed certificate and key as rustls's own type, without PEM.
 - Listeners close connections after 10 seconds if the TLS handshake or WebSocket upgrade is unfinished.
 - Registration can use a given connection for REGISTER and authentication retries.
 - REGISTER keeps a caller-supplied Contact address across authentication retries and refreshes.
