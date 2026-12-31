@@ -670,6 +670,15 @@ impl core::convert::TryInto<typed::AllowEvents> for AllowEvents {
         typed::AllowEvents::parse(self.0.trim())
     }
 }
+impl<'a> ToTypedHeader<'a> for InReplyTo {
+    type Typed = typed::InReplyTo;
+}
+impl core::convert::TryInto<typed::InReplyTo> for InReplyTo {
+    type Error = Error;
+    fn try_into(self) -> Result<typed::InReplyTo, Error> {
+        typed::InReplyTo::parse(self.0.trim())
+    }
+}
 
 impl<'a> ToTypedHeader<'a> for CSeq {
     type Typed = typed::CSeq;
@@ -869,6 +878,11 @@ impl core::convert::TryInto<typed::Contact> for Contact {
 // Typed -> Untyped conversions required by ToTypedHeader::Typed: Into<Self> bound
 impl core::convert::From<typed::AllowEvents> for AllowEvents {
     fn from(a: typed::AllowEvents) -> Self {
+        Self(a.to_string())
+    }
+}
+impl core::convert::From<typed::InReplyTo> for InReplyTo {
+    fn from(a: typed::InReplyTo) -> Self {
         Self(a.to_string())
     }
 }
