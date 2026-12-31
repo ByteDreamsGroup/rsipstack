@@ -46,7 +46,8 @@ cargo check --no-default-features --features platform-embassy
   `platform::tls::TlsConnector` seam: register a backend with
   `platform::tls::set_client_connector` and every
   `TlsConnection::connect` rides it. Host builds without a registered
-  connector keep using the built-in rustls path.
+  connector keep using the built-in rustls path. With a registered
+  connector, `TlsConnection::connect_from` rejects a local address.
 - **SIP over TCP (client role)** goes through the same seam: register a
   backend with `platform::tls::set_tcp_connector` and `;transport=tcp`
   targets are dialed through it. Builds with `platform-tokio` ignore this
