@@ -11,8 +11,8 @@ use crate::{
     Result,
 };
 use core::time::Duration;
-use std::{fmt, sync::Arc};
-use tokio::net::TcpStream;
+use std::{fmt, net::SocketAddr, sync::Arc};
+use tokio::net::{TcpSocket, TcpStream};
 use tracing::debug;
 
 type TcpInner =
@@ -29,9 +29,35 @@ impl TcpConnection {
         remote: &SipAddr,
         cancel_token: Option<CancellationToken>,
     ) -> Result<Self> {
-        let socket_addr = remote.get_socketaddr()?;
-        let stream = TcpStream::connect(socket_addr).await?;
+        Self::connect_from(remote, None, cancel_token).await
+    }
+
+    pub(crate) async fn connect_stream(
+        remote: SocketAddr,
+        local: Option<SocketAddr>,
+    ) -> Result<TcpStream> {
+        let stream = if let Some(addr) = local {
+            let socket = if remote.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
+            socket.bind(addr)?;
+            socket.connect(remote).await?
+        } else {
+            TcpStream::connect(remote).await?
+        };
         set_tcp_options(&stream);
+        Ok(stream)
+    }
+
+    /// Bind to the supplied local address before connecting. Port zero selects a free port.
+    pub async fn connect_from(
+        remote: &SipAddr,
+        local: Option<SocketAddr>,
+        cancel_token: Option<CancellationToken>,
+    ) -> Result<Self> {
+        let stream = Self::connect_stream(remote.get_socketaddr()?, local).await?;
 
         let local_addr = SipAddr {
             r#type: Some(crate::sip::transport::Transport::Tcp),
