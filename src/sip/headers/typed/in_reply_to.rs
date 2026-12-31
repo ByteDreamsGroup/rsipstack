@@ -1,3 +1,4 @@
+use super::parse_helpers::is_word;
 use crate::prelude::*;
 use crate::sip::{CallId, Error, Header};
 
@@ -13,10 +14,11 @@ impl InReplyTo {
             .split(',')
             .map(|item| {
                 let id = item.trim_matches([' ', '\t']);
-                if id.is_empty()
-                    || id.contains(char::is_whitespace)
-                    || id.contains(char::is_control)
-                {
+                let valid = match id.split_once('@') {
+                    Some((local, host)) => is_word(local) && is_word(host),
+                    None => is_word(id),
+                };
+                if !valid {
                     return Err(Error::ParseError("invalid In-Reply-To Call-ID".into()));
                 }
                 Ok(CallId::from(id))
@@ -69,6 +71,7 @@ mod tests {
     fn rejects_missing_or_malformed_call_ids() {
         for value in [
             "", " ", ",a", "a,", "a, ,b", "a,,b", "bad id", "a, b\tc", "a\0b", "a\r\n", "a,\u{7f}",
+            "a@@b", "@b", "a@", "a@b@c", "x;y", "a=b", "a#b", "a&b", "a@é",
         ] {
             assert!(InReplyTo::parse(value).is_err(), "{value:?}");
         }
@@ -76,6 +79,11 @@ mod tests {
 
     #[test]
     fn reads_call_ids_in_order_and_preserves_case() {
+        let word = r#"Ab09-.!%*_+`'~()<>:\"/[]?{}"#;
+        assert_eq!(
+            InReplyTo::parse(word).unwrap().call_ids,
+            [CallId::from(word)]
+        );
         let field = Field::new(" a@Example.org ,\tb ");
         let typed = field.typed().unwrap();
         assert_eq!(

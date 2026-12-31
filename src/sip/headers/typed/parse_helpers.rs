@@ -92,13 +92,37 @@ pub(crate) fn find_unquoted_lt(s: &str) -> Result<Option<usize>, Error> {
     Ok(lt_pos)
 }
 
+fn token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.' | b'!' | b'%' | b'*' | b'_' | b'+' | b'`' | b'\'' | b'~'
+        )
+}
+
 pub(super) fn is_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(token_byte)
+}
+
+/// RFC 3261 section 25.1: word includes every token character.
+pub(super) fn is_word(s: &str) -> bool {
     !s.is_empty()
         && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
+            token_byte(b)
                 || matches!(
                     b,
-                    b'-' | b'.' | b'!' | b'%' | b'*' | b'_' | b'+' | b'`' | b'\'' | b'~'
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'{'
+                        | b'}'
                 )
         })
 }
