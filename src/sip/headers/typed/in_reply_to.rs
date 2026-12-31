@@ -11,11 +11,18 @@ impl InReplyTo {
     pub fn parse(value: &str) -> Result<Self, Error> {
         let call_ids = value
             .split(',')
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(CallId::from)
-            .collect();
-        Ok(Self { call_ids })
+            .map(|item| {
+                let id = item.trim_matches([' ', '\t']);
+                if id.is_empty()
+                    || id.contains(char::is_whitespace)
+                    || id.contains(char::is_control)
+                {
+                    return Err(Error::ParseError("invalid In-Reply-To Call-ID".into()));
+                }
+                Ok(CallId::from(id))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::from(call_ids))
     }
 }
 
@@ -30,6 +37,12 @@ impl core::fmt::Display for InReplyTo {
             f.write_str(id.value())?;
         }
         Ok(())
+    }
+}
+
+impl From<Vec<CallId>> for InReplyTo {
+    fn from(call_ids: Vec<CallId>) -> Self {
+        Self { call_ids }
     }
 }
 
@@ -53,12 +66,21 @@ mod tests {
     use crate::sip::{prelude::ToTypedHeader as _, InReplyTo as Field};
 
     #[test]
+    fn rejects_missing_or_malformed_call_ids() {
+        for value in [
+            "", " ", ",a", "a,", "a, ,b", "a,,b", "bad id", "a, b\tc", "a\0b", "a\r\n", "a,\u{7f}",
+        ] {
+            assert!(InReplyTo::parse(value).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
     fn reads_call_ids_in_order_and_preserves_case() {
         let field = Field::new(" a@Example.org ,\tb ");
         let typed = field.typed().unwrap();
         assert_eq!(
-            typed.call_ids,
-            [CallId::from("a@Example.org"), CallId::from("b")]
+            typed,
+            InReplyTo::from(vec![CallId::from("a@Example.org"), CallId::from("b")])
         );
         assert_eq!(Header::from(typed).value(), "a@Example.org, b");
         assert_eq!(
